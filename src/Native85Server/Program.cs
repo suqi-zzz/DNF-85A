@@ -1,0 +1,906 @@
+using System.Buffers.Binary;
+using Native85Server.Data;
+using Native85Server.Protocol;
+using Native85Server.Runtime;
+using System.Text;
+using Microsoft.Data.Sqlite;
+
+namespace Native85Server;
+
+internal static class Program
+{
+    private static async Task<int> Main(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "--help" or "-h")
+        {
+            Console.WriteLine("Native85Server：独立 Windows 85A 主工程，不引用 A21 实现或数据。");
+            Console.WriteLine("--inspect-pvf [原生PVF路径]：读取真实目录、脚本与频道定义。");
+            Console.WriteLine("--verify-pvf [原生PVF路径]：校验全部原生 PVF 文件的解密与路径 CRC。");
+            Console.WriteLine("--selftest [原生PVF路径]：验证协议、PVF 资源与模拟端状态机。");
+            Console.WriteLine("--selftest-wire [原生PVF路径]：只验证隔离数据库内的加密协议回环。");
+            Console.WriteLine("--selftest-inventory [原生PVF路径]：只验证隔离角色的库存/消耗品事务。");
+            Console.WriteLine("--serve [原生PVF路径]：启动独立 Windows 85A 模拟端。");
+            Console.WriteLine("--recover-tutorial-reward 原生PVF路径 账号ID 角色ID 标志：补发已确认漏发的原生教程奖励。");
+            Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
+            return 0;
+        }
+        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest" or "--selftest-wire" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears"))
+        {
+            Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
+            return 2;
+        }
+        try
+        {
+            if (args[0] == "--recover-dungeon-clears")
+            {
+                if (args.Length != 2) throw new InvalidDataException("结算恢复须明确指定已有85A数据库路径。");
+                var backup = LocalStore.BackupBeforeDungeonRecovery(args[1]);
+                var recovery = backup.Pending == 0 ? new NativeDungeonRecoveryResult([], [])
+                    : new NativeDungeonRecovery(new LocalStore(Path.GetFullPath(args[1]))).RecoverDue();
+                Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    backup = backup.Path, pending = backup.Pending,
+                    advanced = recovery.Rounds.Sum(round => round.Transitions),
+                    paid = recovery.Rounds.Count(round => round.Payout?.Applied == true),
+                    rounds = recovery.Rounds.Select(round => new { runId = round.RunId, phase = round.Phase, settled = round.Settled }),
+                    errors = recovery.Failures
+                }));
+                return recovery.Failures.Count == 0 ? 0 : 1;
+            }
+            string path = args.Length > 1 ? Path.GetFullPath(args[1]) : DefaultArchive();
+            using var archive = new NativePvfArchive(path);
+            var channels = ChannelCatalog.Load(archive);
+            Console.WriteLine($"原生 PVF：{path}");
+            Console.WriteLine($"GUID={archive.Guid} version={archive.Version} files={archive.Entries.Count} bytes={archive.Length}");
+            foreach (var group in channels.GroupBy(c => c.ServerGroup))
+                Console.WriteLine($"服务器组 {group.Key}：{group.Count()} 个频道");
+            foreach (var channel in channels.Where(c => c.ServerGroup == 1).Take(5))
+                Console.WriteLine($"频道 {channel.ChannelId}：{channel.NameKey}，环境={channel.Environment}，地下城组={channel.DungeonGroup}");
+            if (args[0] == "--verify-pvf")
+            {
+                int verified = archive.VerifyAllEntries();
+                Console.WriteLine($"PVF_VERIFY：全部 {verified:N0} 个条目通过原生文件 CRC 校验。");
+            }
+            if (args[0] == "--selftest-wire")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var channel = ChannelCatalog.Enabled(archive).Single(value =>
+                    value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
+                Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "wire"), templates, channel)
+                    .GetAwaiter().GetResult();
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_WIRE_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-inventory")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                Verification.NativeInventorySelfTest.Run(archive, Path.Combine(workspace.Root, "inventory"), templates[11]);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_INVENTORY_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest") SelfTest(archive, channels);
+            if (args[0] == "--recover-tutorial-reward")
+            {
+                if (args.Length != 5 || !int.TryParse(args[2], out int owner) || !int.TryParse(args[3], out int characterId)
+                    || !uint.TryParse(args[4], out uint flag)) throw new InvalidDataException("补发参数无效。");
+                var rewards = NativeTutorialRewards.Load(archive);
+                if (rewards.ForFlag(flag).Count == 0) throw new InvalidDataException("该标志没有原生教程奖励配置。");
+                string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
+                var store = new LocalStore(Path.Combine(data, "native85.db"));
+                var character = store.Characters(owner).SingleOrDefault(item => item.Id == characterId)
+                    ?? throw new InvalidDataException("补发角色归属不符。");
+                var templates = CharacterTemplates.Load(archive);
+                _ = store.LoadCharacter(owner, characterId, templates[character.Job], archive);
+                var recovered = store.SetTutorialFlag(owner, characterId, flag, rewards, 1, true);
+                Console.WriteLine($"TUTORIAL_REWARD_RECOVERED account={owner} character={characterId} flag={flag} slots={recovered.RewardItems?.Count ?? 0}");
+            }
+            if (args[0] == "--serve")
+            {
+                string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
+                string logs = Path.Combine(Directory.GetParent(data)!.FullName, "logs"); Directory.CreateDirectory(logs);
+                await using var log = new StreamWriter(Path.Combine(logs, "server.log"), false, new UTF8Encoding(false)) { AutoFlush = true };
+                await using var host = new ServerHost(archive, data, log);
+                archive.Dispose(); // runtime owns immutable generations; release the original path for PVF editors
+                using var cancellation = new CancellationTokenSource();
+                Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+                Console.WriteLine("启动独立 85A 频道/角色大厅；游戏窗口内请手动操作。");
+                try { await host.Run(cancellation.Token); }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            }
+            return 0;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or SqliteException)
+        {
+            Console.Error.WriteLine(args[0] == "--selftest" ? e.ToString() : e.Message);
+            return 1;
+        }
+    }
+
+    private static string DefaultArchive()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
+        {
+            string path = Path.Combine(directory.FullName, "runtime85", "Data", "Pvf", "Script.pvf");
+            if (File.Exists(path)) return path;
+        }
+        throw new FileNotFoundException("未找到原生 85A PVF，请提供路径；不会使用旧 runtime 的资源。");
+    }
+
+    private static void SelfTest(NativePvfArchive archive, IReadOnlyList<ChannelDefinition> channels)
+    {
+        void Require(bool result, string name)
+        {
+            if (!result) throw new InvalidDataException($"自测失败：{name}");
+            Console.WriteLine($"PASS {name}");
+        }
+        var bytes = new byte[13]; bytes[0] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(1), (ushort)CommandType.ENUM_CMDPACKET_CREATE_CHARACTER);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(3), 13);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(11), 7);
+        var header = ClientPacketHeader.Read(bytes);
+        Require(header.Type == 5 && header.Sequence == 7 && header.Length == 13, "独立 85A C2S 包头");
+        bool rejected = false;
+        try { ClientPacketHeader.Read(bytes.AsSpan(0, 12)); } catch (InvalidDataException) { rejected = true; }
+        Require(rejected, "拒绝截断包头");
+        Require(archive.Entries.Count > 0 && archive.Entries.ContainsKey("stringtable.bin"), "读取原生 PVF 目录与字符串表");
+        Require(archive.Tokens("etc/channel_info.etc").Count > 0, "读取原生频道编译脚本");
+        var uidAllocator = new WorldUidAllocator();
+        using (var firstUid = uidAllocator.Allocate())
+        using (var secondUid = uidAllocator.Allocate())
+        {
+            Require(firstUid.Id == 1 && secondUid.Id == 2,
+                "世界 UID 独立于账号 ID 并按频道会话分配");
+            secondUid.Dispose();
+            using var reusedUid = uidAllocator.Allocate();
+            Require(reusedUid.Id == 2, "游戏会话关闭后归还世界 UID");
+        }
+        Require(channels.Any(c => c.ServerGroup == 1 && c.ChannelId == 11 && c.NameKey == "channel_info_cname_11"), "频道定义来自真实 85A 资源");
+        Require(channels.All(c => c.Modifiers.Count == 10), "频道行字段完整");
+        var localChannels = channels.Where(c => c.ServerGroup == 1).ToArray();
+        Require(localChannels.Length == 31 && localChannels.Any(c => c.ChannelId == 1 && c.Environment == 11)
+            && new[] { 6, 7 }.All(id => localChannels.Any(c => c.ChannelId == id && c.Environment == 3)),
+            "本地服务器组包含死亡峡谷与全部交易频道");
+        Require(channels.Count == 98 && channels.Select(c => c.Port).Distinct().Count() == 98
+            && channels.All(c => c.Port is > 7001 and <= 65535 && ChannelCatalog.GroupName(c.ServerGroup).Length < 20)
+            && channels.Any(c => c.ServerGroup == 3 && c.ChannelId == 52 && c.Environment == 13),
+            "三个服务器组全部 98 频道及 PvP 端口无冲突");
+        var enabledChannels = ChannelCatalog.Enabled(archive);
+        string enabledScript = Encoding.UTF8.GetString(ChannelScript.Export(archive, ChannelCatalog.ActiveServerGroup));
+        Require(enabledChannels.Count == 36 && enabledChannels.All(channel => channel.ServerGroup == 3)
+            && enabledScript.Contains("[server]\n3\n") && !enabledScript.Contains("[server]\n1\n")
+            && !enabledScript.Contains("[server]\n2\n"), "运行频道和脚本只发布真实希罗克大区");
+        var templates = CharacterTemplates.Load(archive);
+        Verification.NativeStackableUseCatalogSelfTest.Run(archive);
+        Require(templates.Count == 12 && templates[0].StartingItems.Count == 3, "12 职业与初始装备来自原生 PVF");
+        var emoticons = NativeChatEmoticonCatalog.Load(archive);
+        var emptyEmoticons = new byte[NativeChatEmoticonPackets.ConfigurationBytes];
+        var defaultEmoticons = emoticons.Recalculate(emptyEmoticons);
+        var defaultEmoticonRows = NativeChatEmoticonPackets.ReadConfiguration(defaultEmoticons.Configuration);
+        Require(emoticons.Entries.Count == 36
+            && defaultEmoticons.Changed
+            && defaultEmoticonRows.Skip(18).Select(row => row.IconId).SequenceEqual(new ushort[] { 42, 43, 44, 45, 46, 47 })
+            && NativeChatEmoticonPackets.Notification(defaultEmoticons.Configuration).Length == 194,
+            "快捷表情从原生 ChatEmoticon.lst/.emo 加载并按 24 槽、528 字节和 NOTI411 布局重算");
+        using (var emoticonRequest = new PacketWriter())
+        {
+            emoticonRequest.U16(1); emoticonRequest.U16(18); emoticonRequest.I32(3); emoticonRequest.Bytes("Hi!"u8.ToArray());
+            byte[] fields = emoticonRequest.ToArray();
+            var changes = NativeChatEmoticonPackets.ReadChange(fields
+                .Concat(Enumerable.Repeat((byte)0xA5, 3)).ToArray());
+            byte[] customized = NativeChatEmoticonPackets.ApplyChange(defaultEmoticons.Configuration, changes);
+            var recalc = emoticons.Recalculate(customized);
+            var row = NativeChatEmoticonPackets.ReadConfiguration(recalc.Configuration)[18];
+            Require(changes.Length == 1 && row.IconId == 42 && row.Text.AsSpan(0, 4).SequenceEqual(new byte[] { (byte)'H', (byte)'i', (byte)'!', 0 })
+                && !recalc.Changed,
+                "CMD470 仅写槽位文本，保留图标 ID；原生 level 表情重算保留已配文本");
+            rejected = false;
+            try { NativeChatEmoticonPackets.ReadChange(fields.Concat(Enumerable.Repeat((byte)0xA5, 19)).ToArray()); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected, "CMD470 cipher rounding that leaves more than 15 tail bytes is rejected");
+        }
+        byte[] femaleLevelThree = NativeCharacterInitialData.UnadvancedStatBytes(archive, templates[11], 3);
+        byte[] femaleLevelFifty = NativeCharacterInitialData.UnadvancedStatBytes(archive, templates[11], 50);
+        Require(BinaryPrimitives.ReadUInt32LittleEndian(femaleLevelThree) == 2500
+            && BinaryPrimitives.ReadUInt16LittleEndian(femaleLevelThree.AsSpan(8)) == 162
+            && BinaryPrimitives.ReadUInt32LittleEndian(femaleLevelFifty) == 21300
+            && BinaryPrimitives.ReadUInt16LittleEndian(femaleLevelFifty.AsSpan(8)) == 2324,
+            "原生成长按已舍入的0x52整数记录逐级相加，跨等级边界保持未转职角色成长");
+        var slayerTutorial = NativeTutorial.Load(archive, 11);
+        var rankRules = NativeDungeonRankRules.Load(archive);
+        Require(rankRules.Grades.Take(8).SequenceEqual(new[] { 99, 90, 80, 60, 50, 30, 20, 10 })
+            && rankRules.GradeScore(98) == 90 && rankRules.GradeOrdinal(98) == 1
+            && rankRules.GradeScore(9) == 0 && rankRules.GradeOrdinal(9) == 8
+            && rankRules.AverageTime(1, 1, 0) == 139000 && rankRules.AverageTime(1, 2, 1) == 105000
+            && rankRules.AverageColumns(1, 1).Count == 5 && rankRules.TimeBonus(139000, 124000) == 0,
+            "原生PVF结算阈值分数、评级序号、队伍/难度平均时间与原始时间奖励表分别读取");
+        var tutorialInfo = NativeTutorialInfo.Load(archive, 11);
+        var questDialogs = NativeQuestDialogCatalog.Load(archive);
+        Require(slayerTutorial.DungeonId == 10003
+            && slayerTutorial.MinimumRequiredLevel == 1
+            && slayerTutorial.BasisLevel == 1
+            && Math.Abs(slayerTutorial.ExperienceIncreasingPoint - 0.1f) < 0.0001f
+            && slayerTutorial.NoFatigue
+            && slayerTutorial.ChampionValues.SequenceEqual(new[] { 0, 0, 0, 0, 0 })
+            && slayerTutorial.Width == 8
+            && slayerTutorial.StartX == 0 && slayerTutorial.BossX == 7
+            && slayerTutorial.Monsters[61022].Select(x => x.Id).SequenceEqual(new[] { 62246, 62246, 62525 })
+            && slayerTutorial.Monsters[61022].Select(x => x.Team).SequenceEqual(new byte[] { 100, 100, 0 })
+            && slayerTutorial.Monsters[61028].Count(x => x.Team == 100 && x.Kind == 3) == 1
+            && slayerTutorial.Monsters.Count == 8,
+            "女剑教程八个房间、怪物阵营与 Boss 分类完整来自原生 PVF");
+        Require(tutorialInfo.Says.Select(s => s.TextKey).SequenceEqual(new[]
+                {
+                    "tutorial_atswordman_01", "tutorial_atswordman_02",
+                    "tutorial_atswordman_03", "tutorial_atswordman_04",
+                    "tutorial_atswordman_05", "tutorial_atswordman_06",
+                    "tutorial_atswordman_07"
+                })
+            && tutorialInfo.Says.Select(s => s.Trigger).SequenceEqual(new[] { 0, 0, 2, 1042, 1043, 0, 0 })
+            && tutorialInfo.Says.All(s => s.StringType == 4),
+            "女剑首轮教程七条 [say] 对话来自 etc/tutorialinfo.etc");
+        Require(slayerTutorial.PathGateObjectIds.SequenceEqual(Enumerable.Range(361, 10))
+            && slayerTutorial.Geometry[61022].PathGatePositions.SequenceEqual(
+                new[] { 15, 238, 908, 223, 458, 864, 205, 604 })
+            && slayerTutorial.Geometry.Values.All(g => g.PathGatePositions.Length == 8
+                && g.PathGateRecognizeRanges.Length == 8),
+            "女剑教程路径门对象、位置和识别范围均来自原生 PVF");
+        var gentStory = questDialogs.Dialogs.Single(dialog => dialog.QuestId == 4228);
+        var slayerQuest = questDialogs.Dialogs.Single(dialog => dialog.QuestId == 4637);
+        Require(questDialogs.Dialogs.Count == 159
+            && gentStory.Raw00 == 0 && gentStory.Raw08 == 10003
+            && slayerQuest.Raw00 == 1 && slayerQuest.Raw08 == 130
+            && gentStory.Text == "nam_event_101",
+            "全量 3,429 个原生 quest 中 159 条对话按 pair-string 格式读取，任务 4637 不匹配教程地下城");
+        Require(templates[0].InitialStats["[HP MAX]"] == 180, "剑士初始 HP 使用原生资源");
+        Require(templates[0].StatBytes.Length == 82 && BinaryPrimitives.ReadUInt32LittleEndian(templates[0].StatBytes) == 1800
+            && BinaryPrimitives.ReadUInt16LittleEndian(templates[0].StatBytes.AsSpan(8)) == 75
+            && BinaryPrimitives.ReadInt16LittleEndian(templates[0].StatBytes.AsSpan(22)) == -200,
+            "原版 0x52 属性结构使用十分位整数与有符号抗性");
+        Require(templates[11].Skills.Any(x => x.Id == 38 && x.Level == 1)
+            && templates[11].Town.Id == 17 && templates[11].Town.GateArea == 3,
+            "女剑初始技能与圣者之鸣号入口来自原生 PVF");
+        Require(GameWire.Crc("123456789"u8) == 0xDEEFC303, "原版 CRC 已知向量");
+        using (var wire = new GameWire())
+        {
+            // Original Encryption::Encrypt(seed=0), independently fixed vector.
+            byte[] hello = wire.Encode(0, 1, [0x00, 0x01, 0x55, 0xFF]);
+            Require(hello.AsSpan(15, 4).SequenceEqual(new byte[] { 0xD6, 0xD2, 0x83, 0x29 }),
+                "初始握手原版已知向量：XOR B5，ROR 6");
+            for (ushort i = 0; i < 14; i++)
+            {
+                byte[] plain = Enumerable.Range(0, 32).Select(x => (byte)(x + i)).ToArray();
+                Require(wire.Transform(i, wire.Transform(i, plain, false), true).AsSpan().SequenceEqual(plain), $"原版加密算法 {i} 往返");
+            }
+        }
+        using var workspace = new Verification.NativeSelfTestWorkspace();
+        string testRoot = workspace.Root;
+        string legacyAccountDb = Path.Combine(testRoot, "legacy-account-schema.db");
+        using (var legacyDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = legacyAccountDb }.ToString()))
+        {
+            legacyDb.Open();
+            using var legacySchema = legacyDb.CreateCommand();
+            legacySchema.CommandText = """
+                CREATE TABLE native_metadata(id INTEGER PRIMARY KEY CHECK(id=1), baseline TEXT NOT NULL);
+                INSERT INTO native_metadata(id,baseline) VALUES(1,'native85-local-v1');
+                CREATE TABLE accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE,
+                    age INTEGER NOT NULL, sex INTEGER NOT NULL, slot_limit INTEGER NOT NULL DEFAULT 18);
+                INSERT INTO accounts(id,login,age,sex,slot_limit) VALUES
+                    (1,'legacy-with-character',20,1,18),(2,'legacy-no-character',20,1,18);
+                CREATE TABLE characters(id INTEGER PRIMARY KEY,account_id INTEGER NOT NULL,created_utc INTEGER NOT NULL);
+                INSERT INTO characters(id,account_id,created_utc) VALUES(1,1,1700000000);
+                """;
+            legacySchema.ExecuteNonQuery();
+        }
+        var migratedAccountStore = new LocalStore(legacyAccountDb);
+        var migratedWithCharacter = migratedAccountStore.Login("legacy-with-character", 20, 1);
+        var migratedWithoutCharacter = migratedAccountStore.Login("legacy-no-character", 20, 1);
+        Require(migratedWithCharacter.CreatedUtc == 1700000000 && migratedWithoutCharacter.CreatedUtc > 0,
+            "旧 native85-local-v1 账号表按最早角色时间回填并为无角色账号初始化注册时间");
+        var store = new LocalStore(Path.Combine(testRoot, "native85.db"));
+        var account = store.Login("foundation-test", 20, 1);
+        Require(account.Id > 0 && store.Characters(account.Id).Count == 0, "独立账号由合法本地登录创建，不预置角色");
+        byte[] roleName = Encoding.ASCII.GetBytes("NativeTest");
+        Require(store.Create(account, roleName, templates[0]) == 0, "角色与原生初始装备事务创建");
+        Require(store.Create(account, roleName, templates[0]) == 24, "重复角色名被拒绝");
+        var reopened = new LocalStore(Path.Combine(testRoot, "native85.db"));
+        Require(reopened.Characters(account.Id).Count == 1, "角色重开数据库后持久存在");
+        var worldRole = reopened.Characters(account.Id).Single();
+        var worldChannel = enabledChannels.First(c => c.ChannelId == 11);
+        var townCatalog = NativeTownCatalog.For(archive);
+        var modernTowns = townCatalog.Towns.Values.Where(town => town.Id >= 12 && town.Areas.Count != 0).ToArray();
+        Require(modernTowns.Length != 0
+            && modernTowns.All(town => NativeTownCatalog.IsSeriaRoom(town, town.GateArea))
+            && modernTowns.Where(town => !town.Areas.Values.Any(area => area.Type == "[gate]"))
+                .All(town => NativeTownCatalog.IsSeriaRoom(town, 1) && !NativeTownCatalog.IsSeriaRoom(town, 0)),
+            "native Seria-room owner uses first PVF gate or get_gate_area fallback index1 for every modern town");
+        var loadedWorld = reopened.LoadCharacter(account.Id, worldRole.Id, templates[worldRole.Job], archive);
+        Verification.NativeDungeonSelfTest.Run(archive, loadedWorld, Path.Combine(testRoot, "dungeon-records"), templates[worldRole.Job]);
+        Verification.NativeMonsterItemPickupSelfTest.Run();
+        Verification.NativeMonsterRewardTableSelfTest.Run(Path.Combine(testRoot, "monster-reward-table"));
+        Verification.NativeMonsterDropPacketSelfTest.Run(archive);
+        Verification.NativeMonsterDropScriptSelfTest.Run(archive, Path.Combine(testRoot, "monster-drop-scripts"));
+        Verification.NativeIndependentDropSelfTest.Run(archive);
+        Verification.NativeMonsterDropRulesSelfTest.Run(archive, Path.Combine(testRoot, "monster-drops"));
+        Verification.NativeMonsterDropPlannerSelfTest.Run(archive);
+        Verification.NativeMonsterGroundPickupSelfTest.Run(archive, Path.Combine(testRoot, "monster-ground-pickup"));
+        Verification.NativeItemDropSelfTest.Run(archive);
+        Verification.NativeRandomOptionSelfTest.Run(archive);
+        Verification.NativeClearRewardSelfTest.Run(archive);
+        Verification.NativeItemFactorySelfTest.Run(archive, loadedWorld);
+        Verification.NativeDungeonEconomySelfTest.Run(archive, Path.Combine(testRoot, "dungeon-economy"));
+        Verification.NativePreparedInventorySelfTest.Run(archive, loadedWorld.State);
+        Verification.NativeDungeonRewardPacketSelfTest.Run(archive, loadedWorld);
+        Verification.NativeEquipSelfTest.Run(archive, loadedWorld, Path.Combine(testRoot, "equipment-jobs"), templates);
+        const ushort worldUid = 42;
+        var worldTown = NativeTownCatalog.For(archive).Towns[loadedWorld.State.Village];
+        var worldPackets = WorldPackets.Enter(loadedWorld, worldUid, worldChannel, account,
+            worldTown);
+        var selectSuccess = LobbyPackets.SelectResult(loadedWorld, account.CreatedUtc, worldUid);
+        Require(loadedWorld.State.Stats.Length == 82 && loadedWorld.State.Skills.Length > 0
+            && loadedWorld.State.Items.Length == templates[worldRole.Job].StartingItems.Count
+            && worldPackets.Count >= 8
+            && worldPackets.Any(packet => packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO),
+            "选角成功 ACK 后，角色属性、技能、初始物品与世界入口通知由本地事务加载");
+        var initialArea = worldPackets.Single(packet => packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS);
+        Require(initialArea.Body.Length == 12
+            && initialArea.Body[0] == loadedWorld.State.Village && initialArea.Body[1] == loadedWorld.State.Area
+            && BinaryPrimitives.ReadUInt16LittleEndian(initialArea.Body.AsSpan(2)) == 1
+            && BinaryPrimitives.ReadUInt16LittleEndian(initialArea.Body.AsSpan(4)) == worldUid
+            && worldUid != account.Id
+            && BinaryPrimitives.ReadUInt16LittleEndian(initialArea.Body.AsSpan(6)) == loadedWorld.State.X
+            && BinaryPrimitives.ReadUInt16LittleEndian(initialArea.Body.AsSpan(8)) == loadedWorld.State.Y
+            && initialArea.Body[10] == 0 && initialArea.Body[11] == 1
+            && worldPackets.ToList().IndexOf(initialArea) > worldPackets.ToList().FindLastIndex(packet =>
+                packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO)
+            && worldPackets[^1].Id == (ushort)NotificationType.ENUM_NOTIPACKET_ENTER_GAMEWORLD_COMPLETE,
+            "原生入口 NOTI24 在 USERINFO 后注册自身世界 UID 和真实坐标，再结束世界加载");
+        bool invalidInitialAreaRejected = false;
+        try
+        {
+            _ = WorldPackets.InitialAreaUsers(loadedWorld, worldUid,
+                templates[worldRole.Job].Town with { GateArea = loadedWorld.State.Area + 1 });
+        }
+        catch (InvalidDataException) { invalidInitialAreaRejected = true; }
+        Require(invalidInitialAreaRejected, "入口区域与原生 PVF 不符时拒绝生成 NOTI24，不伪造场景");
+        byte visibleWithGrowAvatar = (byte)(NativeGameOptionPackets.CharacterBaseVisible
+            | NativeGameOptionPackets.GrowAvatarVisibleFlag);
+        byte[] visibleInitialArea = WorldPackets.InitialAreaUsers(loadedWorld, worldUid,
+            templates[worldRole.Job].Town, visibleWithGrowAvatar);
+        var normalTownArea = worldTown.Areas.Values.First(area => area.Type != "[gate]");
+        var normalAreaCharacter = loadedWorld with
+        { State = loadedWorld.State with { Area = normalTownArea.Id } };
+        var normalAreaPackets = WorldPackets.TownAreaEntry(normalAreaCharacter, worldUid,
+            worldTown, visibleWithGrowAvatar);
+        byte[] normalAreaMovement = normalAreaPackets.Single(packet =>
+            packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_USER_AREA).Body;
+        byte[] normalAreaUsers = normalAreaPackets.Single(packet =>
+            packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS).Body;
+        Require(visibleInitialArea[^1] == visibleWithGrowAvatar
+            && normalAreaMovement[^1] == visibleWithGrowAvatar
+            && normalAreaUsers[^1] == visibleWithGrowAvatar,
+            "原生 USER_AREA / AREA_USERS 发布当前角色完整可见位，包括成长外观 bit1");
+        Require(selectSuccess.Length == 170 && selectSuccess[0] == 1
+            && BinaryPrimitives.ReadInt32LittleEndian(selectSuccess.AsSpan(1)) == account.CreatedUtc
+            && BinaryPrimitives.ReadUInt16LittleEndian(selectSuccess.AsSpan(9)) == worldUid
+            && BinaryPrimitives.ReadUInt16LittleEndian(selectSuccess.AsSpan(11)) == loadedWorld.State.Fatigue
+            && BinaryPrimitives.ReadUInt16LittleEndian(selectSuccess.AsSpan(15)) == loadedWorld.State.UsedFatigue
+            && selectSuccess[17] == 0
+            && BinaryPrimitives.ReadUInt16LittleEndian(selectSuccess.AsSpan(22)) == ushort.MaxValue
+            && selectSuccess[162] == loadedWorld.State.Village
+            && selectSuccess[164] == 0,
+            "原生 Inter_LoadEtc CMD4 成功体 170 字节及世界 UID/疲劳/任务尾");
+        var flaggedEscalade = new byte[16]; flaggedEscalade[0] = 1 << 6;
+        var flaggedWorld = loadedWorld with
+        {
+            State = loadedWorld.State with { TutorialFlags = 1u, EscaladeTutorialFlags = flaggedEscalade }
+        };
+        var flaggedSelect = LobbyPackets.SelectResult(flaggedWorld, account.CreatedUtc, worldUid);
+        Require(flaggedSelect.Length == 172 && flaggedSelect[164] == 2
+            && flaggedSelect.AsSpan(165, 2).SequenceEqual(new byte[] { 0, 38 }),
+            "CMD4 按原生 getter 合并普通与 Escalade 标志，并发送全局 ID 0、38 而非相对位 6");
+        var resumedTutorialBits = new byte[16]; resumedTutorialBits[0] = 1 << 4;
+        var resumedTutorial = loadedWorld with
+        {
+            State = loadedWorld.State with
+            {
+                TutorialFlags = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 30) | (1u << 31),
+                EscaladeTutorialFlags = resumedTutorialBits
+            }
+        };
+        var resumedSelect = LobbyPackets.SelectResult(resumedTutorial, account.CreatedUtc, worldUid);
+        Require(resumedSelect[164] == 6
+            && resumedSelect.AsSpan(165, 6).SequenceEqual(new byte[] { 1, 2, 3, 30, 31, 36 })
+            && resumedSelect.AsSpan(165, 6).ToArray().Max() == 36,
+            "教程续接 CMD4 保留 flag 36，避免客户端误把最大标志 4 转为全跳过 CMD143(77)");
+        var boundaryTutorialBits = new byte[16]; boundaryTutorialBits[11] = 0x80;
+        boundaryTutorialBits[12] = 1; // retained storage beyond native accessor's global ID 127
+        var boundaryTutorial = loadedWorld with
+        {
+            State = loadedWorld.State with { EscaladeTutorialFlags = boundaryTutorialBits }
+        };
+        var boundarySelect = LobbyPackets.SelectResult(boundaryTutorial, account.CreatedUtc, worldUid);
+        Require(boundarySelect.Length == 171 && boundarySelect[164] == 1 && boundarySelect[165] == 127,
+            "CMD4 教程列表遵守原生全局 ID 127 上限，不发送保留存储中的 ID 128");
+        Require(LobbyPackets.AvatarCoinResult().SequenceEqual(new byte[] { 1, 0, 0, 0, 0 }),
+            "选角完成后按原生顺序发送 AvatarCoin 同步命令");
+        byte[] minimum = WorldPackets.Minimum(loadedWorld, worldUid, worldChannel, account);
+        // Independent field offsets from sub_736A10 and its child readers.
+        // These nonzero fields catch a shifted prefix even when all absent
+        // guild/creature/PC-room values happen to be zero.
+        int nameLength = worldRole.Name.Length;
+        Require(minimum.Length == 114 + nameLength
+            && BinaryPrimitives.ReadUInt16LittleEndian(minimum.AsSpan(3)) == worldUid
+            && minimum[15 + nameLength] == 1 && minimum[16 + nameLength] == 11
+            && BinaryPrimitives.ReadInt32LittleEndian(minimum.AsSpan(17 + nameLength)) == equippedWeapon(loadedWorld)
+            && BinaryPrimitives.ReadInt32LittleEndian(minimum.AsSpan(21 + nameLength)) == 4
+            && minimum[76 + nameLength] == 1
+            && minimum[87 + nameLength] == 1
+            && minimum[100 + nameLength] == loadedWorld.State.Stamina
+            && BinaryPrimitives.ReadUInt16LittleEndian(minimum.AsSpan(101 + nameLength)) == loadedWorld.State.UsedFatigue
+            && minimum[103 + nameLength] == worldChannel.ServerGroup,
+            "当前客户端最小 USERINFO reader 的年龄、可见位、体力、疲劳与服务器组偏移");
+        static int equippedWeapon(LoadedCharacter loaded) => loaded.State.Items.Single(item => item.Location == "equipment" && item.Slot == 11).ItemId;
+        Native85Server.Verification.NativeInventorySelfTest.Run(archive, Path.Combine(testRoot, "inventory"), templates[11]);
+        byte[] detail = WorldPackets.Detail(loadedWorld, worldUid);
+        var equipped = loadedWorld.State.Items.Where(x => x.Location == "equipment").OrderBy(x => x.Slot).ToArray();
+        Require(BinaryPrimitives.ReadUInt16LittleEndian(detail.AsSpan(3)) == worldUid
+            && BinaryPrimitives.ReadInt32LittleEndian(detail.AsSpan(5)) == loadedWorld.State.Experience
+            && BinaryPrimitives.ReadInt32LittleEndian(detail.AsSpan(9)) == loadedWorld.State.Stats.Length + 1
+            && detail[95] == loadedWorld.State.Stamina
+            && detail[97] == equipped.Length && equipped.Select((item, index) =>
+        {
+            int offset = 98 + index * 34; // sub_5A3610, ordinary equipment without options
+            return detail[offset] == item.Slot
+                && BinaryPrimitives.ReadInt32LittleEndian(detail.AsSpan(offset + 1)) == item.ItemId
+                && BinaryPrimitives.ReadInt32LittleEndian(detail.AsSpan(offset + 5)) == 0
+                && BinaryPrimitives.ReadUInt16LittleEndian(detail.AsSpan(offset + 10)) == item.Durability;
+        }).All(x => x), "详细装备记录保留 clear-avatar/enchant，耐久位于 avatar_select");
+        var tutorialAccount = reopened.Login("tutorial-protocol-test", 20, 1);
+        Require(reopened.Create(tutorialAccount, "TutorialTest"u8.ToArray(), templates[11]) == 0,
+            "教程自测角色由原生女剑模板事务创建");
+        var tutorialRole = reopened.Characters(tutorialAccount.Id).Single();
+        var tutorialLoaded = reopened.LoadCharacter(tutorialAccount.Id, tutorialRole.Id, templates[11], archive);
+        var questCatalog = NativeQuestCatalog.Load(archive);
+        Verification.NativeQuestSelfTest.Run(archive, Path.Combine(testRoot, "quests"), templates, questCatalog);
+        Verification.NativeQuestDependSelfTest.Run(archive, Path.Combine(testRoot, "quest-dependencies"), templates[0], questCatalog);
+        Verification.NativeSkillSelfTest.Run(archive, Path.Combine(testRoot, "skill-slots"), templates);
+        Verification.NativeSkillBuySelfTest.Run(archive, Path.Combine(testRoot, "skill-learning"), templates[11]);
+        Verification.NativeSkillTokenRefundSelfTest.Run(archive, Path.Combine(testRoot, "skill-token-refund"), templates[11]);
+        var firstQuest = questCatalog.Find(4634) ?? throw new InvalidDataException("缺少女剑原生起始任务。");
+        var nextQuest = questCatalog.Find(4635) ?? throw new InvalidDataException("缺少女剑原生后续任务。");
+        var clearedFirstQuest = (byte[])tutorialLoaded.State.ClearedQuests.Clone(); clearedFirstQuest[4634] = 1;
+        Require(questCatalog.Quests.Count == 3429 && firstQuest.Resource == "n_quest/atswordman/sq_ats.qst"
+            && firstQuest.TriggerType == "[meet npc]" && firstQuest.InitialTrigger() == 1
+            && firstQuest.CanAccept(tutorialLoaded) && !nextQuest.CanAccept(tutorialLoaded)
+            && nextQuest.CanAccept(tutorialLoaded with { State = tutorialLoaded.State with { ClearedQuests = clearedFirstQuest } }),
+            "完整原生任务目录按职业、等级和真实前置进度连接女剑起始任务，未伪造前置完成");
+        var tutorial = NativeTutorial.Load(archive, tutorialRole.Job);
+        Require(tutorial.MonsterResources.Keys.Order().SequenceEqual(new[] { 62246, 62525, 64005 })
+            && tutorial.PassiveObjectResources.Keys.Order().SequenceEqual(
+                new[] { 5, 6, 243, 244, 273, 274 }.Concat(Enumerable.Range(361, 10)))
+            && tutorial.MonsterResources.Values.All(path => path.StartsWith("monster/") && archive.Entries.ContainsKey(path))
+            && tutorial.PassiveObjectResources.Values.All(path => path.StartsWith("passiveobject/") && archive.Entries.ContainsKey(path))
+            && tutorial.Monsters[61027].Count(monster => monster.Id == 64005 && monster.Team == 100) == 2,
+            "教程八房链接至三种真实怪物脚本、十六种装饰/门对象脚本，并按原生条目 CRC 读取");
+        const ushort tutorialWorldUid = 41;
+        byte[] tutorialEntryVanished = WorldPackets.TutorialEntryVanished(tutorialLoaded, tutorialWorldUid);
+        byte[] tutorialEntryWithGrowAvatar = WorldPackets.TutorialEntryVanished(tutorialLoaded,
+            tutorialWorldUid, visibleWithGrowAvatar);
+        Require(tutorialEntryVanished.Length == 10
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialEntryVanished) == tutorialWorldUid
+            && tutorialEntryVanished[2] == tutorialLoaded.State.Village
+            && tutorialEntryVanished[3] == byte.MaxValue
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialEntryVanished.AsSpan(4)) == tutorialLoaded.State.X
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialEntryVanished.AsSpan(6)) == tutorialLoaded.State.Y
+            && tutorialEntryVanished[9] == 1
+            && tutorialEntryWithGrowAvatar[9] == visibleWithGrowAvatar,
+            "CMD15 前的 USER_AREA 使用区域 255 哨兵并保留角色当前可见位");
+        var tutorialSelect = WorldPackets.EnterTutorialDungeon(tutorialLoaded, tutorialWorldUid, tutorial);
+        Require(tutorialSelect.Select(packet => packet.Id).SequenceEqual(new ushort[] { 3, 2, 26, 27 })
+            && tutorialSelect[0].Body.SequenceEqual(new byte[]
+                { 1, (byte)tutorialWorldUid, (byte)(tutorialWorldUid >> 8), 1 })
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialSelect[1].Body.AsSpan(3)) == tutorialWorldUid
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialSelect[^1].Body.AsSpan(7)) == tutorialWorldUid
+            && tutorialWorldUid != tutorialAccount.Id
+            && tutorialSelect[^1].Body.Length == 17,
+            "首次教程 CMD15 以同一世界 UID 按原生 game_start 顺序发送 NOTI3、基本信息和副本选择流程");
+        const ushort tutorialMonsterUidBase = 2000;
+        var tutorialRun = new Native85Server.Runtime.TutorialRun(tutorial, tutorialMonsterUidBase);
+        var firstTutorialRoom = tutorialRun.Current;
+        tutorialRun.FinishLoading(); // model the client's accepted CMD37 load boundary
+        var tutorialStart = WorldPackets.StartTutorialDungeon(tutorial, tutorialRun.Current);
+        Require(tutorialStart.Select(packet => packet.Id).SequenceEqual(new ushort[] { 28, 487, 29 })
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialStart[0].Body) == 10003
+            && tutorialStart[1].Body.SequenceEqual(new byte[] { 0, 0, 0 })
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialStart[2].Body.AsSpan(14)) == 61022
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialStart[2].Body.AsSpan(23)) == tutorialMonsterUidBase
+            && BinaryPrimitives.ReadUInt16LittleEndian(tutorialStart[2].Body.AsSpan(25)) == tutorial.Monsters[61022][0].Id,
+            "教程 CMD16 在 NOTI28 后按原生 NOTI487→NOTI29 顺序开始房间加载");
+        var protectedNpc = tutorialRun.Current.Monsters.Single(x => x.Value.Team == 0);
+        var firstEnemy = tutorialRun.Current.Monsters.First(x => x.Value.Team == 100);
+        Require(!tutorialRun.TryKill(new TutorialDieMonsterRequest(protectedNpc.Key, 0, 0, 0, 0, 0, 0, 0), out _)
+            && tutorialRun.TryKill(new TutorialDieMonsterRequest(firstEnemy.Key, 0, 0, 0, 0, 0, 0, 0), out _)
+            && tutorialRun.Current.EnemiesRemaining == 1
+            && tutorialRun.Move(new TutorialMoveMapRequest(1, 0, 0)) == 20,
+            "教程击杀只移除存活的 PVF 阵营怪物，并在敌人仍存活时阻止换房");
+        var lastEnemy = tutorialRun.Current.Monsters.Single(x => x.Value.Team == 100);
+        Require(tutorialRun.TryKill(new TutorialDieMonsterRequest(lastEnemy.Key, 0, 0, 0, 0, 0, 0, 0), out _)
+            && tutorialRun.Current.EnemiesRemaining == 0 && tutorialRun.Current.Cleared
+            && tutorialRun.Move(new TutorialMoveMapRequest(1, 0, 0)) == 0
+            && tutorialRun.Current.MapId == 61023 && !tutorialRun.Current.Loaded,
+            "清空教程房间后按原生迷宫边进入下一房并等待加载确认");
+        byte[] nextTutorialMap = WorldPackets.TutorialMap(tutorial, tutorialRun.Current);
+        Require(BinaryPrimitives.ReadUInt16LittleEndian(nextTutorialMap.AsSpan(14)) == 61023
+            && nextTutorialMap[16] == 3
+            && BinaryPrimitives.ReadUInt16LittleEndian(nextTutorialMap.AsSpan(23)) == tutorialRun.Current.Monsters.Keys.Min(),
+            "后续教程房间按原生 PVF 生成 NOTI29 和独立怪物 UID");
+        var movePacket = WorldPackets.MoveTutorialDungeon(tutorial, tutorialRun.Current);
+        Require(movePacket.Id == (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP
+            && movePacket.Body.SequenceEqual(nextTutorialMap),
+            "教程 CMD45 换房成功只发送原生 START_MAP，不重复发送初次进图 NOTI487");
+        var secondRoomEnemy = tutorialRun.Current.Monsters.First(x => x.Value.Team == 100);
+        Require(!tutorialRun.TryKill(new TutorialDieMonsterRequest(secondRoomEnemy.Key, 0, 0, 0, 0, 0, 0, 0), out _)
+            && tutorialRun.Current.EnemiesRemaining == 2
+            && tutorialRun.Move(new TutorialMoveMapRequest(0, 0, 0)) == 19,
+            "房间加载确认前拒绝击杀和换房且不修改活怪表");
+        tutorialRun.FinishLoading();
+        Require(!tutorialRun.TryKill(new TutorialDieMonsterRequest(secondRoomEnemy.Key, 0, 0, 0, 0, 0, 1, 0), out _)
+            && tutorialRun.Current.EnemiesRemaining == 2,
+            "被动对象请求不能删除教程怪物");
+        foreach (var enemy in tutorialRun.Current.Monsters.Where(x => x.Value.Team == 100).ToArray())
+        {
+            var deathRequest = new TutorialDieMonsterRequest(enemy.Key, 0, 0, 0, 0, 0, 0, 0);
+            Require(tutorialRun.TryKill(deathRequest, out _)
+                && !tutorialRun.TryKill(deathRequest, out _), "同一怪物 UID 只接受一次死亡");
+        }
+        Require(tutorialRun.Move(new TutorialMoveMapRequest(0, 0, 0)) == 0
+            && ReferenceEquals(tutorialRun.Current, firstTutorialRoom)
+            && tutorialRun.Current.Monsters.Count == 1 && tutorialRun.Current.EnemiesRemaining == 0
+            && tutorialRun.Current.Monsters.ContainsKey(protectedNpc.Key)
+            && WorldPackets.TutorialMap(tutorial, tutorialRun.Current)[2] == 0,
+            "回到已清房间保留原 seed 和 NPC UID，不复活怪物且不误选分层地图");
+        tutorialRun.FinishLoading();
+        Require(tutorialRun.Move(new TutorialMoveMapRequest(1, 0, 0)) == 0, "清房后可沿有效边重新进入相邻房间");
+        tutorialRun.FinishLoading();
+        Require(tutorialRun.Move(new TutorialMoveMapRequest(2, 0, 0)) == 0
+            && tutorialRun.Current.MapId == 61024 && tutorialRun.Current.Cleared,
+            "教程无敌人房间保留赛丽亚且不会由友方 NPC 阻止换房");
+        tutorialRun.FinishLoading();
+        Require(tutorialRun.Move(new TutorialMoveMapRequest(3, 0, 0)) == 0
+            && tutorialRun.Current.EnemiesRemaining == 4,
+            "空战斗房加载完成后允许进入下一个原生 PVF 房间");
+        var completeTutorialRun = new TutorialRun(tutorial, 3000);
+        int[] canonicalTutorialMaps = [61022, 61023, 61024, 61025, 61026, 61029, 61027, 61028];
+        int[] canonicalEnemyCounts = [2, 2, 0, 4, 2, 2, 2, 2];
+        var allTutorialMonsterUids = new HashSet<ushort>();
+        for (int cell = 0; cell < canonicalTutorialMaps.Length; cell++)
+        {
+            var room = completeTutorialRun.Current;
+            Require(room.MapId == canonicalTutorialMaps[cell] && room.X == cell && room.Y == 0
+                && room.EnemiesRemaining == canonicalEnemyCounts[cell]
+                && room.Monsters.All(pair => allTutorialMonsterUids.Add(pair.Key)),
+                $"教程第 {cell + 1} 房使用原生地图/阵营和全副本独立怪物 UID");
+            completeTutorialRun.FinishLoading();
+            foreach (ushort enemyUid in room.Monsters.Where(pair => pair.Value.Team == 100).Select(pair => pair.Key).ToArray())
+                Require(completeTutorialRun.TryKill(new TutorialDieMonsterRequest(enemyUid, 1, 0, 0, 0, 0, 0, 0), out _),
+                    "完整教程换房 fixture 经实际击杀状态机移除敌人");
+            Require(room.Cleared && room.Monsters.Count == 1 && room.Monsters.Single().Value.Id == 62525,
+                "清房后保留原生赛丽亚 NPC，不把友方角色算作敌人");
+            if (cell + 1 < canonicalTutorialMaps.Length)
+            {
+                Require(completeTutorialRun.Move(new TutorialMoveMapRequest(checked((byte)(cell + 1)), 0, 0)) == 0
+                    && !completeTutorialRun.Current.Loaded
+                    && BinaryPrimitives.ReadUInt16LittleEndian(WorldPackets.MoveTutorialDungeon(tutorial,
+                        completeTutorialRun.Current).Body.AsSpan(14)) == canonicalTutorialMaps[cell + 1],
+                    "CMD45 经真实房间状态切换并生成下一房原生 START_MAP");
+            }
+        }
+        Require(completeTutorialRun.Move(new TutorialMoveMapRequest(8, 0, 0)) == 21
+            && completeTutorialRun.Current.MapId == 61028,
+            "最终房间拒绝越界目标且保持当前房间");
+        using (var death = new PacketWriter())
+        {
+            death.U16(tutorialMonsterUidBase); death.U16(0); death.I32(0); death.I32(0);
+            death.U32(42); death.U32(1); death.Byte(1);
+            death.U16(273); death.U16(checked((ushort)tutorialAccount.Id)); death.U32(42); death.U16(1);
+            death.U16(455); death.U16(237); death.Byte(0); death.Byte(0);
+            death.Byte(0); death.Byte(0); death.U16(0); death.Byte(0);
+            death.I32(0); death.I32(0); death.Zeros(14); death.Bytes([0xA5, 0x5A, 0xC3, 0x3C, 0x96, 0x69, 0xF0, 0x0F]);
+            var parsedDeath = TutorialCombatPackets.ReadDieMonster(death.ToArray());
+            byte[] dieNotice = TutorialCombatPackets.DieMonsterNotification(parsedDeath.MonsterUniqueId, 0);
+            Require(parsedDeath.MonsterUniqueId == tutorialMonsterUidBase && parsedDeath.DamageHistory == 42
+                && parsedDeath.HitHistory == 1 && parsedDeath.SuppressRewards == 0
+                && dieNotice.AsSpan(0, 4).SequenceEqual(new byte[]
+                    { unchecked((byte)tutorialMonsterUidBase), unchecked((byte)(tutorialMonsterUidBase >> 8)), 0, 0 })
+                && dieNotice.AsSpan(4).SequenceEqual(new byte[] { 255, 0 }),
+                "CMD39 命中记录与 NOTI38 怪物消失通知按 85A 结构解码和编码");
+            Require(TutorialCombatPackets.DieMonsterNotification(parsedDeath.MonsterUniqueId, 3)
+                    .AsSpan(4).SequenceEqual(new byte[] { 0, 0 }),
+                "教程 Boss 死亡通知按原生非零角色类型发送当前钥匙数");
+        }
+        using (var move = new PacketWriter())
+        {
+            move.Byte(1); move.Byte(0); move.I32(0); move.I32(0); move.Byte(0); move.U16(0xA5B6);
+            for (int i = 0; i < 8; i++) move.U16(checked((ushort)(i + 10)));
+            for (int i = 0; i < 8; i++) move.U32(checked((uint)(0x1000 + i)));
+            move.U16(0xCAFE); move.I32(0x12345678); move.Bytes([0xA5, 0x5A, 0xC3, 0x3C, 0x96]);
+            var parsedMove = TutorialCombatPackets.ReadMoveMap(move.ToArray());
+            Require(parsedMove.X == 1 && parsedMove.Y == 0 && parsedMove.LayeredMap == 0
+                && parsedMove.TrapBits == 0xA5B6 && parsedMove.FirstClearCount == 10
+                && parsedMove.FirstMapPlayTime == 0x1000 && parsedMove.MapClearCount == 0xCAFE
+                && parsedMove.Dword4D == 0x12345678,
+                "CMD45 原生房间移动消息 u16 trap bits、数组偏移与末尾字段");
+        }
+        Require(WorldPackets.TutorialStoryPause(tutorialWorldUid, 1, 2)
+            .AsSpan().SequenceEqual(new byte[] { (byte)tutorialWorldUid, 0, 1, 2 }),
+            "85A 教程故事暂停响应按 NOTI170 原生字段顺序编码");
+        Require(WorldPackets.TutorialEntryVanished(tutorialLoaded, tutorialWorldUid)[3] == 255,
+            "CMD15 离开城镇通知使用原生区域哨兵 255");
+        short[] defaultGameOptions = NativeGameOptionPackets.Defaults();
+        byte[] gameOptionNotice = NativeGameOptionPackets.LoginNotification(defaultGameOptions);
+        Require(defaultGameOptions.Length == 38 && defaultGameOptions.All(value => value == short.MaxValue)
+            && gameOptionNotice.Length == 688
+            && BinaryPrimitives.ReadInt32LittleEndian(gameOptionNotice) == 76
+            && BinaryPrimitives.ReadInt16LittleEndian(gameOptionNotice.AsSpan(6)) == short.MaxValue
+            && BinaryPrimitives.ReadInt32LittleEndian(gameOptionNotice.AsSpan(80)) == 300
+            && BinaryPrimitives.ReadInt32LittleEndian(gameOptionNotice.AsSpan(384)) == 300
+            && NativeGameOptionPackets.GrowAvatarVisible(defaultGameOptions),
+            "原生 NOTI173 initializes all 38 options to 0x7fff and includes two fixed quick-chat payloads");
+        byte[] quickChatFixture = Enumerable.Range(0, NativeGameOptionPackets.QuickChatBytes * 2)
+            .Select(index => unchecked((byte)index)).ToArray();
+        byte[] populatedNotice = NativeGameOptionPackets.LoginNotification(defaultGameOptions, quickChatFixture);
+        Require(populatedNotice.AsSpan(84, NativeGameOptionPackets.QuickChatBytes)
+                .SequenceEqual(quickChatFixture.AsSpan(0, NativeGameOptionPackets.QuickChatBytes))
+            && populatedNotice.AsSpan(388, NativeGameOptionPackets.QuickChatBytes)
+                .SequenceEqual(quickChatFixture.AsSpan(NativeGameOptionPackets.QuickChatBytes)),
+            "NOTI173 preserves both persisted quick-chat slots at their native offsets");
+        var stagedQuickChat = NativeGameOptionPackets.ApplyQuickChat(new byte[600],
+            new(0, quickChatFixture.AsSpan(0, 300).ToArray()), false);
+        var flushedQuickChat = NativeGameOptionPackets.ApplyQuickChat(stagedQuickChat.Options,
+            new(1, quickChatFixture.AsSpan(300, 300).ToArray()), stagedQuickChat.Changed);
+        Require(stagedQuickChat.Changed && !stagedQuickChat.Flush && flushedQuickChat.Flush
+            && flushedQuickChat.Options.SequenceEqual(quickChatFixture),
+            "CMD365 stages quick-chat type0 and flushes the complete pair on final type1");
+        byte[] visibleDetail = WorldPackets.Detail(tutorialLoaded, tutorialWorldUid,
+            (byte)(NativeGameOptionPackets.CharacterBaseVisible | NativeGameOptionPackets.GrowAvatarVisibleFlag));
+        Require(visibleDetail.AsSpan(^3).SequenceEqual(new byte[] { 0, 1, 0 }),
+            "native USERINFO detail reflects the current grow-avatar visibility setting");
+        byte[] BuildPlayResult(byte memberCount)
+        {
+            using var writer = new PacketWriter();
+            writer.Byte(1); writer.U16(1); writer.Byte(memberCount);
+            for (int i = 0; i < memberCount; i++)
+            { writer.U16(checked((ushort)i)); writer.U32(checked((uint)(95 + i))); writer.Byte(0); }
+            writer.Byte(95); writer.I32(0); writer.I32(0);
+            for (int i = 0; i < 5; i++) writer.I32(0);
+            writer.Byte(0);
+            return writer.ToArray();
+        }
+        byte[] validPlayResult = BuildPlayResult(1);
+        var parsedPlayResult = SessionReports.PlayResult(validPlayResult);
+        Require(parsedPlayResult.ReportKind == 1 && parsedPlayResult.ShotCount == 1
+            && parsedPlayResult.Members.Length == 1 && parsedPlayResult.RankPoint == 95,
+            "CMD46 原生报告头及单成员记录");
+        Require(SessionReports.PlayResult(BuildPlayResult(0)).Members.Length == 0
+            && SessionReports.PlayResult(BuildPlayResult(4)).Members.Length == 4,
+            "CMD46 接受原生允许的零至四个成员槽");
+        byte[] HotkeyRequest(byte[] text)
+        {
+            using var writer = new PacketWriter(); writer.I32(text.Length); writer.Bytes(text); return writer.ToArray();
+        }
+        byte[] hotkeyText = System.Text.Encoding.ASCII.GetBytes("I01\t42\nC00\t-1\n");
+        var parsedHotkey = NativeHotkeyOptionPackets.Read(HotkeyRequest(hotkeyText));
+        Require(parsedHotkey.Text.SequenceEqual(hotkeyText)
+            && NativeHotkeyOptionPackets.KeyTypeForJob(10) == 1
+            && NativeHotkeyOptionPackets.KeyTypeForJob(11) == 0
+            && NativeHotkeyOptionPackets.Notification(1, hotkeyText).AsSpan()
+                .SequenceEqual(new byte[] { 1, (byte)hotkeyText.Length, 0, 0, 0 }.Concat(hotkeyText).ToArray()),
+            "CMD198 / NOTI452 preserve native key type and bounded hotkey records");
+        foreach (byte[] invalidHotkey in new[]
+        {
+            System.Text.Encoding.ASCII.GetBytes("I01\t42\nI01\t43\n"),
+            System.Text.Encoding.ASCII.GetBytes("I00\t42\n"),
+            System.Text.Encoding.ASCII.GetBytes("I01\t32768\n")
+        })
+        {
+            bool invalidHotkeyRejected = false;
+            try { _ = NativeHotkeyOptionPackets.Read(HotkeyRequest(invalidHotkey)); }
+            catch (InvalidDataException) { invalidHotkeyRejected = true; }
+            Require(invalidHotkeyRejected, "原生热键解析拒绝重复键/非法索引/越界数值");
+        }
+        bool HotkeyRequestRejected(byte[] request)
+        {
+            try { _ = NativeHotkeyOptionPackets.Read(request); return false; }
+            catch (InvalidDataException) { return true; }
+        }
+        Require(HotkeyRequestRejected([1, 0, 0, 0, (byte)'I'])
+            && HotkeyRequestRejected([1, 5, 0, 0, 0])
+            && HotkeyRequestRejected([0, 0, 0, 0, .. Enumerable.Repeat((byte)0xA5, 16)]),
+            "CMD198 拒绝截断文本、超容量声明和过长密文尾部");
+        foreach (var invalidHeader in new (int Offset, byte[] Bytes)[]
+        {
+            (0, [2]), (1, [2, 0]), (3, [5])
+        })
+        {
+            byte[] malformedPlayResult = (byte[])validPlayResult.Clone();
+            invalidHeader.Bytes.CopyTo(malformedPlayResult, invalidHeader.Offset);
+            bool malformedRejected = false;
+            try { _ = SessionReports.PlayResult(malformedPlayResult); }
+            catch (InvalidDataException) { malformedRejected = true; }
+            Require(malformedRejected, $"CMD46 拒绝非法原生报告头字段 {invalidHeader.Offset}");
+        }
+        foreach (byte[] boundedCipherTail in new[]
+        {
+            new byte[] { 0xA5, 0x5A, 0xC3 },
+            new byte[] { 0xA5, 0x5A, 0xC3, 0x3C, 0x96, 0x69 },
+            Enumerable.Repeat((byte)0xF1, 11).ToArray()
+        })
+        {
+            // Exercise the exact readers called by ServerHost, rather than
+            // proving only that the generic PacketReader can skip a tail.
+            var selectedDungeon = TutorialRequests.ReadSelectDungeon(
+                new byte[] { 0x13, 0x27, 0, 0, 0 }.Concat(boundedCipherTail).ToArray());
+            var changedFlag = TutorialRequests.ReadFlag(
+                new byte[] { 38, 0, 0, 0, 1 }.Concat(boundedCipherTail).ToArray());
+            var finishedLoading = TutorialRequests.ReadFinishLoading(
+                new byte[] { 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55 }
+                    .Concat(boundedCipherTail).ToArray());
+            var pausedStory = TutorialRequests.ReadStoryPause(
+                new byte[] { 0, 2 }.Concat(boundedCipherTail).ToArray());
+            var eplp = TutorialRequests.ReadEplp(new byte[] { 1, 2 }.Concat(boundedCipherTail).ToArray());
+            _ = TutorialRequests.ReadLevelUp(boundedCipherTail);
+            Require(selectedDungeon.DungeonId == 10003 && selectedDungeon.Difficulty == 0
+                && selectedDungeon.Mode == 0 && selectedDungeon.Flag == 0
+                && changedFlag.Flag == 38 && changedFlag.Reward == 1
+                && finishedLoading.InventoryChecksum == 0x11223344 && finishedLoading.SkillChecksum == 0x55667788
+                && pausedStory.PauseState == 0 && pausedStory.StoryType == 2
+                && eplp.Request == 1 && eplp.Command == 2,
+                "实际 CMD16/37/143/191/481/72 reader 保留固定字段并忽略有界非零加密尾部");
+        }
+        var skillRequest = TutorialRequests.ReadSkill(new byte[]
+        {
+            1, 0, 38, 0, 1, 0, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9
+        });
+        Require(skillRequest.Kind == 1 && skillRequest.Slot == 0 && skillRequest.SkillId == 38 && skillRequest.Value == 1,
+            "实际 CMD38 reader 消费六字节技能字段并忽略十字节非零加密尾部");
+        _ = TutorialRequests.ReadLevelUp([]);
+        var fixedTutorialReaders = new (ushort Command, Func<byte[], object> Read, byte[] Fields)[]
+        {
+            (16, requestBytes => TutorialRequests.ReadSelectDungeon(requestBytes), [0x13, 0x27, 0, 0, 0]),
+            (37, requestBytes => TutorialRequests.ReadFinishLoading(requestBytes), [1, 0, 0, 0, 2, 0, 0, 0]),
+            (38, requestBytes => TutorialRequests.ReadSkill(requestBytes), [1, 0, 38, 0, 1, 0]),
+            (143, requestBytes => TutorialRequests.ReadFlag(requestBytes), [38, 0, 0, 0, 1]),
+            (191, requestBytes => TutorialRequests.ReadStoryPause(requestBytes), [0, 2]),
+            (72, requestBytes => TutorialRequests.ReadEplp(requestBytes), [1, 2]),
+            (481, requestBytes => TutorialRequests.ReadLevelUp(requestBytes), [])
+        };
+        foreach (var reader in fixedTutorialReaders)
+        {
+            if (reader.Fields.Length > 0)
+            {
+                bool truncatedRejected = false;
+                try { _ = reader.Read(reader.Fields[..^1]); }
+                catch (InvalidDataException) { truncatedRejected = true; }
+                Require(truncatedRejected, $"CMD{reader.Command} 拒绝固定字段截断");
+            }
+            bool oversizedTailRejected = false;
+            try { _ = reader.Read(reader.Fields.Concat(new byte[16]).ToArray()); }
+            catch (InvalidDataException) { oversizedTailRejected = true; }
+            Require(oversizedTailRejected, $"CMD{reader.Command} 拒绝超过加密填充上限的附加数据");
+        }
+        var lowFlag = reopened.SetTutorialFlag(tutorialAccount.Id, tutorialRole.Id, 30);
+        Require(lowFlag.Changed && (lowFlag.State.TutorialFlags & (1u << 30)) != 0,
+            "CMD143 低位教程标志按原生位图设置");
+        var escaladeFlag = reopened.SetTutorialFlag(tutorialAccount.Id, tutorialRole.Id, 38);
+        Require(escaladeFlag.Changed && escaladeFlag.State.EscaladeTutorialFlags[0] == (1 << 6),
+            "CMD143 Escalade flag 38 映射到独立字节位图");
+        var flagAfterReload = new LocalStore(Path.Combine(testRoot, "native85.db"))
+            .LoadCharacter(tutorialAccount.Id, tutorialRole.Id, templates[11], archive);
+        Require(flagAfterReload.State.EscaladeTutorialFlags[0] == (1 << 6),
+            "CMD143 Escalade 位图跨数据库重载保留");
+        var duplicateFlag = reopened.SetTutorialFlag(tutorialAccount.Id, tutorialRole.Id, 38);
+        Require(!duplicateFlag.Changed && duplicateFlag.State.EscaladeTutorialFlags[0] == (1 << 6),
+            "CMD143 重复教程标志幂等且不重复触发奖励");
+        var allFlags = reopened.SetTutorialFlag(tutorialAccount.Id, tutorialRole.Id, 77);
+        Require(allFlags.Changed && allFlags.State.TutorialFlags == uint.MaxValue
+            && allFlags.State.EscaladeTutorialFlags.Take(5).All(value => value == byte.MaxValue)
+            && allFlags.State.EscaladeTutorialFlags[5] == 0x3F
+            && allFlags.State.EscaladeTutorialFlags.Skip(6).All(value => value == 0),
+            "CMD143 flag 77 按原生语义置满 0..77");
+        var duplicateAllFlags = reopened.SetTutorialFlag(tutorialAccount.Id, tutorialRole.Id, 77);
+        Require(!duplicateAllFlags.Changed, "CMD143 flag 77 重复请求保持幂等");
+        var tutorialPersisted = new LocalStore(Path.Combine(testRoot, "native85.db"))
+            .LoadCharacter(tutorialAccount.Id, tutorialRole.Id, templates[11], archive);
+        Require(tutorialPersisted.State.TutorialFlags == uint.MaxValue
+            && tutorialPersisted.State.EscaladeTutorialFlags.Take(5).All(value => value == byte.MaxValue)
+            && tutorialPersisted.State.EscaladeTutorialFlags[5] == 0x3F
+            && tutorialPersisted.State.EscaladeTutorialFlags.Skip(6).All(value => value == 0),
+            "CMD143 教程标志独立持久化，不伪造未被原生选角成功 ACK 证明的包字段");
+        bool wrongLevelUpRoomRejected = false;
+        try { reopened.TutorialLevelUp(tutorialAccount.Id, tutorialRole.Id, templates[11], archive, 61024); }
+        catch (InvalidDataException) { wrongLevelUpRoomRejected = true; }
+        Require(wrongLevelUpRoomRejected && NativeTutorial.LevelUpMapId == 61023
+            && tutorial.Maps[(1, 0)].SequenceEqual(new[] { 61023 })
+            && reopened.Characters(tutorialAccount.Id).Single().Level == 1,
+            "CMD481 使用 IDA 0xEE5F 与 PVF 第二房 61023，错误房间不修改角色");
+        var tutorialLevelTwo = reopened.TutorialLevelUp(tutorialAccount.Id, tutorialRole.Id,
+            templates[11], archive, 61023);
+        int levelTwoExp = NativeCharacterInitialData.LevelExperience(archive, 2);
+        Require(tutorialLevelTwo.Character.Level == 2 && tutorialLevelTwo.State.Experience == levelTwoExp
+            && tutorialLevelTwo.State.Sp == tutorialLoaded.State.Sp + NativeCharacterInitialData.SpAtLevelUp(archive, 2)
+            && tutorialLevelTwo.State.Stats.AsSpan().SequenceEqual(NativeCharacterInitialData.LevelTwoStatBytes(archive, templates[11]))
+            && WorldPackets.Experience(tutorialLevelTwo).Length == 49
+            && WorldPackets.Experience(tutorialLevelTwo)[0] == 2
+            && BinaryPrimitives.ReadInt32LittleEndian(WorldPackets.Experience(tutorialLevelTwo).AsSpan(1)) == levelTwoExp,
+            "CMD481 按原生经验/SP/职业成长表事务升至二级并生成 NOTI37");
+        Require(NativeTutorial.MeetsEntryRequirements(tutorialLoaded, tutorial)
+            && NativeTutorial.MeetsEntryRequirements(tutorialLevelTwo, tutorial)
+            && !NativeTutorial.MeetsEntryRequirements(loadedWorld, tutorial),
+            "教程入口按 PVF 最低等级接受一级及已升级的同职业角色，不把最低等级误作唯一等级");
+        var tutorialReloaded = new LocalStore(Path.Combine(testRoot, "native85.db"))
+            .LoadCharacter(tutorialAccount.Id, tutorialRole.Id, templates[11], archive);
+        Require(tutorialReloaded.Character.Level == 2 && tutorialReloaded.State.Experience == levelTwoExp
+            && tutorialReloaded.State.Sp == tutorialLevelTwo.State.Sp,
+            "CMD481 等级、经验和 SP 原子持久化且重载不重复发放");
+        rejected = false;
+        try { reopened.TutorialLevelUp(tutorialAccount.Id, tutorialRole.Id, templates[11], archive, 61023); }
+        catch (InvalidDataException) { rejected = true; }
+        Require(rejected, "CMD481 已升级角色不得重复领取升级经验或 SP");
+        var reopenedWorld = new LocalStore(Path.Combine(testRoot, "native85.db"))
+            .LoadCharacter(account.Id, worldRole.Id, templates[worldRole.Job], archive);
+        Require(reopenedWorld.State.Items.Length == loadedWorld.State.Items.Length
+            && reopenedWorld.State.Skills.Length == loadedWorld.State.Skills.Length,
+            "世界入口状态重开后保持持久化，不重复发放初始数据");
+        byte[] login = LobbyPackets.Login(account, worldChannel);
+        var loginReader = new PacketReader(login); Require(loginReader.Byte() == 1, "登录成功状态");
+        Require(int.Parse(loginReader.Ascii(20)) == account.Id, "客户端收到非零数字 UID，非账号显示名");
+        Require(loginReader.Byte() == 0 && loginReader.Byte() == 0 && loginReader.Byte() == 1,
+            "希罗克登录 ACK 使用原生移动认证豁免位");
+        loginReader.Bytes(5); Require(loginReader.I32() == account.Id, "账号 ID 与数字身份一致");
+        Require(loginReader.Ascii(15) == "127.0.0.1", "Relay IP 使用实际 DSTR 长度");
+        Require(loginReader.I32() == 0 && loginReader.I32() == 0, "未配置中继的端口字段对齐");
+        var role = reopened.Characters(account.Id).Single();
+        var other = reopened.Login("other-owner-test", 20, 1);
+        var now = DateTimeOffset.UtcNow;
+        Require(reopened.Delete(other.Id, role.Id, roleName, now.AddDays(1)) == 21
+            && reopened.Delete(account.Id, role.Id, "WrongName"u8.ToArray(), now.AddDays(1)) == 21,
+            "删除校验账号归属与名称，不能越权删除");
+        Require(reopened.Delete(account.Id, role.Id, roleName, now) == 22
+            && reopened.Characters(account.Id).Count == 1, "按原版拒绝当天建角当天删除，角色仍在");
+        Require(reopened.Delete(account.Id, role.Id, roleName, now.AddDays(1)) == 0
+            && reopened.Characters(account.Id).Count == 0, "允许删除后事务提交并移出角色列表");
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(testRoot, "native85.db")}"))
+        {
+            db.Open(); using var query = db.CreateCommand();
+            query.CommandText = "SELECT COUNT(*) FROM character_deletions d JOIN characters c ON c.id=d.character_id JOIN character_items i ON i.character_id=c.id WHERE c.slot<0";
+            Require(Convert.ToInt32(query.ExecuteScalar()) == templates[0].StartingItems.Count,
+                "软删除保留角色、删除时间与全部初始物品");
+        }
+        Require(reopened.Delete(account.Id, role.Id, roleName, now.AddDays(1)) == 21
+            && reopened.Create(account, roleName, templates[0]) == 24, "重复删除被拒绝，已删角色名保持保留");
+        Require(reopened.Create(account, "NextRole"u8.ToArray(), templates[0]) == 0
+            && reopened.Characters(account.Id).Single().Slot == 0, "删除释放槽位，后续建角可复用");
+        var persisted = new LocalStore(Path.Combine(testRoot, "native85.db")).Characters(account.Id);
+        Require(persisted.Count == 1 && persisted[0].Id != role.Id, "重开后只发布活动角色，不复活删除记录");
+        // Independent CMD6 fixture: slot 0, four CP950/ASCII bytes, cipher padding.
+        var deleteRequest = LobbyPackets.ReadDelete([0, 4, 0, 0, 0, 84, 101, 115, 116, 0xA5, 0x5A, 0xC3, 0x3C, 0x96, 0x69, 0xF0]);
+        Require(deleteRequest.Slot == 0 && deleteRequest.Name.AsSpan().SequenceEqual("Test"u8), "原版 CMD6 单字节索引与 DSTR 解析，忽略非零加密尾部");
+        rejected = false;
+        try { LobbyPackets.ReadDelete([0, 18, 0, 0, 0, 84]); } catch (InvalidDataException) { rejected = true; }
+        Require(rejected, "拒绝 CMD6 截断名称");
+        Require(LobbyPackets.DeleteResult(0).AsSpan().SequenceEqual(new byte[] { 1, 0 })
+            && LobbyPackets.DeleteResult(22).AsSpan().SequenceEqual(new byte[] { 0, 22 }), "CMD6 成功附事件标记，失败附原版错误码");
+        Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(testRoot, "wire"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkRecoverySelfTest.Run(archive, Path.Combine(testRoot, "wire-clear-recovery"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkDropPickupSelfTest.Run(archive, Path.Combine(testRoot, "wire-drop-pickup"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativePvfRuntimeSelfTest.Run(archive, Path.Combine(testRoot, "pvf-runtime"));
+        workspace.Complete();
+        Require(true, "真实加密 TCP 回环：重连选角、可见区域、异常包后续接、清怪换房、第二房升级与返回选角");
+        Console.WriteLine("NATIVE85_FOUNDATION：通过；不代表客户端建角/进入世界实机验收通过。");
+    }
+}

@@ -1,0 +1,115 @@
+using System.Buffers.Binary;
+using Native85Server.Data;
+using Native85Server.Protocol;
+using Native85Server.Runtime;
+
+namespace Native85Server.Verification;
+
+internal static class NativeMonsterGroundPickupSelfTest
+{
+    internal static void Run(NativePvfArchive archive, string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string database = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(database);
+        var account = store.Login("monster-ground-pickup", 20, 1);
+        var template = CharacterTemplates.Load(archive)[11];
+        if (store.Create(account, "GroundPickup"u8.ToArray(), template) != 0)
+            throw new InvalidDataException("Could not create isolated ground-pickup character.");
+        var character = store.Characters(account.Id).Single();
+        var loaded = store.LoadCharacter(account.Id, character.Id, template, archive);
+        var scene = NativeTutorial.Load(archive, 11, NativeMapCatalog.For(archive));
+        var monster = scene.Monsters[61022].First(value => value.Team == 100);
+        WorldItem FindDrop(Func<WorldItem, bool> predicate, string owner)
+        {
+            for (uint seed = 1; seed <= 4096; seed++)
+            {
+                IReadOnlyList<WorldItem> generated;
+                try
+                {
+                    generated = NativeTutorialMonsterDropGenerator.CreateForTest(archive, seed)
+                        .Generate(scene, 61022, monster, suppressRandomDrop: 0,
+                            characterLevel: loaded.Character.Level, characterMoney: loaded.State.Money,
+                            characterLuckPoint: loaded.State.LuckPoint);
+                }
+                catch (NotSupportedException)
+                {
+                    continue;
+                }
+                var result = generated.FirstOrDefault(predicate);
+                if (result != null) return result;
+            }
+            throw new InvalidDataException($"The verified tutorial generator did not yield {owner} in 4096 independent native seeds.");
+        }
+        var generatedStackable = FindDrop(item => item.ItemId != 0, "a stackable item");
+        var generatedGold = FindDrop(item => item.ItemId == 0, "gold currency");
+
+        var registry = new NativeGroundItemRegistry(0);
+        var drops = registry.Prepare([generatedStackable, generatedGold], checked((ushort)monster.Id), amplifierResolved: true);
+        byte[] die = MonsterDropPackets.TutorialDieMonster(0x4567, 0, drops, NativeItemCatalog.For(archive));
+        Check(die[2] == drops.Length && drops.Any(drop => drop.Item.ItemId == generatedStackable.ItemId)
+            && drops.Any(drop => drop.Item.ItemId == 0),
+            "CMD39 NOTI38 serializes the actual prepared weighted PVF drop rows");
+        Check(registry.CommitPrepared(drops), "room map atomically commits prepared map-local drop UIDs");
+        var room = new TutorialRoom(scene.StartX, scene.StartY, 61022, 1234, 0,
+            new Dictionary<ushort, TutorialMonster>());
+        Check(room.GroundItems.CommitPrepared(drops), "revisited tutorial room retains the committed map item registry");
+        byte[] revisitPacket = WorldPackets.TutorialMap(scene, room);
+        Check(revisitPacket[17] == 2
+            && BinaryPrimitives.ReadUInt16LittleEndian(revisitPacket.AsSpan(19)) == drops[0].UniqueId
+            && BinaryPrimitives.ReadInt32LittleEndian(revisitPacket.AsSpan(21)) == drops[0].Item.ItemId
+            && BinaryPrimitives.ReadInt32LittleEndian(revisitPacket.AsSpan(25)) == drops[0].Item.WireAddInfo
+            && revisitPacket[50] == 0 && revisitPacket[51] == 0 && revisitPacket[52] == byte.MaxValue,
+            "native NOTI29 re-entry packet publishes retained map items with PutItem field order before hell/ridable/seat tail");
+        byte[] firstMapItem = revisitPacket.AsSpan(18, 16).ToArray();
+        Check(firstMapItem[0] == 0
+            && BinaryPrimitives.ReadUInt16LittleEndian(firstMapItem.AsSpan(1)) == drops[0].UniqueId
+            && BinaryPrimitives.ReadInt32LittleEndian(firstMapItem.AsSpan(3)) == drops[0].Item.ItemId
+            && BinaryPrimitives.ReadInt32LittleEndian(firstMapItem.AsSpan(7)) == drops[0].Item.WireAddInfo
+            && BinaryPrimitives.ReadUInt16LittleEndian(firstMapItem.AsSpan(11)) == drops[0].Item.Durability
+            && firstMapItem[13] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(firstMapItem.AsSpan(14)) == 0,
+            "NOTI29 START_MAP re-entry rows match client sub_58A7C0 item reader and native MapInfo::items_ PutItem");
+        var target = drops.Single(drop => drop.Item.ItemId == generatedStackable.ItemId);
+        Check(registry.TryGet(target.UniqueId, out var registered) && ReferenceEquals(registered, target),
+            "CMD43 resolves the server-owned ground item from the current room UID registry");
+
+        var picked = store.PickupMonsterStackable(account.Id, character.Id, template, archive, target.Item);
+        Check(picked.Error == 0 && picked.DestinationSlot >= 0,
+            "CMD43 inserts the selected ground stackable into the actual inventory transaction");
+        Check(registry.RemoveAfterCommit(target.UniqueId, target)
+            && !registry.TryGet(target.UniqueId, out _),
+            "the map UID is consumed only after the durable inventory commit");
+        Check(room.GroundItems.RemoveAfterCommit(target.UniqueId, target)
+            && WorldPackets.TutorialMap(scene, room)[17] == 1,
+            "re-entering the room after pickup republishes only the remaining ground item");
+        byte[] get = MonsterItemPickupPackets.SuccessNotification(target, 0x1234,
+            picked.DestinationSlot, picked.NotificationCategory);
+        Check(BinaryPrimitives.ReadUInt16LittleEndian(get) == target.UniqueId
+            && BinaryPrimitives.ReadUInt16LittleEndian(get.AsSpan(2)) == 0x1234
+            && BinaryPrimitives.ReadUInt16LittleEndian(get.AsSpan(14)) == picked.DestinationSlot,
+            "NOTI39 acknowledges the committed pickup slot with the room UID and picking world UID");
+
+        var gold = drops.Single(drop => drop.Item.ItemId == 0);
+        var goldPickup = store.PickupMonsterGold(account.Id, character.Id, template, archive, gold.Item.Count);
+        Check(goldPickup.Error == 0 && goldPickup.Gained <= gold.Item.Count
+            && registry.RemoveAfterCommit(gold.UniqueId, gold)
+            && !registry.TryGet(gold.UniqueId, out _),
+            "key-zero gold commits through the PVF level limit before its room UID is consumed");
+        byte[] goldGet = MonsterItemPickupPackets.GoldSuccessNotification(gold, 0x1234, goldPickup.Gained);
+        Check(BinaryPrimitives.ReadUInt16LittleEndian(goldGet) == gold.UniqueId
+            && BinaryPrimitives.ReadInt32LittleEndian(goldGet.AsSpan(5)) == goldPickup.Gained,
+            "NOTI39 currency receiver payload reports the durable gold amount");
+
+        var reloaded = store.LoadCharacter(account.Id, character.Id, template, archive);
+        Check(reloaded.State.Items.Any(item => item.ItemId == target.Item.ItemId
+                && item.Count >= target.Item.Count && item.Slot == picked.DestinationSlot)
+            && reloaded.State.Money == loaded.State.Money + goldPickup.Gained,
+            "the end-to-end monster drop/pickup durably commits its stackable and key-zero currency item");
+        Console.WriteLine($"PASS tutorial CMD39 -> room MapInfo UIDs -> CMD43 SQLite pickup -> NOTI39 stackable={target.Item.ItemId} gold={goldPickup.Gained} slots={target.UniqueId}/{gold.UniqueId}");
+    }
+
+    private static void Check(bool condition, string operation)
+    {
+        if (!condition) throw new InvalidDataException("Native monster-ground-pickup selftest failed: " + operation);
+    }
+}

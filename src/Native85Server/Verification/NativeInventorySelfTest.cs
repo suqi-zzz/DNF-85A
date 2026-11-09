@@ -1,0 +1,385 @@
+using System.Buffers.Binary;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Native85Server.Data;
+using Native85Server.Protocol;
+using Native85Server.Runtime;
+
+namespace Native85Server.Verification;
+
+internal static class NativeInventorySelfTest
+{
+    internal static void Run(NativePvfArchive archive, string directory, CharacterTemplate template)
+    {
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(path);
+        var account = store.Login("inventory-regression", 20, 1);
+        LoadedCharacter Create(string name)
+        {
+            Check(store.Create(account, System.Text.Encoding.ASCII.GetBytes(name), template) == 0, "create inventory fixture");
+            var character = store.Characters(account.Id).Last();
+            return store.LoadCharacter(account.Id, character.Id, template, archive);
+        }
+        LoadedCharacter Reload(LoadedCharacter role) => store.LoadCharacter(account.Id, role.Character.Id, template, archive);
+        var role = Create("InventoryNew");
+        Check(role.State.LuckPoint == 0 && Reload(role).State.LuckPoint == 0,
+            "new 85A roles start with native zero LuckPoint and keep it across world-state persistence");
+        var definitions = NativeItemCatalog.For(archive);
+        var pickupRole = Create("PickupInventory");
+        var potionDefinition = definitions.Get(8474);
+        var groundPotion = new NativeItemFactory(1, 5489).CreateMonsterStackable(potionDefinition, 1).Item;
+        var picked = store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive, groundPotion);
+        Check(picked.Error == 0 && picked.DestinationSlot == 3
+            && Reload(pickupRole).State.Items.Single(item => item.ItemId == 8474).Count == 1,
+            "ground stackable pickup commits the first native quick-slot insertion before reporting its slot");
+        var mergedPickup = store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive,
+            groundPotion with { Count = 2 });
+        Check(mergedPickup.Error == 0 && mergedPickup.DestinationSlot == picked.DestinationSlot
+            && Reload(pickupRole).State.Items.Single(item => item.ItemId == 8474).Count == 3,
+            "ground stackable pickup persists a same-slot quantity merge transactionally");
+        string beforeUnsupportedPickup = JsonSerializer.Serialize(Reload(pickupRole).State);
+        Check(store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive,
+                groundPotion with { ItemId = int.MaxValue }).Error == 23
+            && JsonSerializer.Serialize(Reload(pickupRole).State) == beforeUnsupportedPickup,
+            "invalid ground item identity is rejected without mutating the durable inventory");
+        var goldRole = Create("PickupGold");
+        var goldPickup = store.PickupMonsterGold(account.Id, goldRole.Character.Id, template, archive, 1234);
+        int expectedGold = Math.Min(1234, NativeGoldLimits.Load(archive).AtLevel(goldRole.Character.Level));
+        Check(goldPickup.Error == 0 && goldPickup.Gained == expectedGold
+            && Reload(goldRole).State.Money == expectedGold,
+            "ground currency pickup applies the current PVF per-level money limit in its own durable transaction");
+        var initialWeaponDefinition = definitions.Get(role.State.Items.Single(item => item.Slot == 11).ItemId);
+        Check(role.State.InventoryCapacity == 0
+            && initialWeaponDefinition.StorageSlots(0).SequenceEqual(Enumerable.Range(9, 40))
+            && initialWeaponDefinition.StorageSlots(8).SequenceEqual(Enumerable.Range(9, 48))
+            && initialWeaponDefinition.StorageSlots(16).SequenceEqual(Enumerable.Range(9, 56)),
+            "native expansion values0/8/16 expose40/48/56 slots without granting locked positions");
+        var weapon = role.State.Items.Single(item => item.Location == "equipment" && item.Slot == 11);
+        Check(!role.State.Items.Any(item => item.Location == "main") && role.State.InventoryRevision == 1,
+            "new weapon is equipped once with no inventory duplicate");
+        var unequip = new InventoryMoveRequest(3, 11, (uint)weapon.ItemId, 0, 0, 9, 0, 0, 0, 0);
+        var removed = store.MoveInventory(account.Id, role.Character.Id, template, archive, unequip);
+        Check(removed.Error == 0 && Reload(role).State.Items.Single(item => item.ItemId == weapon.ItemId).Slot == 9
+            && !Reload(role).State.Items.Any(item => item.Location == "equipment" && item.Slot == 11),
+            "manual unequip survives reload without forced re-equipping");
+        string beforeLockedMove = JsonSerializer.Serialize(Reload(role).State);
+        Check(store.MoveInventory(account.Id, role.Character.Id, template, archive,
+            new(0, 9, (uint)weapon.ItemId, 0, 0, 49, 0, 0, 0, 0)).Error != 0
+            && JsonSerializer.Serialize(Reload(role).State) == beforeLockedMove,
+            "an unexpanded inventory cannot move an owned item into the first locked equipment-page slot");
+        var equip = new InventoryMoveRequest(0, 9, (uint)weapon.ItemId, 0, 3, 11, 0, 0, 0, 0);
+        string beforeReject = JsonSerializer.Serialize(Reload(role).State);
+        Check(store.MoveInventory(account.Id, role.Character.Id, template, archive, equip with { SourceItem = 1 }).Error != 0
+            && store.MoveInventory(account.Id, role.Character.Id, template, archive, equip with { DestinationSlot = 13 }).Error != 0
+            && JsonSerializer.Serialize(Reload(role).State) == beforeReject, "invalid item identity and equipment slot preserve inventory");
+        Check(store.MoveInventory(account.Id, role.Character.Id, template, archive, equip).Error == 0,
+            "owned starting weapon can be equipped again");
+        int durabilityBefore = Reload(role).State.Items.Single(item => item.Slot == 11).Durability;
+        Check(store.UseEquipment(account.Id, role.Character.Id, template, archive, 11).Error == 0
+            && Reload(role).State.Items.Single(item => item.Slot == 11).Durability == durabilityBefore - 1
+            && store.UseEquipment(account.Id, role.Character.Id, template, archive, 26).Error == 19
+            && store.UseEquipment(account.Id, role.Character.Id, template, archive, 27).Error == 1,
+            "native equipment use persists one durability decrement and rejects empty or invalid slots");
+
+        // Reproduce both historical stores: an old sidecar has main slot 9,
+        // whereas the earlier creation-only table recorded its gift at slot 0.
+        foreach (bool sidecar in new[] { true, false })
+        {
+            var legacy = Create(sidecar ? "LegacySidecar" : "LegacyRows");
+            using var db = new SqliteConnection($"Data Source={path}"); db.Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "SELECT id FROM character_items WHERE character_id=$id AND slot=11 AND location='equipment'";
+            command.Parameters.AddWithValue("$id", legacy.Character.Id);
+            long rowId = Convert.ToInt64(command.ExecuteScalar());
+            command.CommandText = "UPDATE character_items SET location='main',slot=$slot WHERE id=$row";
+            command.Parameters.AddWithValue("$slot", sidecar ? 9 : 0); command.Parameters.AddWithValue("$row", rowId);
+            command.ExecuteNonQuery();
+            command.Parameters.Clear(); command.Parameters.AddWithValue("$id", legacy.Character.Id);
+            if (sidecar)
+            {
+                var old = legacy.State with { InventoryRevision = 0, Items = legacy.State.Items.Select(item => item.Slot == 11
+                    ? item with { Location = "main", Slot = 9, Durability = 7 } : item).ToArray() };
+                command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+                command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(old));
+            }
+            else command.CommandText = "DELETE FROM character_world_state WHERE character_id=$id";
+            command.ExecuteNonQuery();
+            var migrated = Reload(legacy);
+            command.Parameters.Clear(); command.Parameters.AddWithValue("$row", rowId);
+            command.CommandText = "SELECT location||':'||slot||':'||count FROM character_items WHERE id=$row";
+            Check(Equals(command.ExecuteScalar(), "equipment:11:1")
+                && migrated.State.Items.Count(item => item.ItemId == weapon.ItemId) == 1
+                && (!sidecar || migrated.State.Items.Single(item => item.Slot == 11).Durability == 7),
+                "legacy starting weapon migration retains row identity, quantity and durability");
+        }
+
+        var rewards = NativeTutorialRewards.Load(archive);
+        var itemCatalog = NativeItemCatalog.For(archive);
+        var oldStack = role.State with { Items = [..role.State.Items, new WorldItem("main", 3, 8474, 7, 0, true, 1000)] };
+        var mergedReward = LocalStore.InsertNativeItems(oldStack, [(8474, 1)], itemCatalog);
+        Check(mergedReward.State.Items.Single(item => item.ItemId == 8474).Count == 8
+            && mergedReward.Changed.Single() == new ItemGrant(3, 8474, 1),
+            "native grant ACK reports the added quantity separately from the resulting stack total");
+        var realQuestItems = LocalStore.InsertNativeItems(role.State, [(1055, 3), (1004, 3), (100260012, 1)], itemCatalog);
+        var questBoots = realQuestItems.State.Items.Single(item => item.ItemId == 100260012);
+        Check(realQuestItems.State.Items.Single(item => item.ItemId == 1055).Count == 3
+            && realQuestItems.State.Items.Single(item => item.ItemId == 1004).Count == 3
+            && questBoots.Location == "main" && questBoots.Slot == 9 && questBoots.Durability == 20
+            && itemCatalog.Get(100260012).CanEquip(role.Character, 16)
+            && !itemCatalog.Get(100260012).CanEquip(role.Character, 11),
+            "real first-quest items resolve through stackable/equipment lists with native shoes slot16 and durability");
+        var awarded = store.SetTutorialFlag(account.Id, role.Character.Id, 38, rewards, 1);
+        var potion = awarded.RewardItems!.Single();
+        byte[] ack = InventoryPackets.TutorialReward(awarded.RewardItems!, awarded.State);
+        Check(awarded.Changed && potion.Slot == 3 && potion.ItemId == 8474 && potion.Count == 1
+            && Reload(role).State.Items.Single(item => item.ItemId == 8474).StackLimit == 1000
+            && ack.Length == 12 && ack[0] == 1 && ack[1] == 1
+            && BinaryPrimitives.ReadUInt16LittleEndian(ack.AsSpan(2)) == 3
+            && BinaryPrimitives.ReadInt32LittleEndian(ack.AsSpan(4)) == 8474
+            && BinaryPrimitives.ReadInt32LittleEndian(ack.AsSpan(8)) == 1,
+            "PVF flag38 inserts one HP potion into quickslot3 with native reward ACK");
+        Check(store.SetTutorialFlag(account.Id, role.Character.Id, 38, rewards, 1).RewardItems == null
+            && Reload(role).State.Items.Single(item => item.ItemId == 8474).Count == 1,
+            "repeated reward request does not duplicate the potion");
+        // Reproduce an owned stack built by ordinary gameplay, then exercise
+        // the actual persisted split and merge owners rather than a model.
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            var existing = Reload(role).State;
+            var stacked = existing with { Items = [..existing.Items.Select(item => item.ItemId == 8474 ? item with { Count = 8 } : item),
+                new WorldItem("main", 65, 8474, 3, 0, true, 1000)] };
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id; UPDATE character_items SET count=8 WHERE character_id=$id AND item_id=8474; INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',65,8474,3)";
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(stacked)); command.Parameters.AddWithValue("$id", role.Character.Id);
+            command.ExecuteNonQuery();
+        }
+        var stackSwap = new InventoryMoveRequest(0, 3, 8474, 8, 0, 65, 8474, 0, 0, 0);
+        Check(store.MoveInventory(account.Id, role.Character.Id, template, archive, stackSwap).Error == 0
+            && Reload(role).State.Items.Single(item => item.Location == "main" && item.Slot == 3).Count == 3
+            && Reload(role).State.Items.Single(item => item.Location == "main" && item.Slot == 65).Count == 8,
+            "native CMD19 swaps both complete stacks even when their item IDs match");
+        var missed = Create("MissedReward");
+        store.SetTutorialFlag(account.Id, missed.Character.Id, 38);
+        Check(store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems?.Count == 1
+            && store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems == null,
+            "confirmed historical reward is recovered exactly once");
+        var consume = new InventoryConsumeRequest(0, [new(0, 3, 8474, 1)], 0);
+        Check(store.ConsumeItems(account.Id, missed.Character.Id, template, archive,
+                consume with { Items = [new(0, 3, 8474, 2)] }) == null
+            && Reload(missed).State.Items.Single(item => item.ItemId == 8474).Count == 1,
+            "over-consumption leaves the owned potion intact");
+        Check(store.ConsumeItems(account.Id, missed.Character.Id, template, archive, consume) != null
+            && !Reload(missed).State.Items.Any(item => item.ItemId == 8474)
+            && store.ConsumeItems(account.Id, missed.Character.Id, template, archive, consume) == null
+            && store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems == null,
+            "consumption commits once and its receipt prevents reward recovery after use");
+
+        var cooldownRole = Create("StackableCooldown");
+        var cooldownInsert = LocalStore.InsertNativeItems(cooldownRole.State, [(2600027, 2)], itemCatalog);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand(); command.Transaction = transaction;
+            command.Parameters.AddWithValue("$id", cooldownRole.Character.Id);
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(cooldownInsert.State));
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; command.ExecuteNonQuery();
+            foreach (var grant in cooldownInsert.Changed)
+            {
+                command.Parameters.Clear(); command.Parameters.AddWithValue("$id", cooldownRole.Character.Id);
+                command.Parameters.AddWithValue("$slot", grant.Slot); command.Parameters.AddWithValue("$item", grant.ItemId);
+                command.Parameters.AddWithValue("$count", grant.Count);
+                command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,$item,$count)";
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+        var cooldownItem = cooldownInsert.Changed.Single();
+        var cooldownRequest = new NativeStackableUseRequest(checked((ushort)cooldownItem.Slot), 0, 1, 2600027, 0);
+        var stackableUseTime = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        var cooldownUse = store.UseStackable(account.Id, cooldownRole.Character.Id, template, archive,
+            cooldownRequest, 5, 2, false, stackableUseTime);
+        long cooldownExpiry = cooldownUse.Loaded.State.CoolTimeItems.Single().ExpireUtcSecond;
+        Check(cooldownUse.Error == 0 && cooldownUse.CoolTimeChanged && cooldownExpiry == 1800001800
+            && Reload(cooldownRole).State.Items.Single(item => item.ItemId == 2600027).Count == 1,
+            "CMD44 inventory transaction consumes one item and saves PVF 1800-second cooldown");
+        var deniedCooldown = store.UseStackable(account.Id, cooldownRole.Character.Id, template, archive,
+            cooldownRequest, 5, 2, false, stackableUseTime.AddSeconds(599));
+        Check(deniedCooldown.Error == 19
+            && Reload(cooldownRole).State.Items.Single(item => item.ItemId == 2600027).Count == 1,
+            "CMD44 cooldown denies early reuse without consuming inventory");
+        var expiredCooldown = store.UseStackable(account.Id, cooldownRole.Character.Id, template, archive,
+            cooldownRequest, 5, 2, false, DateTimeOffset.FromUnixTimeSeconds(cooldownExpiry));
+        Check(expiredCooldown.Error == 0
+            && expiredCooldown.Loaded.State.CoolTimeItems.Single().ExpireUtcSecond == cooldownExpiry + 1800
+            && !Reload(cooldownRole).State.Items.Any(item => item.ItemId == 2600027),
+            "CMD44 accepts reuse at the exact native expire_tick equality boundary");
+
+        var overflowRole = Create("StackableCooldownOverflow");
+        var overflowInsert = LocalStore.InsertNativeItems(overflowRole.State, [(2600027, 2)], itemCatalog);
+        var fullCooldownState = overflowInsert.State with
+        {
+            CoolTimeItems = Enumerable.Range(100000, 50)
+                .Select(id => new WorldCoolTimeItem(id, 1800000300)).ToArray()
+        };
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand(); command.Transaction = transaction;
+            command.Parameters.AddWithValue("$id", overflowRole.Character.Id);
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(fullCooldownState));
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; command.ExecuteNonQuery();
+            foreach (var grant in overflowInsert.Changed)
+            {
+                command.Parameters.Clear(); command.Parameters.AddWithValue("$id", overflowRole.Character.Id);
+                command.Parameters.AddWithValue("$slot", grant.Slot); command.Parameters.AddWithValue("$item", grant.ItemId);
+                command.Parameters.AddWithValue("$count", grant.Count);
+                command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,$item,$count)";
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+        var overflowSlot = checked((ushort)overflowInsert.Changed.Single().Slot);
+        var overflowRequest = new NativeStackableUseRequest(overflowSlot, 0, 1, 2600027, 0);
+        var overflowUse = store.UseStackable(account.Id, overflowRole.Character.Id, template, archive,
+            overflowRequest, 5, 2, false, stackableUseTime);
+        Check(overflowUse.Error == 0 && overflowUse.SessionCooldown?.ItemId == 2600027
+            && overflowUse.Loaded.State.CoolTimeItems.Length == 50
+            && overflowUse.Loaded.State.Items.Single(item => item.ItemId == 2600027).Count == 1
+            && Reload(overflowRole).State.Items.Single(item => item.ItemId == 2600027).Count == 1,
+            "native 50-entry cooldown table keeps a 51st cooldown in session memory while persisting the consumed inventory count");
+        var overflowReuse = store.UseStackable(account.Id, overflowRole.Character.Id, template, archive,
+            overflowRequest, 5, 2, false, stackableUseTime,
+            [overflowUse.SessionCooldown!]);
+        Check(overflowReuse.Error == 19 && overflowReuse.Loaded.State.CoolTimeItems.Length == 50,
+            "native unpersisted overflow cooldown still blocks same-session reuse");
+
+        var unlimitedWasteRole = Create("UnlimitedWasteUse");
+        var unlimitedWasteInsert = LocalStore.InsertNativeItems(unlimitedWasteRole.State, [(1143, 1)], itemCatalog);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand(); command.Transaction = transaction;
+            command.Parameters.AddWithValue("$id", unlimitedWasteRole.Character.Id);
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(unlimitedWasteInsert.State));
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; command.ExecuteNonQuery();
+            foreach (var grant in unlimitedWasteInsert.Changed)
+            {
+                command.Parameters.Clear(); command.Parameters.AddWithValue("$id", unlimitedWasteRole.Character.Id);
+                command.Parameters.AddWithValue("$slot", grant.Slot); command.Parameters.AddWithValue("$item", grant.ItemId);
+                command.Parameters.AddWithValue("$count", grant.Count);
+                command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,$item,$count)";
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+        var unlimitedWasteItem = unlimitedWasteInsert.Changed.Single();
+        var unlimitedWasteUse = store.UseStackable(account.Id, unlimitedWasteRole.Character.Id, template, archive,
+            new(checked((ushort)unlimitedWasteItem.Slot), 0, 1, 1143, 0),
+            5, 2, false, stackableUseTime);
+        Check(unlimitedWasteUse.Error == 0
+            && Reload(unlimitedWasteRole).State.Items.Single(item => item.ItemId == 1143).Count == 1,
+            "native unlimited-waste use returns success without decrementing the owned item");
+
+        var failureRole = Create("StackableFailure");
+        var failureInsert = LocalStore.InsertNativeItems(failureRole.State, [(2600027, 1)], itemCatalog);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand(); command.Transaction = transaction;
+            command.Parameters.AddWithValue("$id", failureRole.Character.Id);
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(failureInsert.State));
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; command.ExecuteNonQuery();
+            foreach (var grant in failureInsert.Changed)
+            {
+                command.Parameters.Clear(); command.Parameters.AddWithValue("$id", failureRole.Character.Id);
+                command.Parameters.AddWithValue("$slot", grant.Slot); command.Parameters.AddWithValue("$item", grant.ItemId);
+                command.Parameters.AddWithValue("$count", grant.Count);
+                command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,$item,$count)";
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+        var beforeUseFailure = Reload(failureRole);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var trigger = db.CreateCommand();
+            trigger.CommandText = "CREATE TRIGGER isolated_use_stackable_failure BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'isolated CMD44 transaction failure'); END";
+            trigger.ExecuteNonQuery();
+            try
+            {
+                bool useFailed = false;
+                try { store.UseStackable(account.Id, failureRole.Character.Id, template, archive,
+                    cooldownRequest with { Slot = checked((ushort)failureInsert.Changed.Single().Slot), Argument2 = 2600027 },
+                    5, 2, false, stackableUseTime); }
+                catch (SqliteException) { useFailed = true; }
+                var afterUseFailure = Reload(failureRole);
+                Check(useFailed && JsonSerializer.Serialize(beforeUseFailure.State) == JsonSerializer.Serialize(afterUseFailure.State),
+                    "CMD44 database failure rolls back both stack decrement and cooldown expiry");
+            }
+            finally { trigger.CommandText = "DROP TRIGGER isolated_use_stackable_failure"; trigger.ExecuteNonQuery(); }
+        }
+
+        var effectRole = Create("StackableEffectMaintenance");
+        var effectInsert = LocalStore.InsertNativeItems(effectRole.State, [(1148, 1)], itemCatalog);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand(); command.Transaction = transaction;
+            command.Parameters.AddWithValue("$id", effectRole.Character.Id);
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(effectInsert.State));
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; command.ExecuteNonQuery();
+            foreach (var grant in effectInsert.Changed)
+            {
+                command.Parameters.Clear(); command.Parameters.AddWithValue("$id", effectRole.Character.Id);
+                command.Parameters.AddWithValue("$slot", grant.Slot); command.Parameters.AddWithValue("$item", grant.ItemId);
+                command.Parameters.AddWithValue("$count", grant.Count);
+                command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,$item,$count)";
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+        var effectRequest = new NativeStackableUseRequest(checked((ushort)effectInsert.Changed.Single().Slot), 0, 1, 1148, 0);
+        var effectDenied = store.UseStackable(account.Id, effectRole.Character.Id, template, archive,
+            effectRequest, 5, 2, false, stackableUseTime);
+        Check(effectDenied.Error == 19 && Reload(effectRole).State.Items.Single(item => item.ItemId == 1148).Count == 1
+            && effectDenied.Loaded.State.CoolTimeItems.Length == 0,
+            "an effect-maintenance PVF item is rejected without consumption until its NOTI174/timer owner exists");
+
+        var full = Create("InventoryFull");
+        var filled = full.State with { Items = full.State.Items.Concat(Enumerable.Range(3, 6).Concat(Enumerable.Range(65, 40 + full.State.InventoryCapacity))
+            .Select(slot => new WorldItem("main", slot, 8474, 1000, 0, true, 1000))).ToArray() };
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+            command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(filled)); command.Parameters.AddWithValue("$id", full.Character.Id);
+            command.ExecuteNonQuery();
+            command.Parameters.Clear(); command.Parameters.AddWithValue("$id", full.Character.Id);
+            command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($id,'main',$slot,8474,1000)";
+            var slotParameter = command.Parameters.Add("$slot", SqliteType.Integer);
+            foreach (var item in filled.Items.Where(item => item.Location == "main")) { slotParameter.Value = item.Slot; command.ExecuteNonQuery(); }
+        }
+        bool rejected = false;
+        try { store.SetTutorialFlag(account.Id, full.Character.Id, 38, rewards, 1); }
+        catch (InvalidDataException) { rejected = true; }
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM character_tutorial_rewards WHERE character_id=$id";
+            command.Parameters.AddWithValue("$id", full.Character.Id);
+            Check(rejected && Convert.ToInt32(command.ExecuteScalar()) == 0
+                && JsonSerializer.Serialize(Reload(full).State) == JsonSerializer.Serialize(filled),
+                "full inventory rolls back tutorial flag, reward receipt and item changes together");
+        }
+        var fullGroundState = JsonSerializer.Serialize(Reload(full).State);
+        var groundRegistry = new NativeGroundItemRegistry(400);
+        var throwItem = NativeItemFactory.Standalone.CreateMonsterStackable(definitions.Get(6004), 1).Item;
+        var groundThrow = groundRegistry.Register(throwItem, 62525, amplifierResolved: true);
+        var fullPickup = store.PickupMonsterStackable(account.Id, full.Character.Id, template, archive, groundThrow.Item);
+        Check(fullPickup.Error == 4 && groundRegistry.TryGet(groundThrow.UniqueId, out var stillGround)
+            && ReferenceEquals(stillGround, groundThrow)
+            && JsonSerializer.Serialize(Reload(full).State) == fullGroundState,
+            "full-bag CMD43 returns native error4, preserves the ground UID and leaves the durable inventory unchanged");
+        Console.WriteLine("PASS native inventory migration, equip transactions, PVF reward delivery, recovery and rollback");
+    }
+    private static void Check(bool value, string operation)
+    {
+        if (!value) throw new InvalidDataException("Native inventory selftest failed: " + operation);
+    }
+}
