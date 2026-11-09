@@ -1,0 +1,149 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using Native85Server.Data;
+
+namespace Native85Server.Protocol;
+
+internal static class LobbyPackets
+{
+    internal static (byte Slot, byte[] Name) ReadDelete(byte[] body)
+    {
+        // DisPatcher_DeleteCharac::read: u8 list index + u32 byte length + name.
+        var reader = new PacketReader(body);
+        byte slot = reader.Byte(); byte[] name = reader.Dstr(18);
+        reader.EndWithCipherTail();
+        if (slot > 127 || name.Length == 0 || name.Contains((byte)0))
+            throw new InvalidDataException("删除角色索引或名称无效。");
+        return (slot, name);
+    }
+    internal static byte[] DeleteResult(byte error) => error == 0 ? [1, 0] : [0, error];
+    // CMD4 success is the Inter_LoadEtc::SendResult body, not the generic
+    // one-byte SendCmdOkPacket form.  The native loader emits it only after
+    // character, inventory and ETC signals have completed.  The 140828
+    // client reads the complete 170-byte record in sub_55E2F0; sending only
+    // [1] leaves its global packet cursor pointed at the next notification.
+    internal static byte[] SelectResult(LoadedCharacter loaded, int accountCreatedUtc, ushort uid)
+    {
+        var state = loaded.State;
+        using var writer = new PacketWriter();
+        writer.Byte(1); // successful select
+        if (accountCreatedUtc <= 0) throw new InvalidDataException("账号注册时间无效。");
+        writer.I32(accountCreatedUtc); // Inter_LoadEtc::getRegTime()
+        writer.I32(checked((int)state.CreatedUtc));
+        writer.U16(uid);
+        writer.U16(state.Fatigue); // total consumed fatigue, distinct from the maximum
+        writer.U16(state.MaximumFatigue); // total maximum fatigue
+        writer.U16(state.UsedFatigue);
+        writer.Byte(0); // premium row count
+        writer.I32(0); // cera
+        for (int index = 0; index < 20; index++)
+        {
+            var quest = state.ActiveQuests.SingleOrDefault(quest => quest.Slot == index);
+            writer.U16(quest == null ? ushort.MaxValue : checked((ushort)quest.QuestId));
+            writer.I32(quest?.Trigger ?? 0);
+        }
+        for (int index = 0; index < 5; index++) writer.I32(0); // quest notify
+        writer.Byte(checked((byte)state.Village));
+        writer.Byte(0); // tutorial skipable
+        var tutorialFlags = new List<byte>();
+        // Inter_LoadEtc iterates global IDs 0..127. Its misleadingly named
+        // getCurCharacEscaladeTutorialFlag(index) reads tutorial_flag for
+        // IDs 0..31 and the separate bitmap for IDs 32..127. The wire carries
+        // the global ID, never the relative bitmap bit. Sending 36 as 4 makes
+        // client sub_137AD50 treat the progress as an obsolete tutorial and
+        // emit CMD143(77), which marks every tutorial complete.
+        for (int flag = 0; flag <= 127; flag++)
+        {
+            bool completed = flag < 32
+                ? (state.TutorialFlags & (1u << flag)) != 0
+                : (state.EscaladeTutorialFlags[(flag - 32) / 8] & (1 << ((flag - 32) % 8))) != 0;
+            if (completed) tutorialFlags.Add(checked((byte)flag));
+        }
+        if (tutorialFlags.Count > byte.MaxValue) throw new InvalidDataException("教程标志数量超出原生 CMD4 范围。");
+        writer.Byte(checked((byte)tutorialFlags.Count));
+        writer.Bytes(tutorialFlags.ToArray());
+        writer.U16(0); // fatigue battery charging
+        writer.U16(0); // grown-up fatigue buff
+        writer.Byte(0); // trade punishment over thirty days
+        byte[] result = writer.ToArray();
+        if (result.Length != 170 + tutorialFlags.Count)
+            throw new InvalidDataException("原生 CMD4 成功体长度不符。");
+        return result;
+    }
+
+    internal static byte[] SelectError(byte error) => [0, error];
+
+    // Inter_LoadEtc::SendResult immediately follows CMD4 with the native
+    // AvatarCoin sync command (class 1, command 658): state byte plus the
+    // embedded four-byte counter. Fresh local characters have zero coins.
+    internal static byte[] AvatarCoinResult() => [1, 0, 0, 0, 0];
+
+    internal static byte[] Hello(ChannelDefinition channel)
+    {
+        using var writer = new PacketWriter();
+        writer.Bytes(GameWire.KeyMaterial); writer.Ascii($"ch.{channel.ChannelId}");
+        DateTime now = DateTime.UtcNow.AddHours(8);
+        writer.I32(30 * (now.Month - 1) + 365 * (now.Year - 1900) + now.Day);
+        writer.I32(RandomNumberGenerator.GetInt32(int.MaxValue));
+        writer.Byte((byte)channel.ServerGroup); writer.Byte((byte)channel.ChannelId); writer.Byte(0);
+        writer.I32((int)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        writer.I32(0); // no external SK address list for the local endpoint
+        writer.I32(0); writer.I32(0); // client reads both SK ports even with count 0
+        writer.I32((int)CommandType.ENUM_CMDPACKET_END);
+        writer.I32((int)NotificationType.ENUM_NOTIPACKET_END);
+        return writer.ToArray();
+    }
+    internal static byte[] Login(LocalAccount account, ChannelDefinition channel)
+    {
+        using var writer = new PacketWriter(); writer.Byte(1);
+        // Original login_user_id/get_acc_name is NumberToString(auth UID).
+        // The current ACK consumer calls _wtoi at 0x55F3FE; a display-name
+        // here silently creates client UID 0 and is not a valid identity.
+        if (account.Id <= 0) throw new InvalidDataException("客户端身份必须是非零数字 UID。");
+        writer.Ascii(account.Id.ToString(CultureInfo.InvariantCulture));
+        writer.Byte(0); writer.Byte(0);
+        // Inter_MonitorLoginOK: group 3 publishes 1 as its native mobile-auth
+        // exemption. Other realms use their real Garena authentication data.
+        writer.Byte(channel.ServerGroup == ChannelCatalog.ActiveServerGroup ? (byte)1 : (byte)0);
+        writer.Byte(account.Age); writer.Byte(0); writer.Byte((byte)channel.Environment);
+        writer.Byte(0); writer.Byte(0); writer.I32(account.Id);
+        writer.Ascii("127.0.0.1"); // current consumer uses variable DSTR, not fixed storage
+        writer.I32(0); writer.I32(0); // no party relay configured for this lobby milestone
+        writer.Byte(account.Sex); writer.Zeros(6);
+        writer.Zeros(4); writer.U16(0);
+        return writer.ToArray();
+    }
+    internal static byte[] Roster(LocalAccount account, IReadOnlyList<LocalCharacter> characters)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(2); writer.Byte(account.SlotLimit); writer.Byte(account.SlotLimit);
+        writer.Byte(0); writer.I32(0); writer.U16(checked((ushort)characters.Count));
+        for (int index = 0; index < characters.Count; index++)
+        {
+            var c = characters[index];
+            if (c.AccountId != account.Id) throw new InvalidDataException("角色列表归属不符。");
+            writer.U16((ushort)index); writer.Dstr(c.Name); writer.Byte(0);
+            writer.Byte(c.Job); writer.Byte(c.GrowType); writer.Byte(c.Level);
+            writer.Byte(0); writer.Byte(0);
+            InventoryPackets.CompactEquipment(writer, c.EquipmentView, false);
+            writer.I32(0); writer.Byte(0); writer.Byte(0); writer.I32(0);
+            writer.Byte(0); writer.Byte(0); writer.I32(0);
+            writer.Zeros(3); writer.I32(0);
+        }
+        return writer.ToArray();
+    }
+    internal static byte[] Mercenary()
+    {
+        // Fresh native account state has no dispatch records/manage points.
+        using var writer = new PacketWriter();
+        writer.Byte(1); writer.Byte(0); writer.I32(0); writer.Byte(0);
+        return writer.ToArray();
+    }
+    internal static byte[] Advertisement(byte[] body)
+    {
+        var reader = new PacketReader(body); int count = reader.Byte();
+        for (int i = 0; i < count; i++) reader.U16();
+        reader.EndWithCipherTail();
+        return [1, 0]; // supplied 85A source: complete zero-record list
+    }
+}

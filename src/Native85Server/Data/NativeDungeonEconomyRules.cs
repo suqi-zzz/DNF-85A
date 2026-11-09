@@ -1,0 +1,96 @@
+namespace Native85Server.Data;
+
+internal sealed record NativeClearExpContext(int KilledMonsters, int StandardLevel, int CharacterLevel,
+    int Members, byte Difficulty, float PartyEventWeight, bool RiskDungeon);
+internal sealed record NativeClearGoldContext(int StandardLevel, int Members, byte Difficulty,
+    int RankBonusIndex, ushort OrdinaryWeight, ushort EliteWeight, ushort BossWeight);
+
+/// <summary>PVF server-parameter economy weights and the supplied native clear
+/// formulas. Required database values are supplied explicitly by their owner.</summary>
+internal sealed class NativeDungeonEconomyRules
+{
+    internal IReadOnlyList<float> PartyExperience { get; }
+    internal IReadOnlyList<float> DifficultyExperience { get; }
+    internal IReadOnlyList<float> RankExperience { get; }
+    internal float MonsterExperience { get; }
+    internal float ClearExperience { get; }
+    private NativeDungeonEconomyRules(float[] party, float[] difficulty, float[] rank, float monster, float clear)
+    { PartyExperience = party; DifficultyExperience = difficulty; RankExperience = rank; MonsterExperience = monster; ClearExperience = clear; }
+    internal static NativeDungeonEconomyRules Load(NativePvfArchive archive)
+    {
+        var tokens = archive.Tokens("etc/serverparameter.etc");
+        float[] Row(string tag, int count)
+        {
+            int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5 && pair.token.Text == tag)
+                .Select(pair => pair.at).SingleOrDefault(-1);
+            if (start < 0) throw new InvalidDataException($"原生副本经验参数缺少 {tag}。");
+            int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
+            var values = tokens.Skip(start + 1).Take(end - start - 1).Select(token => token.Type switch
+            { 2 => (float)token.Integer, 4 => token.Float, _ => throw new InvalidDataException($"经验参数类型无效：{tag}") }).ToArray();
+            if (values.Length != count || values.Any(value => !float.IsFinite(value) || value < 0))
+                throw new InvalidDataException($"原生副本经验参数行数或倍率无效：{tag}");
+            return values;
+        }
+        return new(Row("[party user number exp bonusrate]", 4), Row("[dungeon difficulty exp bonusrate]", 5),
+            Row("[clear rank exp bonusrate]", 5), Row("[monster exp bonusrate]", 1)[0], Row("[clear exp bonusrate]", 1)[0]);
+    }
+    internal float RankBonus(int index) => index is >= 0 and <= 4 ? RankExperience[index] : 0;
+    internal float PartyWeight(int members) => members == 0 ? MonsterExperience
+        : members is >= 1 and <= 4 ? PartyExperience[members - 1] : 0;
+
+    internal uint BaseClearExperience(NativeDungeonDefinition dungeon, NativeMonsterRewardTable table, NativeClearExpContext context)
+    {
+        if (context.KilledMonsters < 0 || context.Members is < 1 or > 4 || context.Difficulty > 4
+            || !float.IsFinite(context.PartyEventWeight) || PartyWeight(context.Members) + context.PartyEventWeight < 0)
+            throw new InvalidDataException("原生副本经验上下文无效。");
+        double total = context.KilledMonsters * (double)table.AtLevel(context.StandardLevel) / 2.0
+            * (PartyWeight(context.Members) + (double)context.PartyEventWeight)
+            * DifficultyExperience[context.Difficulty] * dungeon.ExperienceWeight;
+        double penalty = context.RiskDungeon ? 1.0 : BaseLevelPenalty(context.CharacterLevel, context.StandardLevel);
+        double perMember = total * penalty / context.Members;
+        if (!double.IsFinite(perMember) || perMember < 0 || perMember > uint.MaxValue)
+            throw new InvalidDataException("原生结算经验超出数值范围。");
+        return (uint)perMember;
+    }
+    internal static float BaseLevelPenalty(int characterLevel, int standardLevel)
+    {
+        int difference = standardLevel - characterLevel;
+        if (difference < -6) return 0.05f;
+        if (difference < -5) return 0.2f;
+        return difference switch
+        {
+            -5 => 0.5f, -4 => 0.75f, >= -3 and <= 0 => 1.0f, >= 1 and <= 3 => 1.12f,
+            4 or 5 => 1.0f, 6 => 0.75f, 7 => 0.7f, 8 => 0.6f, 9 => 0.5f, _ => 0.05f
+        };
+    }
+
+    internal int[] GenerateClearGold(NativeClearRewardRules rewards, NativeClearGoldContext context, Runtime.NativeLibcRandom random)
+    {
+        // PrepareGoldRewardReference stores get_member_count() verbatim and
+        // CClearReward::generateSpecificItem indexes party_member_drop_bonus_
+        // with that value. The native array has four entries, so indices 1..3
+        // are representable but a four-seat party reads past the array. Keep
+        // reproducing the proven indexing for supported values and reject the
+        // native out-of-bounds case; do not silently reinterpret it as count-1.
+        if (context.Members < 1 || context.Members >= rewards.PartyGoldBonuses.Count || context.Difficulty > 4)
+            throw new InvalidDataException("原生金币奖励队伍或难度上下文尚未核验。");
+        var gold = rewards.GoldRanges[context.StandardLevel is >= 0 and <= 200 ? context.StandardLevel : 0];
+        float multiplier = (float)((1.0 + RankBonus(context.RankBonusIndex))
+            * rewards.DifficultyGoldBonuses[context.Difficulty] * rewards.PartyGoldBonuses[context.Members]);
+        int basis = checked(175 * gold.Base) / 1000;
+        int weightedKills = checked(context.OrdinaryWeight + 2 * (2 * context.BossWeight + context.EliteWeight));
+        int firstWeight = checked(basis * weightedKills) / 2;
+        int goldWeight = Truncate(firstWeight * (double)multiplier);
+        int perMember = Truncate(goldWeight / 2.0 / context.Members * multiplier);
+        var result = new int[context.Members];
+        for (int member = 0; member < result.Length; member++)
+            result[member] = checked((100 + random.Range(-gold.Deviation, gold.Deviation)) * perMember) / 100;
+        return result;
+    }
+    private static int Truncate(double value)
+    {
+        if (!double.IsFinite(value) || value < int.MinValue || value > int.MaxValue)
+            throw new InvalidDataException("原生金币奖励数值无效。");
+        return (int)value;
+    }
+}

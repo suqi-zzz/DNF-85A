@@ -1,0 +1,347 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Native85Server.Protocol;
+using Native85Server.Runtime;
+
+namespace Native85Server.Data;
+
+internal sealed record NativeDungeonMemberPreparation(int AccountId, int CharacterId,
+    NativeClearExperienceResult Experience, NativeCardReward Normal, NativeCardReward? Special,
+    NativeCardReward Paid, int NormalCost, int PaidCost, byte MemberState,
+    NativePaidCardCapacity Capacity, bool DuplicatePaidReward)
+{
+    public NativeQuestClearPlan? QuestClear { get; init; }
+}
+internal sealed record NativeDungeonExperienceCredit(int CharacterId, int Requested, int BeforeExperience,
+    int AfterExperience, byte BeforeLevel, byte AfterLevel);
+internal sealed record NativeDungeonClearDocument(Guid RunId, int DungeonId, string ArchiveHash,
+    NativeDungeonResult Result, NativeDungeonMemberPreparation?[] Members,
+    NativeDungeonExperienceCredit[] ExperienceCredits, NativeQuestClearReceipt[] QuestItems, NativeCardRoundSnapshot Cards);
+internal sealed record NativeStoredDungeonRound(NativeDungeonClearDocument Document, long Revision, bool Settled);
+internal sealed record NativeDungeonClearPrepared(NativeStoredDungeonRound Stored, IReadOnlyList<LoadedCharacter> Members, bool Created);
+internal enum NativeDungeonCardOperation { ScoreScroll, Rights, Select, Timeout }
+internal sealed record NativeDungeonCardCommit(NativeStoredDungeonRound Stored, NativeCardRoundChange Change)
+{
+    public IReadOnlyList<LoadedCharacter> Members { get; init; } = [];
+}
+internal sealed record NativeDungeonPairPayout(int RequestedGold, int GoldDelta, IReadOnlyList<ItemGrant> Granted,
+    WorldItem? DiscardedItem)
+{
+    public int MoneyAfter { get; init; }
+    public WorldItem[] ItemsAfter { get; init; } = [];
+}
+internal sealed record NativeDungeonMemberReceipt(int AccountId, int CharacterId, IReadOnlyList<NativeDungeonPairPayout> Pairs);
+internal sealed record NativeDungeonClearPaid(NativeStoredDungeonRound Stored, IReadOnlyList<LoadedCharacter> Members,
+    IReadOnlyList<NativeDungeonMemberReceipt> Receipts, bool Applied);
+
+internal sealed partial class LocalStore
+{
+    private const string DungeonRoundFormat = "native85-dungeon-clear-v4";
+
+    internal NativeDungeonClearPrepared PrepareDungeonClear(TutorialRun run, NativeDungeonResult result,
+        NativePvfArchive archive, IReadOnlyDictionary<byte, CharacterTemplate> templates,
+        IReadOnlyList<NativeDungeonMemberPreparation?> members, long? nowMilliseconds = null)
+    {
+        if (!run.ClearNotificationSent || run.Scene.ArchiveHash != archive.ContentHash || result.DungeonId != run.Scene.DungeonId
+            || result.ClearMilliseconds != unchecked((int)run.Clock.PlayingMilliseconds) || result.Difficulty > 4
+            || result.QuestMaze != run.Scene.QuestMaze || members.Count != 4 || members.All(member => member == null))
+            throw new InvalidDataException("奖励准备未绑定已完成的原生副本及其PVF版本。");
+        var cardMembers = members.Select(member => member == null ? null
+            : new NativeCardMember(member.AccountId, member.CharacterId, member.NormalCost, member.PaidCost,
+                member.Paid, member.MemberState)).ToArray();
+        NativeDungeonCardRound.ValidateMembers(cardMembers);
+        foreach (var member in members.OfType<NativeDungeonMemberPreparation>())
+        {
+            if (member.Experience.Components.Count != 21 || member.Experience.Total > int.MaxValue)
+                throw new InvalidDataException("结算经验必须由真实owner完整计算且属于当前已实现的有符号经验范围。");
+            // Overflow-mail eligibility is not replaced by a successful
+            // inventory grant. Its independent mail owner is still pending.
+            if (member.Capacity.AllowOverflowMail)
+                throw new InvalidDataException("溢出奖励须先接通独立邮件owner，本轮未准备或扣费。");
+        }
+        string preparationHash = HashDocument(new { run.InstanceId, ArchiveHash = archive.ContentHash, Result = result, Members = members });
+        lock (_gate)
+        {
+            // Initialize only an actually owned character using its real
+            // template, before opening the single clear transaction.
+            foreach (var member in members.OfType<NativeDungeonMemberPreparation>())
+            {
+                var character = Characters(member.AccountId).SingleOrDefault(character => character.Id == member.CharacterId)
+                    ?? throw new InvalidDataException("奖励准备角色不存在或账号归属不符。");
+                _ = LoadCharacter(member.AccountId, character.Id, templates[character.Job], archive);
+            }
+            _pvfHistory.Preserve(archive); // durable before any reward/EXP commit refers to this hash
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var existing = ReadDungeonRound(db, transaction, run.InstanceId, archive);
+            if (existing != null)
+            {
+                using var hash = db.CreateCommand(); hash.Transaction = transaction;
+                hash.CommandText = "SELECT preparation_hash FROM native_dungeon_rounds WHERE run_id=$run";
+                hash.Parameters.AddWithValue("$run", run.InstanceId.ToString("N"));
+                if (!Equals(hash.ExecuteScalar(), preparationHash))
+                    throw new InvalidDataException("同一副本已准备不同奖励，拒绝重抽或重复经验入账。");
+                var owners = ReadDungeonMembers(db, transaction, existing.Document, templates, archive);
+                transaction.Commit(); return new(existing, owners, false);
+            }
+            var normalized = new NativeDungeonMemberPreparation?[4]; var loaded = new List<LoadedCharacter>();
+            var credits = new List<NativeDungeonExperienceCredit>(); var catalog = NativeItemCatalog.For(archive);
+            var questItems = new List<NativeQuestClearReceipt>();
+            for (int seat = 0; seat < 4; seat++)
+            {
+                var member = members[seat]; if (member == null) continue;
+                var before = ReadDungeonCharacter(db, transaction, member.AccountId, member.CharacterId, templates, archive);
+                int gained = checked((int)member.Experience.Total);
+                var upgraded = NativeExperience.Add(before, gained, templates[before.Character.Job], archive);
+                var questApplied = NativeQuestClearRewards.Apply(member.QuestClear, upgraded, result.DungeonId, result.Difficulty, archive);
+                upgraded = upgraded with { State = questApplied.State }; questItems.AddRange(questApplied.Receipts);
+                ValidatePreparedCard(member.Normal, upgraded, catalog); ValidatePreparedCard(member.Paid, upgraded, catalog);
+                if (member.Special != null) ValidatePreparedCard(member.Special, upgraded, catalog);
+                normalized[seat] = member with { Normal = member.Normal.Preview(upgraded.State, catalog),
+                    Special = member.Special?.Preview(upgraded.State, catalog) };
+                SaveDungeonCharacter(db, transaction, upgraded);
+                credits.Add(new(member.CharacterId, gained, before.State.Experience, upgraded.State.Experience,
+                    before.Character.Level, upgraded.Character.Level)); loaded.Add(upgraded);
+            }
+            // Start the native first30-second wait after archive preservation,
+            // EXP/quest work and all reward preflight, not before that I/O.
+            var cards = NativeDungeonCardRound.AfterRewardPreparation(run, cardMembers, nowMilliseconds);
+            var document = new NativeDungeonClearDocument(run.InstanceId, result.DungeonId, archive.ContentHash,
+                result, normalized, credits.ToArray(), questItems.ToArray(), cards.Snapshot());
+            using var insert = db.CreateCommand(); insert.Transaction = transaction;
+            insert.CommandText = """
+                INSERT INTO native_dungeon_rounds(run_id,dungeon_id,pvf_hash,preparation_hash,revision,format,document,settled,created_utc)
+                VALUES($run,$dungeon,$pvf,$hash,0,$format,$document,0,$time)
+                """;
+            insert.Parameters.AddWithValue("$run", run.InstanceId.ToString("N")); insert.Parameters.AddWithValue("$dungeon", result.DungeonId);
+            insert.Parameters.AddWithValue("$pvf", archive.ContentHash); insert.Parameters.AddWithValue("$hash", preparationHash);
+            insert.Parameters.AddWithValue("$format", DungeonRoundFormat); insert.Parameters.AddWithValue("$document", JsonSerializer.Serialize(document));
+            insert.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.ToUnixTimeSeconds()); insert.ExecuteNonQuery();
+            for (int seat = 0; seat < 4; seat++)
+            {
+                var member = normalized[seat]; if (member == null) continue;
+                using var membership = db.CreateCommand(); membership.Transaction = transaction;
+                membership.CommandText = "INSERT INTO native_dungeon_round_members(run_id,seat,character_id,account_id) VALUES($run,$seat,$character,$account)";
+                membership.Parameters.AddWithValue("$run", run.InstanceId.ToString("N")); membership.Parameters.AddWithValue("$seat", seat);
+                membership.Parameters.AddWithValue("$character", member.CharacterId); membership.Parameters.AddWithValue("$account", member.AccountId);
+                membership.ExecuteNonQuery();
+            }
+            transaction.Commit(); return new(new(document, 0, false), loaded, true);
+        }
+    }
+
+    internal NativeStoredDungeonRound LoadDungeonRound(Guid runId, NativePvfArchive archive)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var stored = ReadDungeonRound(db, transaction, runId, archive) ?? throw new InvalidDataException("副本没有已准备奖励。");
+            transaction.Commit(); return stored;
+        }
+    }
+
+    internal NativeDungeonCardCommit AdvanceDungeonCards(Guid runId, NativePvfArchive archive,
+        IReadOnlyDictionary<byte, CharacterTemplate> templates, NativeDungeonCardOperation operation,
+        int accountId, int characterId, long nowMilliseconds, NativeCardSelectRequest? selection = null)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var stored = ReadDungeonRound(db, transaction, runId, archive) ?? throw new InvalidDataException("副本没有已准备奖励。");
+            var round = NativeDungeonCardRound.Restore(stored.Document.Cards); NativeCardRoundChange change;
+            if (operation == NativeDungeonCardOperation.Timeout) change = round.Expire(nowMilliseconds);
+            else
+            {
+                var member = stored.Document.Members.SingleOrDefault(member => member?.CharacterId == characterId && member.AccountId == accountId)
+                    ?? throw new InvalidDataException("该角色不属于本轮结算成员。");
+                var owner = ReadDungeonCharacter(db, transaction, accountId, characterId, templates, archive);
+                change = operation switch
+                {
+                    NativeDungeonCardOperation.ScoreScroll => round.ScoreScrolled(owner, nowMilliseconds),
+                    NativeDungeonCardOperation.Rights => round.RightsShown(owner, nowMilliseconds),
+                    NativeDungeonCardOperation.Select when selection != null => round.Select(owner, selection,
+                        NativeItemCatalog.For(archive), member.Capacity),
+                    _ => throw new InvalidDataException("未知的原生翻牌状态请求。")
+                };
+            }
+            var document = stored.Document with { Cards = change.Round.Snapshot() };
+            if (JsonSerializer.Serialize(document) == JsonSerializer.Serialize(stored.Document))
+            { transaction.Commit(); return new(stored, change); }
+            if (stored.Settled) throw new InvalidDataException("已发放的结算不能再修改卡片状态。");
+            if (change.ChargedOwner != null) SaveDungeonCharacter(db, transaction, change.ChargedOwner);
+            var updated = WriteDungeonRound(db, transaction, stored, document, false);
+            var owners = change.PublishRights ? ReadDungeonMembers(db, transaction, document, templates, archive) : [];
+            transaction.Commit(); return new(updated, change) { Members = owners };
+        }
+    }
+
+    internal NativeDungeonClearPaid PayDungeonClear(Guid runId, NativePvfArchive archive,
+        IReadOnlyDictionary<byte, CharacterTemplate> templates)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var stored = ReadDungeonRound(db, transaction, runId, archive) ?? throw new InvalidDataException("副本没有已准备奖励。");
+            if (stored.Document.Cards.Phase != 5) throw new InvalidDataException("普通翻牌尚未完成，不能提前发放奖励。");
+            var receipts = new List<NativeDungeonMemberReceipt>(); var loaded = new List<LoadedCharacter>();
+            var catalog = NativeItemCatalog.For(archive); var limits = NativeGoldLimits.Load(archive);
+            for (int seat = 0; seat < 4; seat++)
+            {
+                var member = stored.Document.Members[seat]; if (member == null) continue;
+                var owner = ReadDungeonCharacter(db, transaction, member.AccountId, member.CharacterId, templates, archive);
+                if (stored.Settled)
+                {
+                    using var receipt = db.CreateCommand(); receipt.Transaction = transaction;
+                    receipt.CommandText = "SELECT document FROM native_dungeon_reward_receipts WHERE run_id=$run AND character_id=$character";
+                    receipt.Parameters.AddWithValue("$run", runId.ToString("N")); receipt.Parameters.AddWithValue("$character", member.CharacterId);
+                    receipts.Add(JsonSerializer.Deserialize<NativeDungeonMemberReceipt>((string?)receipt.ExecuteScalar()
+                        ?? throw new InvalidDataException("已发放的结算缺少原子领奖凭据。")) ?? throw new InvalidDataException("领奖凭据无效。"));
+                    loaded.Add(owner); continue;
+                }
+                var pairs = new List<NativeCardReward> { member.Normal };
+                if (member.Special != null) pairs.Add(member.Special);
+                if (stored.Document.Cards.Owners[1].Contains((byte)seat))
+                {
+                    var paid = stored.Document.Cards.Members[seat]!.PaidReward; pairs.Add(paid);
+                    if (member.DuplicatePaidReward) pairs.Add(paid);
+                }
+                var payouts = new List<NativeDungeonPairPayout>(); var state = owner.State;
+                foreach (var pair in pairs)
+                {
+                    int moneyBefore = state.Money;
+                    if (pair.Gold > 0) state = state with { Money = checked((int)Math.Min(limits.AtLevel(owner.Character.Level),
+                        (long)state.Money + pair.Gold)) };
+                    IReadOnlyList<ItemGrant> granted = []; WorldItem? discarded = null;
+                    if (pair.Item != null)
+                    {
+                        if (TryInsertPreparedItems(state, [pair.Item], catalog, out var inserted))
+                        { state = inserted.State; granted = inserted.Changed; }
+                        else discarded = pair.Item; // native no-mail capacity failure still credits its money pair
+                    }
+                    payouts.Add(new(pair.Gold, state.Money - moneyBefore, granted, discarded)
+                    {
+                        MoneyAfter = state.Money,
+                        ItemsAfter = granted.Select(grant => state.Items.Single(item => item.Location == "main" && item.Slot == grant.Slot)).ToArray()
+                    });
+                }
+                var updated = owner with { State = state }; SaveDungeonCharacter(db, transaction, updated); loaded.Add(updated);
+                var record = new NativeDungeonMemberReceipt(member.AccountId, member.CharacterId, payouts); receipts.Add(record);
+                using var insert = db.CreateCommand(); insert.Transaction = transaction;
+                insert.CommandText = "INSERT INTO native_dungeon_reward_receipts(run_id,character_id,document,created_utc) VALUES($run,$character,$document,$time)";
+                insert.Parameters.AddWithValue("$run", runId.ToString("N")); insert.Parameters.AddWithValue("$character", member.CharacterId);
+                insert.Parameters.AddWithValue("$document", JsonSerializer.Serialize(record));
+                insert.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.ToUnixTimeSeconds()); insert.ExecuteNonQuery();
+            }
+            var result = stored.Settled ? stored : WriteDungeonRound(db, transaction, stored, stored.Document, true);
+            transaction.Commit(); return new(result, loaded, receipts, !stored.Settled);
+        }
+    }
+
+    private static void ValidatePreparedCard(NativeCardReward reward, LoadedCharacter owner, NativeItemCatalog catalog)
+    {
+        if (reward.Gold < 0) throw new InvalidDataException("已准备金币奖励无效。");
+        if (reward.Item is not { } item) return;
+        var definition = catalog.Get(item.ItemId);
+        if (definition.RandomOption) throw new InvalidDataException("随机词条奖励仍须其独立创建owner。");
+        ValidateWorldState(owner.Character, owner.State with { Items = [item with { Location = "main", Slot = 3 }] });
+        if (!TryInsertPreparedItems(owner.State with { Items = [] }, [item], catalog, out _))
+            throw new InvalidDataException("成品奖励数量与原生背包物品定义不符。");
+    }
+    private static string HashDocument<T>(T document) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(document))));
+
+    private static LoadedCharacter ReadDungeonCharacter(SqliteConnection db, SqliteTransaction transaction,
+        int accountId, int characterId, IReadOnlyDictionary<byte, CharacterTemplate> templates, NativePvfArchive archive)
+    {
+        using var command = db.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = """
+            SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,w.format,w.document
+            FROM characters c JOIN character_world_state w ON w.character_id=c.id
+            WHERE c.id=$character AND c.account_id=$account AND c.slot>=0
+            """;
+        command.Parameters.AddWithValue("$character", characterId); command.Parameters.AddWithValue("$account", accountId);
+        LocalCharacter character; WorldState state;
+        using (var row = command.ExecuteReader())
+        {
+            if (!row.Read() || row.GetString(7) != "native85-world-v1") throw new InvalidDataException("结算角色归属或世界记录无效。");
+            character = new(row.GetInt32(0), row.GetInt32(1), row.GetInt32(2), (byte[])row[3], row.GetByte(4), row.GetByte(5), row.GetByte(6));
+            state = JsonSerializer.Deserialize<WorldState>(row.GetString(8)) ?? throw new InvalidDataException("结算角色世界记录损坏。");
+        }
+        ValidateWorldState(character, state);
+        if (!templates.TryGetValue(character.Job, out var template) || template.Job != character.Job)
+            throw new InvalidDataException("结算角色缺少原生职业模板。");
+        if (character.GrowType == 0) state = state with { Stats = NativeCharacterInitialData.UnadvancedStatBytes(archive, template, character.Level) };
+        return new(character, state);
+    }
+    private static void SaveDungeonCharacter(SqliteConnection db, SqliteTransaction transaction, LoadedCharacter loaded)
+    {
+        ValidateWorldState(loaded.Character, loaded.State);
+        using var command = db.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = "UPDATE characters SET level=$level WHERE id=$character AND account_id=$account AND slot>=0";
+        command.Parameters.AddWithValue("$level", loaded.Character.Level); command.Parameters.AddWithValue("$character", loaded.Character.Id);
+        command.Parameters.AddWithValue("$account", loaded.Character.AccountId);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("结算角色写入归属不符。");
+        SaveWorldAndItems(db, transaction, loaded.Character.Id, loaded.State);
+    }
+    private static LoadedCharacter[] ReadDungeonMembers(SqliteConnection db, SqliteTransaction transaction,
+        NativeDungeonClearDocument document, IReadOnlyDictionary<byte, CharacterTemplate> templates, NativePvfArchive archive) =>
+        document.Members.OfType<NativeDungeonMemberPreparation>().Select(member =>
+            ReadDungeonCharacter(db, transaction, member.AccountId, member.CharacterId, templates, archive)).ToArray();
+
+    private static NativeStoredDungeonRound? ReadDungeonRound(SqliteConnection db, SqliteTransaction transaction, Guid runId, NativePvfArchive archive)
+    {
+        if (runId == Guid.Empty) throw new InvalidDataException("副本实例标识无效。");
+        using var command = db.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = "SELECT dungeon_id,pvf_hash,revision,format,document,settled FROM native_dungeon_rounds WHERE run_id=$run";
+        command.Parameters.AddWithValue("$run", runId.ToString("N")); NativeStoredDungeonRound stored;
+        using (var row = command.ExecuteReader())
+        {
+            if (!row.Read()) return null;
+            if (row.GetString(1) != archive.ContentHash || row.GetString(3) != DungeonRoundFormat)
+                throw new InvalidDataException("结算归档与已准备PVF版本或记录格式不符。");
+            var document = JsonSerializer.Deserialize<NativeDungeonClearDocument>(row.GetString(4))
+                ?? throw new InvalidDataException("结算记录损坏。");
+            if (document.RunId != runId || document.DungeonId != row.GetInt32(0) || document.ArchiveHash != archive.ContentHash
+                || document.Result.DungeonId != document.DungeonId || document.Members.Length != 4
+                || document.ExperienceCredits.Length != document.Members.Count(member => member != null))
+                throw new InvalidDataException("已存结算实例与内容归属不符。");
+            if (document.QuestItems.Any(item => !document.Members.Any(member => member?.CharacterId == item.CharacterId)))
+                throw new InvalidDataException("任务通关物品凭据缺少真实结算成员。");
+            _ = NativeDungeonCardRound.Restore(document.Cards);
+            for (int seat = 0; seat < 4; seat++)
+            {
+                var member = document.Members[seat]; var card = document.Cards.Members[seat];
+                if ((member == null) != (card == null) || member != null && (member.AccountId != card!.AccountId
+                    || member.CharacterId != card.CharacterId || member.NormalCost != card.NormalCost || member.PaidCost != card.PaidCost))
+                    throw new InvalidDataException("已存结算成员与选牌owner不符。");
+                if (member != null && (member.Capacity.AllowOverflowMail || member.Experience.Components.Count != 21
+                    || document.ExperienceCredits.Count(credit => credit.CharacterId == member.CharacterId) != 1))
+                    throw new InvalidDataException("已存结算成员缺少经验入账凭据或需要未接通的邮件owner。");
+            }
+            stored = new(document, row.GetInt64(2), row.GetInt32(5) != 0);
+            if (stored.Settled && document.Cards.Phase != 5) throw new InvalidDataException("已发放的结算不是完成状态。");
+        }
+        command.CommandText = "SELECT seat,character_id,account_id FROM native_dungeon_round_members WHERE run_id=$run ORDER BY seat";
+        int count = 0;
+        using (var members = command.ExecuteReader())
+            while (members.Read())
+            {
+                int seat = members.GetInt32(0); var expected = stored.Document.Members[seat];
+                if (expected?.CharacterId != members.GetInt32(1) || expected.AccountId != members.GetInt32(2))
+                    throw new InvalidDataException("结算成员索引与实际记录不符。");
+                count++;
+            }
+        if (count != stored.Document.Members.Count(member => member != null)) throw new InvalidDataException("结算缺少真实成员索引。");
+        return stored;
+    }
+    private static NativeStoredDungeonRound WriteDungeonRound(SqliteConnection db, SqliteTransaction transaction,
+        NativeStoredDungeonRound previous, NativeDungeonClearDocument document, bool settled)
+    {
+        using var command = db.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = "UPDATE native_dungeon_rounds SET revision=revision+1,document=$document,settled=$settled WHERE run_id=$run AND revision=$before AND settled=0";
+        command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(document)); command.Parameters.AddWithValue("$settled", settled ? 1 : 0);
+        command.Parameters.AddWithValue("$run", document.RunId.ToString("N")); command.Parameters.AddWithValue("$before", previous.Revision);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("结算事务版本竞争，未提交部分扣费或发放。");
+        return new(document, checked(previous.Revision + 1), settled);
+    }
+}

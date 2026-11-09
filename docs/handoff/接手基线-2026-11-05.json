@@ -1,0 +1,116 @@
+{
+  "as_of": "2026-11-05",
+  "timezone": "Asia/Shanghai",
+  "project_root": "D:\\Users\\苏柒\\Documents\\DSH工作区\\DOF\\85A模拟端",
+  "source_inventory_scope": [
+    ".cs",
+    ".csproj",
+    ".sln",
+    ".sql"
+  ],
+  "source_trees": {
+    "original": {
+      "path": "D:\\Users\\苏柒\\Documents\\DSH工作区\\DOF\\85A模拟端\\_tmp\\s4a21\\ServerS4A21-master",
+      "file_count": 1398,
+      "modified_from_original": {},
+      "added": [],
+      "missing": []
+    },
+    "work1": {
+      "path": "D:\\Users\\苏柒\\Documents\\DSH工作区\\DOF\\85A模拟端\\_tmp\\work-server",
+      "file_count": 1398,
+      "modified_from_original": {
+        "Server\\DfoServer\\Program.cs": "6035cdb318209ab7af427664209fc3f73030e7bc7a4e6182b378b553cc21aa10",
+        "Server\\DfoServer\\Network\\Core\\GameNetworkConfig.cs": "ebfd93b839983d69b9836ef9b25337c4edd73daf53ed7e03fbc1b2380c0c1161",
+        "Server\\DfoServer\\Network\\Core\\MultiStructureTcpServer.cs": "eb0f636b8b2eb90d5f0b6c5d69d2906c3b0ee4adba53437b6d6b7275d8d1d45d",
+        "Server\\DfoServer\\Network\\Protocol\\ChannelProtocolHandler.cs": "e85b46cd7ad9b7a26a593db6a31385d5a1f0a609973ec60ffb10926ec0796402"
+      },
+      "added": [],
+      "missing": []
+    },
+    "work2": {
+      "path": "D:\\Users\\苏柒\\Documents\\DSH工作区\\DOF\\85A模拟端\\_tmp\\work-server2",
+      "file_count": 1398,
+      "modified_from_original": {
+        "Server\\DfoServer\\Network\\Core\\GameNetworkConfig.cs": "1cbfb775dc9e4e314d24726b2b10365f61cc8e6117262bc5d08c0356cc2901f0",
+        "Server\\DfoServer\\Network\\Core\\MultiStructureTcpServer.cs": "06084ce60f85eb874bbb34afe43488d46d0c7748cb80aa3a05cb6e8e9bf16710",
+        "Server\\DfoServer\\Network\\Protocol\\ChannelProtocolHandler.cs": "900198709d587e69e11898947f1bdc42a362d213c9063d2715784b9f701f4be2"
+      },
+      "added": [],
+      "missing": []
+    }
+  },
+  "artifacts": [
+    {
+      "path": "_tmp\\dist-build\\DfoServer.dll",
+      "bytes": 8294400,
+      "sha256": "740d376c0e7e40764108b058580c9ad9689bb258bbf7676b2516cd8aa1a03a61"
+    },
+    {
+      "path": "_tmp\\dist-build\\PvfLib.dll",
+      "bytes": 499712,
+      "sha256": "151ae9eb6a59b9fc3fe8b577b749da4e0b030757eb9c6485169f70739292bc79"
+    },
+    {
+      "path": "_tmp\\dist-build\\channel_info.etc",
+      "bytes": 4773,
+      "sha256": "056d89ed78d1cfcbe24579f91b7f65248105f25f58abf58f773f41ffd252967a"
+    },
+    {
+      "path": "_tmp\\dist-build2\\DfoServer.dll",
+      "bytes": 8292352,
+      "sha256": "00962049a1ed7342e57db4854436182862fc2f6ecd9b495a4d8d0ebafa4d6e5c"
+    },
+    {
+      "path": "_tmp\\dist-build2\\PvfLib.dll",
+      "bytes": 499712,
+      "sha256": "91d4e6e70eba2a36447716567425cf4015186870019898f9454786b6da19f86e"
+    },
+    {
+      "path": "_tmp\\dist-build2\\channel_info.etc",
+      "bytes": 4773,
+      "sha256": "056d89ed78d1cfcbe24579f91b7f65248105f25f58abf58f773f41ffd252967a"
+    },
+    {
+      "path": "_tmp\\probe-85a\\DfoServer.dll",
+      "bytes": 8292352,
+      "sha256": "00962049a1ed7342e57db4854436182862fc2f6ecd9b495a4d8d0ebafa4d6e5c"
+    },
+    {
+      "path": "_tmp\\probe-85a\\PvfLib.dll",
+      "bytes": 499712,
+      "sha256": "91d4e6e70eba2a36447716567425cf4015186870019898f9454786b6da19f86e"
+    },
+    {
+      "path": "_tmp\\probe-85a\\channel_info.etc",
+      "bytes": 12068,
+      "sha256": "04738b98fce1e3ed020efe85b71f08f14166573388f00cf469c79a9f986d7056"
+    },
+    {
+      "path": "_tmp\\probe-85a\\Data\\Pvf\\Script.pvf",
+      "bytes": 79431891,
+      "sha256": "a4f81be6f092f878f3aa6a7e60964c943b74260a88c43cc0faf927ab7372b7f7"
+    },
+    {
+      "path": "_tmp\\probe-85a\\Data\\inventory.db",
+      "bytes": 1134592,
+      "sha256": "7f95e10cf1f97800447f7ad821e9b88cee715d9650a6d08926a090c1f3199f7d"
+    },
+    {
+      "path": "D:\\网单\\DNF\\85A\\DNF\\Run\\DNF.exe",
+      "bytes": 55541248,
+      "sha256": "378c3d66ee380e8e662e8c75f4cc87bb3a9e1457010b672cd517d95b1bb64077"
+    },
+    {
+      "path": "D:\\网单\\DNF\\85A\\DNF\\Run\\Script.pvf",
+      "bytes": 262960752,
+      "sha256": "b4ee7ef6d9bb091acde8115a09e5bc54fbc1d3a77e13515065f40b4ddf85bc38"
+    },
+    {
+      "path": "D:\\网单\\DNF\\85A\\DNF\\Run\\DNFServer.dll",
+      "bytes": 131072,
+      "sha256": "c19aadda07e0c04d4038a66c1ad92e811e3c65fccb26c6c386b8197bd976ff7d"
+    }
+  ],
+  "validation": "Read-only source comparison, artifact hashes, log inspection and SDK inventory only; no rebuild or client runtime verification performed."
+}

@@ -1,0 +1,190 @@
+namespace Native85Server.Data;
+
+/// <summary>Build one native coordinate maze without borrowing tutorial layout constants.</summary>
+internal static class NativeDungeonSceneLoader
+{
+    internal static TutorialScene Load(NativePvfArchive archive, byte job, NativeDungeonDefinition definition,
+        NativeDungeonMaze maze, (int X, int Y) start, (int X, int Y) boss, NativeMapCatalog? mapCatalog = null)
+    {
+        maze.RequireCoordinateLayout();
+        if (!definition.Mazes.Contains(maze) || !maze.Starts.Contains(start) || !maze.Bosses.Contains(boss))
+            throw new InvalidDataException("迷宫与起点/Boss坐标不属于所选地下城。");
+        int dungeonId = definition.Id, width = maze.Width, height = maze.Height;
+        int startX = start.X, startY = start.Y, bossX = boss.X, bossY = boss.Y;
+        int minimumRequiredLevel = definition.MinimumRequiredLevel, basisLevel = definition.BasisLevel, standardLevel = basisLevel;
+        float experienceIncreasingPoint = definition.ExperienceWeight; bool noFatigue = definition.NoFatigue;
+        var championValues = definition.Champions; var pathGateObjectIds = definition.PathGateObjects;
+        var grids = maze.Grids;
+        var maps = maze.Maps.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
+        var bossMaps = maze.BossMaps.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
+        if (pathGateObjectIds.Count != 10 || pathGateObjectIds.Any(id => id <= 0))
+            throw new InvalidDataException("原生门对象结构须包含十个有效对象索引。");
+        mapCatalog ??= NativeMapCatalog.Load(archive);
+        int startLayer = grids[start];
+        var startMaps = mapCatalog.StartMaps(dungeonId, startLayer);
+        if (startMaps.Count == 0) throw new InvalidDataException("原生地图目录中没有属于该地下城与入口方向的起始地图。");
+        var randomMapCells = new HashSet<(int, int)>();
+        foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
+        {
+            if (cell == (bossX, bossY) && !bossMaps.ContainsKey(cell))
+            {
+                bossMaps.Add(cell, mapCatalog.DungeonMapsOfType(dungeonId, 1, grids[cell]).ToList());
+                randomMapCells.Add(cell);
+            }
+            else if (cell != (bossX, bossY) && !maps.ContainsKey(cell))
+            {
+                maps.Add(cell, mapCatalog.DungeonMapsOfType(dungeonId, 0, grids[cell]).ToList());
+                randomMapCells.Add(cell);
+            }
+        }
+        var passiveObjects = NativeCharacterInitialData.Index(archive, "passiveobject/passiveobject.lst");
+        var monsterIndex = NativeCharacterInitialData.Index(archive, "monster/monster.lst");
+        var monsterResources = new Dictionary<int, string>();
+        var passiveObjectResources = new Dictionary<int, string>();
+        void RequireResource(Dictionary<int, string> resources, IReadOnlyDictionary<int, string> index,
+            string directory, int id)
+        {
+            if (resources.ContainsKey(id)) return;
+            if (!index.TryGetValue(id, out string? relative))
+                throw new InvalidDataException($"PVF 教程依赖缺少 {directory} 索引 {id}。");
+            string path = directory + "/" + relative;
+            // Reading only the index leaves a missing/corrupt .mob or .obj
+            // undetected until the client loads a later room. Tokens reads
+            // the native script header and verifies this entry's real CRC.
+            _ = archive.Tokens(path);
+            resources.Add(id, path);
+        }
+        foreach (int gate in pathGateObjectIds)
+            RequireResource(passiveObjectResources, passiveObjects, "passiveobject", gate);
+
+        var mapIndex = NativeCharacterInitialData.Index(archive, "map/map.lst");
+        var monsters = new Dictionary<int, TutorialMonster[]>();
+        var geometry = new Dictionary<int, TutorialMapGeometry>();
+        var selectedMaps = maps.Values.SelectMany(value => value).Concat(bossMaps.Values.SelectMany(value => value))
+            .Concat(startMaps).Distinct().ToArray();
+        foreach (int mapId in selectedMaps)
+        {
+            if (!mapIndex.TryGetValue(mapId, out var mapResource)) throw new InvalidDataException($"PVF lacks tutorial map {mapId}.");
+            var map = archive.Tokens("map/" + mapResource);
+            var pathGatePositions = new int[8];
+            var pathGateRanges = new int[8];
+            bool belongsToDungeon = false;
+            var entries = new List<TutorialMonster>();
+            // Every room in the tutorial maze is gameplay data.  Keeping only
+            // the start-room table makes later NOTI29 rooms empty and leaves
+            // their room gates permanently closed after the transition.
+            bool teamsRead = false, aiRead = false;
+            for (int i = 0; i < map.Count; i++)
+            {
+                if (map[i].Type != 5) continue;
+                if (map[i].Text == "[pathgate pos]" || map[i].Text == "[pathgate recognize range]")
+                {
+                    int[] destination = map[i].Text == "[pathgate pos]" ? pathGatePositions : pathGateRanges;
+                    for (int at = 0; at < destination.Length; at++)
+                    {
+                        if (++i >= map.Count || map[i].Type != 2)
+                            throw new InvalidDataException($"PVF tutorial map {mapId} pathgate geometry is truncated.");
+                        destination[at] = map[i].Integer;
+                    }
+                    continue;
+                }
+                if (map[i].Text == "[dungeon]")
+                {
+                    int at = i + 1;
+                    while (at < map.Count && map[at].Type == 2)
+                        belongsToDungeon |= map[at++].Integer == dungeonId;
+                }
+                if (map[i].Text == "[passive object]")
+                {
+                    int at = i + 1;
+                    while (at < map.Count && map[at].Type == 2)
+                    {
+                        if (at + 3 >= map.Count || Enumerable.Range(at, 4).Any(j => map[j].Type != 2))
+                            throw new InvalidDataException($"PVF tutorial map {mapId} passive-object row is truncated.");
+                        RequireResource(passiveObjectResources, passiveObjects, "passiveobject", map[at].Integer);
+                        at += 4; // object ID and native X/Y/Z placement
+                    }
+                    if (at >= map.Count || map[at].Text != "[/passive object]")
+                        throw new InvalidDataException($"PVF tutorial map {mapId} passive-object table is not closed.");
+                }
+                if (map[i].Text == "[monster]")
+                {
+                    i++;
+                    while (i < map.Count && map[i].Type == 2)
+                    {
+                        int id = map[i++].Integer;
+                        if (i + 7 >= map.Count || Enumerable.Range(i, 7).Any(j => map[j].Type != 2))
+                            throw new InvalidDataException($"PVF tutorial monster record is truncated on map {mapId}.");
+                        bool relativeLevel = map[i++].Integer != 0;
+                        int levelOffset = map[i++].Integer; // native raw_08, added to dungeon standard level
+                        _ = map[i++].Integer; // raw_0c position y
+                        _ = map[i++].Integer; // raw_10 position z
+                        _ = map[i++].Integer; // raw_14 direction
+                        int randomDrops = map[i++].Integer; // CMap::insert_monster -> _mapMonster.raw_14
+                        int specificDrops = map[i++].Integer; // _mapMonster.raw_10
+                        if (i + 1 >= map.Count || map[i].Type != 7 || map[i + 1].Type != 7)
+                            throw new InvalidDataException($"PVF tutorial monster classification is missing on map {mapId}.");
+                        string spawn = map[i++].Text!, rank = map[i++].Text!;
+                        if (spawn is not ("[fixed]" or "[half]" or "[ratio]")
+                            || rank is not ("[normal]" or "[boss]") || randomDrops is < 0 or > 255 || specificDrops is < 0 or > 255)
+                            throw new InvalidDataException($"Tutorial map {mapId} uses an unsupported monster rule.");
+                        byte kind = rank == "[boss]" ? (byte)3 : (byte)0;
+                        byte level = relativeLevel ? (byte)Math.Clamp((long)levelOffset + standardLevel, 1, 200) : unchecked((byte)levelOffset);
+                        // Fixed/half/ratio all produce one monster for the
+                        // current single-member party, per add_monsters_current_map.
+                        // STAssignMonster::Clear defaults team to 100. An
+                        // optional [monster team] table replaces it below.
+                        entries.Add(new TutorialMonster(id, level, kind, 100, checked((byte)(entries.Count)), (byte)specificDrops, (byte)randomDrops));
+                    }
+                }
+                if (map[i].Text == "[monster team]")
+                {
+                    if (teamsRead)
+                        throw new InvalidDataException($"PVF tutorial map {mapId} has a duplicate or misplaced monster-team table.");
+                    int teamCursor = 0;
+                    int at = i + 1;
+                    while (at < map.Count && map[at].Type == 2)
+                    {
+                        if (teamCursor >= entries.Count || map[at].Integer is < 0 or > 255)
+                            throw new InvalidDataException($"PVF tutorial monster-team table is invalid on map {mapId}.");
+                        entries[teamCursor] = entries[teamCursor] with { Team = checked((byte)map[at].Integer) };
+                        teamCursor++; at++;
+                    }
+                    if (teamCursor != entries.Count)
+                        throw new InvalidDataException($"PVF tutorial monster-team count differs from the monster count on map {mapId}.");
+                    teamsRead = true;
+                }
+                if (map[i].Text == "[monster specific AI]")
+                {
+                    if (aiRead)
+                        throw new InvalidDataException($"PVF tutorial map {mapId} has a duplicate or misplaced AI table.");
+                    int at = i + 1, count = 0;
+                    while (at < map.Count && map[at].Type == 7)
+                    {
+                        if (map[at].Text != "[normal]")
+                            throw new InvalidDataException($"Tutorial map {mapId} uses an unsupported specific AI.");
+                        count++; at++;
+                    }
+                    if (count != entries.Count || at >= map.Count || map[at].Text != "[/monster specific AI]")
+                        throw new InvalidDataException($"PVF tutorial map {mapId} AI table differs from its monster table.");
+                    aiRead = true;
+                }
+            }
+            if (!belongsToDungeon) throw new InvalidDataException($"Tutorial map {mapId} does not belong to dungeon {dungeonId}.");
+            foreach (var monster in entries)
+                RequireResource(monsterResources, monsterIndex, "monster", monster.Id);
+            if (!monsters.TryAdd(mapId, entries.ToArray())) throw new InvalidDataException("Tutorial map list contains duplicate map IDs.");
+            geometry.Add(mapId, new TutorialMapGeometry(pathGatePositions, pathGateRanges));
+        }
+        foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
+            if (!maps.ContainsKey(cell) && !bossMaps.ContainsKey(cell)) throw new InvalidDataException($"教程迷宫格 {cell} 缺少原生地图选择记录。");
+        var candidateMaps = maps.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
+        var candidateBossMaps = bossMaps.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
+        return new TutorialScene(job, dungeonId, checked((ushort)maze.Index), width, height, startX, startY, bossX, bossY,
+            candidateMaps, grids, mapCatalog.Entrances, monsters, geometry, pathGateObjectIds, minimumRequiredLevel,
+            basisLevel, experienceIncreasingPoint, noFatigue, championValues,
+            monsterResources, passiveObjectResources) { StartMaps = startMaps, BossMaps = candidateBossMaps,
+                RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
+                KillRules = NativeDungeonKillRules.Load(archive, mapCatalog), ArchiveHash = archive.ContentHash };
+    }
+}
