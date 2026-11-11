@@ -7,13 +7,52 @@ internal sealed record QuestActionResult(LoadedCharacter Loaded, byte Error, int
     internal IReadOnlyList<ItemGrant> Granted { get; init; } = [];
     internal IReadOnlyList<NativeItemRemoval> Removed { get; init; } = [];
 }
+internal sealed record QuestMoneyFull(int Requested, int Inserted);
 internal sealed record QuestFinishResult(LoadedCharacter Loaded, byte Error, int Experience,
     IReadOnlyList<ItemGrant> Granted, NativeQuestDefinition? Definition = null)
 {
     internal IReadOnlyList<NativeItemRemoval> Consumed { get; init; } = [];
+    internal LoadedCharacter? ProgressBeforeQuestCompletion { get; init; }
+    internal QuestMoneyFull? MoneyFull { get; init; }
 }
+internal sealed record UrgentQuestRequestResult(LoadedCharacter Loaded, byte Error, int? QuestId);
 internal sealed partial class LocalStore
 {
+    internal LoadedCharacter SaveQuestNotify(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeQuestCatalog catalog, uint[] questIds)
+    {
+        lock (_gate)
+        {
+            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            if (questIds.Length != 10 || questIds.Any(id => id != 0 && (id > int.MaxValue || catalog.Find((int)id) == null)))
+                throw new InvalidDataException("任务提醒包含不存在的原生任务 ID。");
+            var updated = loaded.State with { QuestNotify = questIds.ToArray() };
+            ValidateWorldState(loaded.Character, updated);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            return loaded with { State = updated };
+        }
+    }
+
+    internal UrgentQuestRequestResult RequestUrgentQuest(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, NativeQuestCatalog catalog)
+    {
+        lock (_gate)
+        {
+            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            if (loaded.Character.Level is <= 26 or >= 85 || loaded.State.UrgentQuestIndex != null
+                || catalog.Available(loaded).Any(quest => quest.IsEpicBlockerForUrgent(loaded)))
+                return new(loaded, 1, null);
+            var candidates = catalog.UrgentCandidates(loaded);
+            if (candidates.Count == 0) return new(loaded, 4, null);
+            var selected = candidates[Random.Shared.Next(candidates.Count)];
+            var updated = loaded.State with { UrgentQuestIndex = selected.Id };
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            return new(loaded with { State = updated }, 0, selected.Id);
+        }
+    }
+
     internal QuestFinishResult FinishQuest(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeQuestCatalog catalog, NativeQuestRewardRules rules, QuestActionRequest request)
     {
@@ -25,22 +64,29 @@ internal sealed partial class LocalStore
             var active = loaded.State.ActiveQuests.SingleOrDefault(quest => quest.QuestId == request.QuestId);
             if (request.Command != 34 || definition == null || active == null || active.Trigger != 0
                 || (!definition.Repeatable && loaded.State.ClearedQuests[request.QuestId] != 0)
-                || request.Multiplier != 1) return Reject(22);
+                || request.Multiplier <= 0 || (definition.Grade != 4 && request.Multiplier != 1)) return Reject(22);
+            int multiplier = request.Multiplier;
             if (definition.RewardType != "[item]" || definition.HasComplexReward
                 || definition.TriggerType is not ("[seeking]" or "[seek n meet npc]" or "[condition under clear]" or "[hunt monster]" or "[clear map]" or "[meet npc]"
                     or "[hunt enemy]" or "[use item]" or "[amplify item]"))
                 throw new InvalidDataException("该任务的条件扣物或选择/特殊奖励尚待对应原生 owner，本次未领奖。");
-            var deliver = definition.RewardsFor(loaded).ToList();
-            var choices = definition.SelectableRewards.Where(item => item.Matches(loaded.Character)).ToArray();
+            var deliver = definition.RewardsFor(loaded).Select(item => item.ItemId == 0
+                ? item : item with { Count = ScaleQuestQuantity(item.Count, multiplier) }).ToList();
+            var choices = definition.SelectableRewardsFor(loaded.Character);
             if (request.SelectedReward < -1 || request.SelectedReward >= choices.Length) return Reject(21);
-            if (request.SelectedReward >= 0) deliver.Add(choices[request.SelectedReward]);
+            if (request.SelectedReward >= 0)
+            {
+                var choice = choices[request.SelectedReward];
+                deliver.Add(choice.ItemId == 0 ? choice
+                    : choice with { Count = ScaleQuestQuantity(choice.Count, multiplier) });
+            }
             var beforeReward = loaded.State;
             IReadOnlyList<NativeItemRemoval> consumed = [];
             if (definition.TriggerType is "[seeking]" or "[seek n meet npc]")
             {
                 int length = definition.TriggerType == "[seek n meet npc]"
                     ? definition.Conditions.Length / 2 * 2 : definition.Conditions.Length;
-                var needed = NativeItemPairs(definition.Conditions.Take(length).ToArray());
+                var needed = ScaleQuestItemPairs(NativeItemPairs(definition.Conditions.Take(length).ToArray()), multiplier);
                 if (!HasNativeEventItems(beforeReward, needed, NativeItemCatalog.For(archive))) return Reject(17);
                 var removed = RemoveNativeEventItems(beforeReward, needed, NativeItemCatalog.For(archive));
                 if (!removed.Complete || removed.Removed.Count is 0 or > byte.MaxValue) return Reject(17);
@@ -57,10 +103,11 @@ internal sealed partial class LocalStore
             // changes. A full page must not commit EXP, money or quest flags.
             if (!TryInsertNativeItems(upgraded.State, requested, NativeItemCatalog.For(archive), out var inserted)) return Reject(4);
             var grants = inserted.Changed.ToList();
-            int moneyAdded = 0;
+            int moneyAdded = 0, requestedMoney = 0;
             foreach (var moneyReward in deliver.Where(item => item.ItemId == 0))
             {
-                int amount = Math.Min(reward.Gold, Math.Max(0, rules.MoneyLimit(upgraded.Character.Level) - inserted.State.Money - moneyAdded));
+                requestedMoney = ScaleQuestQuantity(reward.Gold, multiplier);
+                int amount = Math.Min(requestedMoney, Math.Max(0, rules.MoneyLimit(upgraded.Character.Level) - inserted.State.Money - moneyAdded));
                 moneyAdded = checked(moneyAdded + amount); grants.Add(new(0, 0, amount));
             }
             if (grants.Count > byte.MaxValue) throw new InvalidDataException("任务插入物品记录超出原生回调数量范围。");
@@ -72,7 +119,8 @@ internal sealed partial class LocalStore
                 QuestPoints = checked(inserted.State.QuestPoints + definition.QuestPoint),
                 QuestPieces = checked(inserted.State.QuestPieces + definition.QuestPiece),
                 ClearedQuests = cleared,
-                ActiveQuests = inserted.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray()
+                ActiveQuests = inserted.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray(),
+                UrgentQuestIndex = definition.Grade == 8 ? null : inserted.State.UrgentQuestIndex
             };
             ValidateWorldState(upgraded.Character, updated);
             using var db = Open(); using var transaction = db.BeginTransaction();
@@ -82,9 +130,24 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$before", loaded.Character.Level);
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("任务领奖角色事务竞争失败。");
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
-            return new(upgraded with { State = updated }, 0, reward.Experience, grants, definition) { Consumed = consumed };
+            return new(upgraded with { State = updated }, 0, reward.Experience, grants, definition)
+            {
+                Consumed = consumed,
+                ProgressBeforeQuestCompletion = upgraded,
+                MoneyFull = moneyAdded < requestedMoney ? new QuestMoneyFull(requestedMoney, moneyAdded) : null
+            };
         }
     }
+    private static int ScaleQuestQuantity(int count, int multiplier)
+    {
+        long scaled = (long)count * multiplier;
+        if (count < 0 || multiplier <= 0 || scaled > int.MaxValue)
+            throw new InvalidDataException("重复任务数量缩放超出原生正整数范围。");
+        return (int)scaled;
+    }
+    private static (int ItemId, int Count)[] ScaleQuestItemPairs(
+        IReadOnlyList<(int ItemId, int Count)> items, int multiplier)
+        => items.Select(item => (item.ItemId, ScaleQuestQuantity(item.Count, multiplier))).ToArray();
     internal QuestActionResult UpdateQuestTrigger(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeQuestCatalog catalog, QuestActionRequest request)
     {
@@ -173,4 +236,60 @@ internal sealed partial class LocalStore
             return new(loaded with { State = updated }, 0, trigger) { Granted = granted, Removed = removed };
         }
     }
+
+    /// <summary>
+    /// Grants the class's first quest when the character has provably left the
+    /// introduction without receiving it.
+    ///
+    /// The native client only hands out the opening quest through the NPC
+    /// CMD31 flow reached from the tutorial chain. Two documented client
+    /// branches end that chain with an empty quest log: <c>sub_1377730</c>
+    /// skips CMD15 when the highest tutorial flag is already >= 31, and
+    /// <c>sub_137AD50</c> sends CMD143(77) for out-of-sequence progress, which
+    /// marks every flag complete. Either way the character is left finished
+    /// with the tutorial but holding no quest.
+    ///
+    /// This runs on every character load and is idempotent by construction:
+    /// it returns null when a quest is already active, when the opening quest
+    /// was already cleared, or when the introduction is still in progress.
+    /// "Left the introduction" is the same native flag condition the client
+    /// uses (highest tutorial flag >= 31), so a character still inside the
+    /// tutorial is never given content out of order.
+    /// </summary>
+    internal InitialQuestGrant? GrantInitialQuestIfMissing(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, NativeQuestCatalog catalog,
+        NativeInitialQuestCatalog initialQuests)
+    {
+        lock (_gate)
+        {
+            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            if (!HasLeftIntroduction(loaded.State)) return null;
+            if (loaded.State.ActiveQuests.Length != 0) return null;
+            int? questId = initialQuests.ForJob(loaded.Character.Job);
+            if (questId is not int id) return null;
+            var definition = catalog.Find(id)
+                ?? throw new InvalidDataException($"首个任务 {id} 不在原生任务目录中。");
+            if (!definition.Repeatable && loaded.State.ClearedQuests[id] != 0) return null;
+            if (!definition.CanAccept(loaded)) return null;
+            int slot = Enumerable.Range(0, 20)
+                .FirstOrDefault(slot => loaded.State.ActiveQuests.All(quest => quest.Slot != slot), -1);
+            if (slot < 0) return null;
+            int trigger = definition.InitialTrigger();
+            var updated = loaded.State with { ActiveQuests = [new(slot, id, trigger)] };
+            ValidateWorldState(loaded.Character, updated);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            return new InitialQuestGrant(loaded with { State = updated }, id, slot, trigger);
+        }
+    }
+
+    /// <summary>
+    /// True when the native introduction can no longer run for this character.
+    /// The client gates the first-run dungeon on the highest tutorial flag
+    /// being below 31 (<c>sub_1377730</c>), and flags 30/31 are the tutorial's
+    /// own completion pair, so bit 31 set means the introduction is over.
+    /// </summary>
+    internal static bool HasLeftIntroduction(WorldState state) => (state.TutorialFlags & (1u << 31)) != 0;
 }
+
+internal sealed record InitialQuestGrant(LoadedCharacter Loaded, int QuestId, int Slot, int Trigger);

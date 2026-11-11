@@ -21,6 +21,40 @@ internal static class NativeItemFactorySelfTest
             && first.Identity == new NativeItemIdentity(17, (int)time.GetUtcNow().ToUnixTimeSeconds(), 1)
             && second.Identity?.Sequence == 2,
             "real default equipment prototypes create independent seeds, PVF endurance and native ten-byte identity fields");
+        var typeOneFactory = new NativeItemFactory(18, 1, time);
+        var monsterEquipment = typeOneFactory.CreateMonsterEquipment(boots, rarity: 0,
+            gradeAddInfo: 23207, upgrade: 4, damagedEquipmentRatio: 100);
+        Check(boots.CanNormalUpgrade && monsterEquipment.AdditionalInfo == 23207
+            && monsterEquipment.Attributes == 4 && monsterEquipment.Durability == boots.Durability
+            && monsterEquipment.Identity == new NativeItemIdentity(18, (int)time.GetUtcNow().ToUnixTimeSeconds(), 1),
+            "85A type1 low-rarity equipment keeps GenerateRandomUpgrade grade/AddInfo, upgrade bits, full-endurance boundary and its identity");
+        var impossibleUpgradeBoots = boots with { ImpossibleUpgrade = true };
+        bool impossibleUpgradeRejected = false;
+        try
+        {
+            _ = typeOneFactory.CreateMonsterEquipment(impossibleUpgradeBoots, rarity: 0,
+                gradeAddInfo: 23207, upgrade: 4, damagedEquipmentRatio: 100);
+        }
+        catch (InvalidDataException) { impossibleUpgradeRejected = true; }
+        Check(!impossibleUpgradeBoots.CanNormalUpgrade && impossibleUpgradeRejected,
+            "PVF impossible-contents upgrade flag owns the CEquipItem checkItemUpgradePossible rejection");
+        var damagedEquipment = new NativeItemFactory(19, 1, time).CreateMonsterEquipment(boots, rarity: 0,
+            gradeAddInfo: 23207, upgrade: 0, damagedEquipmentRatio: 0);
+        Check(damagedEquipment.Durability is >= 0 and <= 20,
+            "type1 equipment durability applies the PVF damage ratio within the prototype endurance bounds");
+        Check(NativeItemFactory.DamagedEndurance(20, 0, 0) == 20
+            && NativeItemFactory.DamagedEndurance(20, 0, 99) == 0
+            && NativeItemFactory.DamagedEndurance(20, 0, 100) == 0
+            && NativeItemFactory.DamagedEndurance(20, 50, 99) == 10
+            && NativeItemFactory.DamagedEndurance(20, 100, 99) == 20
+            && NativeItemFactory.DamagedEndurance(20, 150, 50) == 20
+            && NativeItemFactory.DamagedEndurance(20, -50, 99) == 1,
+            "type1 damage formula truncates the complete remaining endurance and preserves the inclusive random endpoint");
+        var expectedDraws = new NativeLibcRandom(1);
+        _ = expectedDraws.GetRandInt(0); // make_item's temporary seed
+        _ = expectedDraws.GetRandInt(100); // damaged endurance
+        Check(typeOneFactory.Random.NextInt31() == expectedDraws.NextInt31(),
+            "type1 creation consumes the discarded make_item seed before the damage draw without shifting libc state");
         // Counterfactual prototype variants and all participant/item states
         // below are isolated calculation fixtures, never real player records.
         var sealedBoots = factory.CreateDefault(boots with { AttachType = "[sealing]" }, 1, 9);
@@ -53,7 +87,7 @@ internal static class NativeItemFactorySelfTest
         Check(BinaryPrimitives.ReadInt32LittleEndian(gearAck.AsSpan(8)) == sealedBoots.AdditionalInfo
             && BinaryPrimitives.ReadInt32LittleEndian(stackAck.AsSpan(8)) == 1,
             "reward callbacks report a gear seed or the actual stack delta independently of the current total");
-        Console.WriteLine("PASS 原生默认物品创建、libc随机附加信息、封装/期限/标识、库存字段与JSON持久化；独立宠物/时装创建仍待其owner");
+        Console.WriteLine("PASS 原生默认/type1物品创建、装备damage ratio、grade/upgrade/标识、堆叠期限、库存字段与JSON持久化；独立宠物/时装创建仍待其owner");
     }
     private sealed class FixedTime : TimeProvider
     {

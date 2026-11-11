@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using Native85Server.Data;
+
 namespace Native85Server.Runtime;
 
 /// <summary>A native CGenerateRandomNumber instance with its own CMTRand array.</summary>
@@ -42,4 +45,54 @@ internal sealed record NativeMonsterDropRandomSuite(
 
     internal static NativeMonsterGeneratorRandom CreateRepeatedSeedOwner(int streamCount, uint seed)
         => new(streamCount, seed, 0);
+}
+
+/// <summary>Archive-scoped CItemGeneratorMgr owners, including the distinct
+/// object generator and the one shared dungeon-specific drop generator.</summary>
+internal sealed class NativeItemGeneratorRandomOwners
+{
+    private static readonly ConditionalWeakTable<NativePvfArchive, NativeItemGeneratorRandomOwners> Owners = new();
+    internal NativeMonsterDropRandomSuite Monster { get; }
+    internal NativeMonsterDropRandomSuite Object { get; }
+    internal NativeMonsterGeneratorRandom MonsterItemRate { get; }
+    internal NativeMonsterGeneratorRandom MonsterRandomOption { get; }
+    internal NativeMonsterGeneratorRandom MonsterUpgrade { get; }
+    internal NativeMonsterGeneratorRandom ObjectItemRate { get; }
+    internal NativeMonsterGeneratorRandom ObjectRandomOption { get; }
+    internal NativeMonsterGeneratorRandom ObjectUpgrade { get; }
+    internal NativeMonsterGeneratorRandom World { get; }
+    internal NativeMonsterGeneratorRandom Dungeon { get; }
+
+    internal static NativeItemGeneratorRandomOwners For(NativePvfArchive archive)
+        => Owners.GetValue(archive, _ => Create(unchecked((uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds())));
+
+    internal static NativeItemGeneratorRandomOwners Create(uint normalOwnerSeed)
+    {
+        var monster = NativeMonsterDropRandomSuite.Create(normalOwnerSeed);
+        var objectDrop = NativeMonsterDropRandomSuite.Create(monster.NextGeneratorSeed);
+        uint clearRewardSeed = objectDrop.NextGeneratorSeed;
+        return new(monster, objectDrop,
+            NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x101)),
+            NativeMonsterDropRandomSuite.CreateRepeatedSeedOwner(13, unchecked(normalOwnerSeed + 0x201)),
+            NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x301)),
+            NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x401)),
+            NativeMonsterDropRandomSuite.CreateRepeatedSeedOwner(13, unchecked(normalOwnerSeed + 0x501)),
+            NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x601)),
+            NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 5)),
+            NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 7)));
+    }
+
+    private NativeItemGeneratorRandomOwners(NativeMonsterDropRandomSuite monster,
+        NativeMonsterDropRandomSuite objectDrop, NativeMonsterGeneratorRandom monsterItemRate,
+        NativeMonsterGeneratorRandom monsterRandomOption, NativeMonsterGeneratorRandom monsterUpgrade,
+        NativeMonsterGeneratorRandom objectItemRate, NativeMonsterGeneratorRandom objectRandomOption,
+        NativeMonsterGeneratorRandom objectUpgrade, NativeMonsterGeneratorRandom world,
+        NativeMonsterGeneratorRandom dungeon)
+    {
+        Monster = monster; Object = objectDrop;
+        MonsterItemRate = monsterItemRate; MonsterRandomOption = monsterRandomOption;
+        MonsterUpgrade = monsterUpgrade; ObjectItemRate = objectItemRate;
+        ObjectRandomOption = objectRandomOption; ObjectUpgrade = objectUpgrade;
+        World = world; Dungeon = dungeon;
+    }
 }

@@ -10,6 +10,17 @@ internal readonly record struct TownAreaRequest(byte Village, byte Area, ushort 
 
 internal static class SessionReports
 {
+    internal static uint[] ReadQuestNotify(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        byte count = reader.Byte();
+        if (count >= 6) throw new InvalidDataException("CMD504 quest-notify count exceeds the native five-item limit.");
+        var result = new uint[10];
+        for (int index = 0; index < count; index++) result[index] = reader.U32();
+        reader.EndWithCipherTail();
+        return result;
+    }
+
     internal static TownAreaRequest TownArea(byte[] body)
     {
         // DisPatcher_SetArea::read's historical field names are misleading:

@@ -28,8 +28,6 @@ internal sealed partial class LocalStore
     internal LoadedCharacter TutorialLevelUp(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, int mapId)
     {
-        if (mapId != NativeTutorial.LevelUpMapId)
-            throw new InvalidDataException("教程升级请求不在当前 85A 客户端定义的升级房间。");
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand();
@@ -43,7 +41,8 @@ internal sealed partial class LocalStore
                 character = new LocalCharacter(row.GetInt32(0), row.GetInt32(1), row.GetInt32(2),
                     (byte[])row[3], row.GetByte(4), row.GetByte(5), row.GetByte(6));
             }
-            if (template.Job != 11 || character.Job != template.Job || character.Level != 1 || character.GrowType != 0)
+            if (character.Job != template.Job || mapId != NativeTutorial.LevelUpMapIdFor(character.Job)
+                || character.Level != 1 || character.GrowType != 0)
                 throw new InvalidDataException("教程升级角色状态不符合原生等级 1 条件。");
 
             command.Parameters.Clear();

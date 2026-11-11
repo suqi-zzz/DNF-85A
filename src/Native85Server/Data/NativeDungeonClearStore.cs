@@ -40,7 +40,7 @@ internal sealed partial class LocalStore
 {
     private const string DungeonRoundFormat = "native85-dungeon-clear-v4";
 
-    internal NativeDungeonClearPrepared PrepareDungeonClear(TutorialRun run, NativeDungeonResult result,
+    internal NativeDungeonClearPrepared PrepareDungeonClear(INativeDungeonRun run, NativeDungeonResult result,
         NativePvfArchive archive, IReadOnlyDictionary<byte, CharacterTemplate> templates,
         IReadOnlyList<NativeDungeonMemberPreparation?> members, long? nowMilliseconds = null)
     {

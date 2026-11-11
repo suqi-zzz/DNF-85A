@@ -5,6 +5,8 @@ namespace Native85Server.Data;
 
 internal sealed record NativeDungeonClearCondition(string Kind, int Target, int Count);
 internal sealed record NativeDungeonItemRate(int ItemId, int Rate);
+internal sealed record NativeDungeonAssignedObjectItems(int DungeonLevel,
+    IReadOnlyList<NativeDungeonItemRate> Items);
 internal sealed record NativeDungeonMaze(int Index, int Width, int Height,
     IReadOnlyDictionary<(int X, int Y), int> Grids,
     IReadOnlyList<(int X, int Y)> Starts, IReadOnlyList<(int X, int Y)> Bosses,
@@ -30,6 +32,8 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
 {
     internal IReadOnlyList<NativeDungeonItemRate> ClearItemRates { get; init; } = [];
     internal IReadOnlyList<NativeDungeonItemRate> MonsterDropItems { get; init; } = [];
+    internal IReadOnlyList<NativeDungeonItemRate> ObjectDropItems { get; init; } = [];
+    internal IReadOnlyList<NativeDungeonAssignedObjectItems> SpecialPassiveObjectItems { get; init; } = [];
 
     internal int SpecifiedClearItem(int randomNumber)
     {
@@ -86,6 +90,8 @@ internal sealed class NativeDungeonCatalog
         (int, int, bool)? requiredItem = null; int[] champions = new int[5], gates = [];
         var mazes = new List<NativeDungeonMaze>(); var tags = new HashSet<string>(StringComparer.Ordinal);
         var monsterDropItems = new List<NativeDungeonItemRate>();
+        var objectDropItems = new List<NativeDungeonItemRate>();
+        var assignedObjectItems = new List<NativeDungeonAssignedObjectItems>();
         var clearItems = new List<NativeDungeonItemRate>();
         MazeBuilder? maze = null;
         int Int(ref int at)
@@ -138,6 +144,38 @@ internal sealed class NativeDungeonCatalog
                     monsterDropItems.Clear();
                     for (int index = 0; index < dungeonDrops.Length; index += 2)
                         monsterDropItems.Add(new(dungeonDrops[index], dungeonDrops[index + 1]));
+                    break;
+                case "[dungeon object drop]":
+                    int[] objectDrops = Ints(ref at);
+                    if (objectDrops.Length % 2 != 0) throw new InvalidDataException($"地下城对象指定掉落表截断：{resource}");
+                    objectDropItems.Clear();
+                    for (int index = 0; index < objectDrops.Length; index += 2)
+                    {
+                        if (objectDrops[index] <= 0 || objectDrops[index + 1] < 0)
+                            throw new InvalidDataException($"地下城对象指定物品/权重无效：{resource}");
+                        objectDropItems.Add(new(objectDrops[index], objectDrops[index + 1]));
+                    }
+                    break;
+                case "[special passive object item]":
+                    assignedObjectItems.Clear();
+                    while (at < tokens.Count && tokens[at].Type == 2)
+                    {
+                        _ = Int(ref at); // Native importer consumes and ignores the source row id.
+                        int dungeonLevel = Int(ref at);
+                        int pairCount = Int(ref at);
+                        if (dungeonLevel is < -1 or > 200 || pairCount < 0
+                            || pairCount > (tokens.Count - at) / 2)
+                            throw new InvalidDataException($"地下城被动对象分配行无效：{resource}");
+                        var pairs = new NativeDungeonItemRate[pairCount];
+                        for (int pair = 0; pair < pairCount; pair++)
+                        {
+                            int itemId = Int(ref at), rate = Int(ref at);
+                            if (itemId <= 0 || rate < 0)
+                                throw new InvalidDataException($"地下城被动对象物品/权重无效：{resource}");
+                            pairs[pair] = new(itemId, rate);
+                        }
+                        assignedObjectItems.Add(new(dungeonLevel, pairs));
+                    }
                     break;
                 case "[maze info]": Commit(); maze = new(); break;
                 case "[size]":
@@ -213,7 +251,9 @@ internal sealed class NativeDungeonCatalog
             champions, gates, mazes.ToArray(), tags)
         {
             ClearItemRates = clearItems.ToArray(),
-            MonsterDropItems = monsterDropItems.ToArray()
+            MonsterDropItems = monsterDropItems.ToArray(),
+            ObjectDropItems = objectDropItems.ToArray(),
+            SpecialPassiveObjectItems = assignedObjectItems.ToArray()
         };
     }
 

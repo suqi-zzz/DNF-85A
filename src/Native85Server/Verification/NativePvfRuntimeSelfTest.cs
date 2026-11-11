@@ -26,6 +26,8 @@ internal static class NativePvfRuntimeSelfTest
         var originalParent = old.Resources.Archive.Tokens(includeParent); // warm the actual child cache
         var includedInteger = originalParent.First(token => token.SourcePath == includeChild && token.Type == 2);
         var oldDropPool = old.Resources.ItemDrops.ClearPool(2, 1, 20);
+        var oldFarming = NativeItemFarmingRules.For(old.Resources.Archive);
+        var oldDamagePrototype = NativeItemCatalog.For(old.Resources.Archive).Get(12400);
         var activeSkill = old.Resources.Templates[11].Skills.First(skill => skill.Active);
         var passiveSkill = old.Resources.Templates[11].Skills.First(skill => !skill.Active);
         var passiveTokens = source.Tokens(passiveSkill.Resource);
@@ -49,6 +51,14 @@ internal static class NativePvfRuntimeSelfTest
             BitConverter.SingleToUInt32Bits(2.5f), script);
         script = NativePvfFixture.ChangeAfter(source, server, "[clear rank exp bonusrate]", 5,
             BitConverter.SingleToUInt32Bits(0.4f), script);
+        int damageRatioAt = serverTokens.Select((token, at) => (token, at))
+            .Single(pair => pair.token.Type == 5 && pair.token.Text == "[damaged equipment ratio]").at + 1;
+        script = NativePvfFixture.ChangeTokenType(source, server, serverTokens[damageRatioAt],
+            4, BitConverter.SingleToUInt32Bits(25.9f), script);
+        int dungeonMultiplierAt = serverTokens.Select((token, at) => (token, at))
+            .Single(pair => pair.token.Type == 5 && pair.token.Text == "[drop bonus of dungeon level increase]").at + 2;
+        script = NativePvfFixture.ChangeTokenType(source, server, serverTokens[dungeonMultiplierAt],
+            4, BitConverter.SingleToUInt32Bits(0.7f), script);
         var replacements = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
         {
             [server] = script,
@@ -80,6 +90,8 @@ internal static class NativePvfRuntimeSelfTest
         byte[] changedBoots = NativePvfFixture.ChangeStringAfter(source, actualBoots, "[attach type]", 1, "[sealing]");
         replacements[actualBoots] = NativePvfFixture.SetIntegerTags(source, actualBoots,
             new Dictionary<string, int> { ["[durability]"] = 31 }, changedBoots);
+        replacements[actualBoots] = NativePvfFixture.AppendStringSections(source, actualBoots,
+            "[impossible contents]", [["trade"], ["upgrade"]], replacements[actualBoots]);
         byte[] changedPotion = NativePvfFixture.ChangeStringAfter(source, potion, "[attach type]", 1, "[trade limit]", replacements[potion]);
         replacements[potion] = NativePvfFixture.SetIntegerTags(source, potion,
             new Dictionary<string, int> { ["[usable period]"] = 3, ["[trade limit max]"] = 5 }, changedPotion);
@@ -89,6 +101,8 @@ internal static class NativePvfRuntimeSelfTest
             [1, -1, 8474, 2, 100, 0], replacements[quest201]);
         string startMapResource = "map/" + NativeCharacterInitialData.Index(source, "map/map.lst")[61022];
         NativePvfFixture.AppendIntegerSetting(source, replacements, server, "[max monster drop per map]", 1);
+        replacements[server] = NativePvfFixture.AppendNumericSetting(source, server,
+            "[damaged equipment ratio]", 4, BitConverter.SingleToUInt32Bits(50.9f), replacements[server]);
         script = replacements[server];
         NativePvfFixture.AppendIntegerSetting(source, replacements, startMapResource, "[max monster count exception]", 2);
         replacements[ordinaryDungeon] = NativePvfFixture.PrependIntegerList(source, ordinaryDungeon, "[item]",
@@ -122,8 +136,10 @@ internal static class NativePvfRuntimeSelfTest
                 && changed.Resources.Tutorial.KillRules.MaximumForMap(61022) == 2
                 && changed.Resources.Tutorial.KillRules.MaximumForMap(61023) == 1,
                 "real PVF map exceptions override the updated global ordinary-kill limit while other tutorial maps use that generation's global limit");
-            var oldKills = new TutorialRun(old.Resources.Tutorial, 4000);
-            var newKills = new TutorialRun(changed.Resources.Tutorial, 4000);
+            var oldKills = new TutorialRun(old.Resources.Tutorial, 4000,
+                monsterDrops: NativeTutorialMonsterDropGenerator.For(old.Resources.Archive));
+            var newKills = new TutorialRun(changed.Resources.Tutorial, 4000,
+                monsterDrops: NativeTutorialMonsterDropGenerator.For(changed.Resources.Archive));
             oldKills.FinishLoading(); newKills.FinishLoading();
             foreach (var killRun in new[] { oldKills, newKills })
                 foreach (ushort uid in killRun.Current.Monsters.Where(pair => pair.Value.Team == 100).Select(pair => pair.Key).ToArray())
@@ -155,6 +171,41 @@ internal static class NativePvfRuntimeSelfTest
                 && oldBoots.SealState == 0 && newBoots.SealState == 1
                 && oldPotion.Durability == 0 && newPotion.Durability != 0 && newPotion.Attributes == 160,
                 "real PVF endurance/sealing/period/trade-limit edits reach default item creation while equal isolated random inputs retain the same gear seed");
+            var changedCatalog = NativeItemCatalog.For(changed.Resources.Archive);
+            Check(!NativeItemCatalog.For(old.Resources.Archive).Get(100260012).ImpossibleUpgrade
+                && NativeItemCatalog.For(old.Resources.Archive).Get(100260012).CanNormalUpgrade
+                && changedCatalog.Get(100260012).ImpossibleUpgrade && !changedCatalog.Get(100260012).CanNormalUpgrade,
+                "repeated actual EQU impossible-contents blocks accumulate a later upgrade prohibition without changing the retained catalog");
+            var changedFarming = NativeItemFarmingRules.For(changed.Resources.Archive);
+            var oldMonsterFactory = new NativeItemFactory(17, 1);
+            var newMonsterFactory = new NativeItemFactory(17, 1);
+            var oldMonsterGear = oldMonsterFactory.CreateMonsterEquipment(oldDamagePrototype, 0, 23207, 0,
+                oldFarming.DamagedEquipmentRatio);
+            var newMonsterGear = newMonsterFactory.CreateMonsterEquipment(changedCatalog.Get(12400), 0, 23207, 0,
+                changedFarming.DamagedEquipmentRatio);
+            // This actual free leather prototype has endurance27. Seed1 consumes
+            // make_item's first libc value, then the inclusive damage draw is77.
+            var changedServerTokens = changed.Resources.Archive.Tokens(server);
+            var changedRatioRows = changedServerTokens.Select((token, at) => (token, at))
+                .Where(pair => pair.token.Type == 5 && pair.token.Text == "[damaged equipment ratio]")
+                .Select(pair => changedServerTokens[pair.at + 1]).ToArray();
+            Check(oldFarming.DamagedEquipmentRatio == 100 && changedFarming.DamagedEquipmentRatio == 50
+                && changedRatioRows.Length == 2 && changedRatioRows[0].EncodedType == 4 && changedRatioRows[0].Float == 25.9f
+                && changedRatioRows[1].EncodedType == 4 && changedRatioRows[1].Float == 50.9f
+                && oldMonsterGear.Durability == 27 && newMonsterGear.Durability == 16
+                && oldMonsterGear.AdditionalInfo == newMonsterGear.AdditionalInfo
+                && oldMonsterFactory.Random.NextInt31() == 1714636915
+                && newMonsterFactory.Random.NextInt31() == 1714636915,
+                "encrypted repeated float ratio sections use the last value with native ScanInt truncation for type1 creation while old rules retain full endurance");
+            uint gradeDrawLimit = 0; int gradeDrawCalls = 0;
+            int updatedGrade = changedFarming.GenerateEquipmentGrade(20, limit =>
+            { gradeDrawCalls++; gradeDrawLimit = limit; return 700; });
+            Check(oldFarming.DungeonMultiplier(20) == 0.4f && changedFarming.DungeonMultiplier(20) == 0.7f
+                && oldFarming.GenerateEquipmentGrade(20, 400) == 23207
+                && oldFarming.GenerateEquipmentGrade(20, 401) == 4006
+                && changedFarming.GenerateEquipmentGrade(20, 699) == 23207
+                && updatedGrade == 4006 && gradeDrawCalls == 1 && gradeDrawLimit == 4699,
+                "a real multiplier update uses the native double-promoted 699 weight and inclusive 700 boundary through the RNG owner while old weights stay cached");
             var isolatedLuckContext = new NativeLuckContext([0], 0, 0);
             Check(old.Resources.Luck.PointRate(0) == 3000 && changed.Resources.Luck.PointRate(0) == 2500
                 && old.Resources.Luck.SelectRarity(old.Resources.ClearRewards.RarityThresholds, 987000, 2, isolatedLuckContext) == 2
@@ -232,7 +283,8 @@ internal static class NativePvfRuntimeSelfTest
             Check(old.Resources.Quests.Find(28)!.SelectableRewards.First(item => item.Matches(sword)).Count == 1
                 && changed.Resources.Quests.Find(28)!.SelectableRewards.First(item => item.Matches(sword)).Count == 2,
                 "typed job-specific selectable rewards also refresh as one immutable PVF generation");
-            var run = new TutorialRun(changed.Resources.Tutorial, 1000);
+            var run = new TutorialRun(changed.Resources.Tutorial, 1000,
+                monsterDrops: NativeTutorialMonsterDropGenerator.For(changed.Resources.Archive));
             run.FinishLoading();
             foreach (ushort enemy in run.Current.Monsters.Where(pair => pair.Value.Team == 100).Select(pair => pair.Key).ToArray())
                 Check(run.TryKill(new Native85Server.Protocol.TutorialDieMonsterRequest(enemy, 0, 0, 0, 0, 0, 0, 0), out _),

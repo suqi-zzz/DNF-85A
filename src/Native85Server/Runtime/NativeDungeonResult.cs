@@ -6,7 +6,7 @@ namespace Native85Server.Runtime;
 internal sealed record NativeDungeonResult(int DungeonId, byte Difficulty, int ClearMilliseconds,
     int GradeScore, byte TimeBonus, byte RankPoint, bool QuestMaze)
 {
-    internal static NativeDungeonResult FromCompletedRun(TutorialRun run, NativeDungeonRankRules ranks,
+    internal static NativeDungeonResult FromCompletedRun(INativeDungeonRun run, NativeDungeonRankRules ranks,
         PlayResultReport report, byte difficulty = 0)
     {
         if (!run.ClearNotificationSent || run.Clock.Loading || difficulty > 4)

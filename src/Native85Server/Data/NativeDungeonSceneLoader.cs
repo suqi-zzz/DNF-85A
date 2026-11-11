@@ -60,6 +60,7 @@ internal static class NativeDungeonSceneLoader
         var mapIndex = NativeCharacterInitialData.Index(archive, "map/map.lst");
         var monsters = new Dictionary<int, TutorialMonster[]>();
         var geometry = new Dictionary<int, TutorialMapGeometry>();
+        var specialPassiveItemDrops = new Dictionary<int, NativeSpecialPassiveItemDrop[]>();
         var selectedMaps = maps.Values.SelectMany(value => value).Concat(bossMaps.Values.SelectMany(value => value))
             .Concat(startMaps).Distinct().ToArray();
         foreach (int mapId in selectedMaps)
@@ -70,6 +71,8 @@ internal static class NativeDungeonSceneLoader
             var pathGateRanges = new int[8];
             bool belongsToDungeon = false;
             var entries = new List<TutorialMonster>();
+            var itemActions = new List<NativeSpecialPassiveItemDrop>();
+            int itemActionIndex = 0;
             // Every room in the tutorial maze is gameplay data.  Keeping only
             // the start-room table makes later NOTI29 rooms empty and leaves
             // their room gates permanently closed after the transition.
@@ -106,6 +109,61 @@ internal static class NativeDungeonSceneLoader
                     }
                     if (at >= map.Count || map[at].Text != "[/passive object]")
                         throw new InvalidDataException($"PVF tutorial map {mapId} passive-object table is not closed.");
+                }
+                if (map[i].Text == "[special passive object]")
+                {
+                    int at = i + 1;
+                    while (at < map.Count && map[at].Type == 2)
+                    {
+                        int objectId = map[at++].Integer;
+                        if (at + 3 >= map.Count || Enumerable.Range(at, 4).Any(index => map[index].Type != 2))
+                            throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object row is truncated.");
+                        at += 3; // Native X/Y/Z placement.
+                        int actionCount = map[at++].Integer;
+                        if (actionCount < 0 || actionCount > (map.Count - at) / 6)
+                            throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object action count is invalid.");
+                        RequireResource(passiveObjectResources, passiveObjects, "passiveobject", objectId);
+                        var objectItemActions = new List<(int Assignment, int AssignedCount, int RandomCount)>();
+                        for (int action = 0; action < actionCount; action++)
+                        {
+                            if (at >= map.Count || map[at].Type is not (6 or 7) || map[at].Text == null)
+                                throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object action is missing its type.");
+                            string actionType = map[at++].Text!;
+                            var fields = new int[5];
+                            for (int field = 0; field < fields.Length; field++)
+                            {
+                                if (at >= map.Count || map[at].Type is not (2 or 3 or 4))
+                                    throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object action is truncated.");
+                                float value = map[at].Type == 2 ? map[at].Integer : map[at].Float;
+                                if (!float.IsFinite(value) || value < int.MinValue || value > int.MaxValue)
+                                    throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object value is invalid.");
+                                fields[field] = (int)value;
+                                at++;
+                            }
+                            if (actionType == "[item]")
+                                objectItemActions.Add((fields[0], fields[1], fields[2]));
+                            else if (actionType == "[hellparty]")
+                            {
+                                while (at < map.Count && map[at].Type == 2) at++;
+                                if (at >= map.Count || map[at].Text != "[/hellparty]")
+                                    throw new InvalidDataException($"PVF tutorial map {mapId} hell-party object action is not closed.");
+                                at++;
+                            }
+                        }
+                        if (objectItemActions.Count == 0) continue;
+                        foreach (var itemAction in objectItemActions)
+                        {
+                            if (itemAction.Assignment < 0 || itemAction.Assignment >= definition.SpecialPassiveObjectItems.Count)
+                                throw new InvalidDataException($"PVF tutorial map {mapId} references missing dungeon object-item row {itemAction.Assignment}.");
+                            itemActions.Add(new NativeSpecialPassiveItemDrop(itemAction.Assignment,
+                                unchecked((sbyte)itemAction.AssignedCount), unchecked((sbyte)itemAction.RandomCount),
+                                unchecked((sbyte)itemActionIndex)));
+                        }
+                        itemActionIndex++;
+                    }
+                    if (at >= map.Count || map[at].Text != "[/special passive object]")
+                        throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object table is not closed.");
+                    i = at;
                 }
                 if (map[i].Text == "[monster]")
                 {
@@ -175,6 +233,7 @@ internal static class NativeDungeonSceneLoader
                 RequireResource(monsterResources, monsterIndex, "monster", monster.Id);
             if (!monsters.TryAdd(mapId, entries.ToArray())) throw new InvalidDataException("Tutorial map list contains duplicate map IDs.");
             geometry.Add(mapId, new TutorialMapGeometry(pathGatePositions, pathGateRanges));
+            specialPassiveItemDrops.Add(mapId, itemActions.ToArray());
         }
         foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
             if (!maps.ContainsKey(cell) && !bossMaps.ContainsKey(cell)) throw new InvalidDataException($"教程迷宫格 {cell} 缺少原生地图选择记录。");
@@ -185,6 +244,7 @@ internal static class NativeDungeonSceneLoader
             basisLevel, experienceIncreasingPoint, noFatigue, championValues,
             monsterResources, passiveObjectResources) { StartMaps = startMaps, BossMaps = candidateBossMaps,
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
+                SpecialPassiveItemDrops = specialPassiveItemDrops,
                 KillRules = NativeDungeonKillRules.Load(archive, mapCatalog), ArchiveHash = archive.ContentHash };
     }
 }

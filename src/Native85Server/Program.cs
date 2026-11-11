@@ -18,13 +18,20 @@ internal static class Program
             Console.WriteLine("--verify-pvf [原生PVF路径]：校验全部原生 PVF 文件的解密与路径 CRC。");
             Console.WriteLine("--selftest [原生PVF路径]：验证协议、PVF 资源与模拟端状态机。");
             Console.WriteLine("--selftest-wire [原生PVF路径]：只验证隔离数据库内的加密协议回环。");
+            Console.WriteLine("--selftest-equipment-wire [原生PVF路径]：验证原生PVF普通装备掉落/拾取的加密TCP路径。");
+            Console.WriteLine("--selftest-town-wire [原生PVF路径]：只验证城镇加密协议链，不进入副本。");
+            Console.WriteLine("--selftest-quest [原生PVF路径]：只验证任务条件、奖励与 NPC 可接任务通知。");
+            Console.WriteLine("--grant-initial-quest [原生PVF路径] [账号] [角色]：显式补发该职业缺失的首个任务。");
+            Console.WriteLine("--selftest-town [原生PVF路径]：只验证城镇 NPC 商店、出售与装备修理事务。");
+            Console.WriteLine("--selftest-town-skills [原生PVF路径]：只验证技能拖动和技能学习事务。");
+            Console.WriteLine("--selftest-object-drops [原生PVF路径]：验证特殊被动对象掉落、PVF分配与START_MAP字段。");
             Console.WriteLine("--selftest-inventory [原生PVF路径]：只验证隔离角色的库存/消耗品事务。");
             Console.WriteLine("--serve [原生PVF路径]：启动独立 Windows 85A 模拟端。");
             Console.WriteLine("--recover-tutorial-reward 原生PVF路径 账号ID 角色ID 标志：补发已确认漏发的原生教程奖励。");
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
         }
-        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest" or "--selftest-wire" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears"))
+        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest" or "--selftest-wire" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
         {
             Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
             return 2;
@@ -69,8 +76,34 @@ internal static class Program
                     value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
                 Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "wire"), templates, channel)
                     .GetAwaiter().GetResult();
+                Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "wire-pvp-skill-tree"),
+                    templates, channel with { Environment = 14 }, questActionGateOnly: true).GetAwaiter().GetResult();
+                Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "wire-pvp-ordinary"),
+                    templates, channel with { Environment = 13 }, questActionGateOnly: true).GetAwaiter().GetResult();
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_WIRE_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-equipment-wire")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var channel = ChannelCatalog.Enabled(archive).Single(value =>
+                    value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
+                await Verification.NativeNetworkEquipmentPickupSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-equipment-pickup"), templates, channel);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_EQUIPMENT_WIRE_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-town-wire")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var channel = ChannelCatalog.Enabled(archive).Single(value =>
+                    value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
+                Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "town-wire"),
+                    templates, channel, townOnly: true).GetAwaiter().GetResult();
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_TOWN_WIRE_SELFTEST：通过。");
             }
             if (args[0] == "--selftest-inventory")
             {
@@ -79,6 +112,43 @@ internal static class Program
                 Verification.NativeInventorySelfTest.Run(archive, Path.Combine(workspace.Root, "inventory"), templates[11]);
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_INVENTORY_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-quest")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var questCatalog = NativeQuestCatalog.Load(archive);
+                Verification.NativeQuestSelfTest.Run(archive, Path.Combine(workspace.Root, "quest"),
+                    templates, questCatalog);
+                Verification.NativeInitialQuestSelfTest.Run(archive, Path.Combine(workspace.Root, "initial-quest"),
+                    templates, questCatalog);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_QUEST_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-town")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                Verification.NativeTownEconomySelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "town"), templates);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_TOWN_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-town-skills")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                Verification.NativeSkillSelfTest.Run(archive, Path.Combine(workspace.Root, "skill-slots"), templates);
+                Verification.NativeSkillBuySelfTest.Run(archive, Path.Combine(workspace.Root, "skill-learning"), templates);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_TOWN_SKILLS_SELFTEST：通过。");
+            }
+            if (args[0] == "--selftest-object-drops")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeObjectDropSelfTest.Run(archive);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_OBJECT_DROP_SELFTEST：通过。");
             }
             if (args[0] == "--selftest") SelfTest(archive, channels);
             if (args[0] == "--recover-tutorial-reward")
@@ -95,6 +165,21 @@ internal static class Program
                 _ = store.LoadCharacter(owner, characterId, templates[character.Job], archive);
                 var recovered = store.SetTutorialFlag(owner, characterId, flag, rewards, 1, true);
                 Console.WriteLine($"TUTORIAL_REWARD_RECOVERED account={owner} character={characterId} flag={flag} slots={recovered.RewardItems?.Count ?? 0}");
+            }
+            if (args[0] == "--grant-initial-quest")
+            {
+                if (args.Length != 4 || !int.TryParse(args[2], out int owner) || !int.TryParse(args[3], out int characterId))
+                    throw new InvalidDataException("首任务补发参数无效：--grant-initial-quest <PVF> <账号> <角色>。");
+                string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
+                var store = new LocalStore(Path.Combine(data, "native85.db"));
+                var character = store.Characters(owner).SingleOrDefault(item => item.Id == characterId)
+                    ?? throw new InvalidDataException("补发角色归属不符。");
+                var templates = CharacterTemplates.Load(archive);
+                var quests = NativeQuestCatalog.Load(archive);
+                var granted = store.GrantInitialQuestIfMissing(owner, characterId, templates[character.Job],
+                    archive, quests, NativeInitialQuestCatalog.For(quests))
+                    ?? throw new InvalidDataException("该角色当前不需要补发首任务（已有任务、已完成或仍在教程内）。");
+                Console.WriteLine($"INITIAL_QUEST_GRANTED account={owner} character={characterId} quest={granted.QuestId} slot={granted.Slot} trigger={granted.Trigger}");
             }
             if (args[0] == "--serve")
             {
@@ -336,11 +421,12 @@ internal static class Program
         const ushort worldUid = 42;
         var worldTown = NativeTownCatalog.For(archive).Towns[loadedWorld.State.Village];
         var worldPackets = WorldPackets.Enter(loadedWorld, worldUid, worldChannel, account,
-            worldTown);
+            worldTown, NativeQuestCatalog.Load(archive));
         var selectSuccess = LobbyPackets.SelectResult(loadedWorld, account.CreatedUtc, worldUid);
         Require(loadedWorld.State.Stats.Length == 82 && loadedWorld.State.Skills.Length > 0
             && loadedWorld.State.Items.Length == templates[worldRole.Job].StartingItems.Count
             && worldPackets.Count >= 8
+            && worldPackets.Any(packet => packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST)
             && worldPackets.Any(packet => packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO),
             "选角成功 ACK 后，角色属性、技能、初始物品与世界入口通知由本地事务加载");
         var initialArea = worldPackets.Single(packet => packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS);
@@ -464,9 +550,12 @@ internal static class Program
         var tutorialLoaded = reopened.LoadCharacter(tutorialAccount.Id, tutorialRole.Id, templates[11], archive);
         var questCatalog = NativeQuestCatalog.Load(archive);
         Verification.NativeQuestSelfTest.Run(archive, Path.Combine(testRoot, "quests"), templates, questCatalog);
+        Verification.NativeInitialQuestSelfTest.Run(archive, Path.Combine(testRoot, "initial-quests"), templates, questCatalog);
+        Verification.NativeTutorialCatalogSelfTest.Run(archive);
+        Verification.NativeObjectDropSelfTest.Run(archive);
         Verification.NativeQuestDependSelfTest.Run(archive, Path.Combine(testRoot, "quest-dependencies"), templates[0], questCatalog);
         Verification.NativeSkillSelfTest.Run(archive, Path.Combine(testRoot, "skill-slots"), templates);
-        Verification.NativeSkillBuySelfTest.Run(archive, Path.Combine(testRoot, "skill-learning"), templates[11]);
+        Verification.NativeSkillBuySelfTest.Run(archive, Path.Combine(testRoot, "skill-learning"), templates);
         Verification.NativeSkillTokenRefundSelfTest.Run(archive, Path.Combine(testRoot, "skill-token-refund"), templates[11]);
         var firstQuest = questCatalog.Find(4634) ?? throw new InvalidDataException("缺少女剑原生起始任务。");
         var nextQuest = questCatalog.Find(4635) ?? throw new InvalidDataException("缺少女剑原生后续任务。");
@@ -571,7 +660,8 @@ internal static class Program
         Require(tutorialRun.Move(new TutorialMoveMapRequest(3, 0, 0)) == 0
             && tutorialRun.Current.EnemiesRemaining == 4,
             "空战斗房加载完成后允许进入下一个原生 PVF 房间");
-        var completeTutorialRun = new TutorialRun(tutorial, 3000);
+        var completeTutorialRun = new TutorialRun(tutorial, 3000,
+            monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
         int[] canonicalTutorialMaps = [61022, 61023, 61024, 61025, 61026, 61029, 61027, 61028];
         int[] canonicalEnemyCounts = [2, 2, 0, 4, 2, 2, 2, 2];
         var allTutorialMonsterUids = new HashSet<ushort>();
@@ -821,7 +911,7 @@ internal static class Program
         bool wrongLevelUpRoomRejected = false;
         try { reopened.TutorialLevelUp(tutorialAccount.Id, tutorialRole.Id, templates[11], archive, 61024); }
         catch (InvalidDataException) { wrongLevelUpRoomRejected = true; }
-        Require(wrongLevelUpRoomRejected && NativeTutorial.LevelUpMapId == 61023
+        Require(wrongLevelUpRoomRejected && NativeTutorial.LevelUpMapIdFor(11) == 61023
             && tutorial.Maps[(1, 0)].SequenceEqual(new[] { 61023 })
             && reopened.Characters(tutorialAccount.Id).Single().Level == 1,
             "CMD481 使用 IDA 0xEE5F 与 PVF 第二房 61023，错误房间不修改角色");
@@ -848,6 +938,24 @@ internal static class Program
         try { reopened.TutorialLevelUp(tutorialAccount.Id, tutorialRole.Id, templates[11], archive, 61023); }
         catch (InvalidDataException) { rejected = true; }
         Require(rejected, "CMD481 已升级角色不得重复领取升级经验或 SP");
+
+        var genericTutorialAccount = reopened.Login("generic-tutorial-level-test", 20, 1);
+        Require(reopened.Create(genericTutorialAccount, "GenericTutorial"u8.ToArray(), templates[0]) == 0,
+            "create generic-tutorial male-swordsman fixture");
+        var genericTutorialRole = reopened.Characters(genericTutorialAccount.Id).Single();
+        var genericTutorialLoaded = reopened.LoadCharacter(genericTutorialAccount.Id, genericTutorialRole.Id,
+            templates[0], archive);
+        bool wrongGenericRoomRejected = false;
+        try { reopened.TutorialLevelUp(genericTutorialAccount.Id, genericTutorialRole.Id, templates[0], archive, 61023); }
+        catch (InvalidDataException) { wrongGenericRoomRejected = true; }
+        Require(wrongGenericRoomRejected && genericTutorialLoaded.Character.Level == 1,
+            "generic tutorial rejects another class family’s upgrade room without changing the role");
+        var genericTutorialLevelTwo = reopened.TutorialLevelUp(genericTutorialAccount.Id, genericTutorialRole.Id,
+            templates[0], archive, 61001);
+        int genericLevelTwoExp = NativeCharacterInitialData.LevelExperience(archive, 2);
+        Require(genericTutorialLevelTwo.Character.Level == 2 && genericTutorialLevelTwo.State.Experience == genericLevelTwoExp
+            && genericTutorialLevelTwo.State.Sp == genericTutorialLoaded.State.Sp + NativeCharacterInitialData.SpAtLevelUp(archive, 2),
+            "generic tutorial room 61001 grants the native level-2 EXP and SP transaction");
         var reopenedWorld = new LocalStore(Path.Combine(testRoot, "native85.db"))
             .LoadCharacter(account.Id, worldRole.Id, templates[worldRole.Job], archive);
         Require(reopenedWorld.State.Items.Length == loadedWorld.State.Items.Length
@@ -894,9 +1002,19 @@ internal static class Program
             && LobbyPackets.DeleteResult(22).AsSpan().SequenceEqual(new byte[] { 0, 22 }), "CMD6 成功附事件标记，失败附原版错误码");
         Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(testRoot, "wire"), templates, worldChannel)
             .GetAwaiter().GetResult();
+        Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(testRoot, "wire-pvp-skill-tree"), templates,
+            worldChannel with { Environment = 14 }, questActionGateOnly: true).GetAwaiter().GetResult();
+        Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(testRoot, "wire-pvp-ordinary"), templates,
+            worldChannel with { Environment = 13 }, questActionGateOnly: true).GetAwaiter().GetResult();
         Verification.NativeNetworkRecoverySelfTest.Run(archive, Path.Combine(testRoot, "wire-clear-recovery"), templates, worldChannel)
             .GetAwaiter().GetResult();
         Verification.NativeNetworkDropPickupSelfTest.Run(archive, Path.Combine(testRoot, "wire-drop-pickup"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkEquipmentPickupSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-equipment-pickup"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkTutorialModeSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-tutorial-initial-mode"), templates, worldChannel)
             .GetAwaiter().GetResult();
         Verification.NativePvfRuntimeSelfTest.Run(archive, Path.Combine(testRoot, "pvf-runtime"));
         workspace.Complete();

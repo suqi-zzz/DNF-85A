@@ -16,11 +16,13 @@ internal static class NativeExperience
             if (level > 49) sfp++;
         }
         if (level == 85) total = NativeCharacterInitialData.LevelExperience(archive, 85);
-        return loaded with
+        var result = loaded with
         {
             Character = loaded.Character with { Level = checked((byte)level) },
             State = loaded.State with { Experience = total, Sp = sp, Sfp = sfp,
                 Stats = level == loaded.Character.Level ? loaded.State.Stats : NativeCharacterInitialData.UnadvancedStatBytes(archive, template, level) }
         };
+        return level == loaded.Character.Level ? result
+            : NativeQuestCatalog.Load(archive).ResetUrgentQuestWaitingList(result);
     }
 }

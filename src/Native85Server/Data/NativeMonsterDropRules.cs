@@ -32,6 +32,7 @@ internal sealed class NativeMonsterDropRules
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeMonsterDropRules> Catalogs = new();
     internal NativeMonsterDropTable Normal { get; }
+    internal NativeMonsterDropTable Object { get; }
     internal NativeHellDropTable Hell { get; }
     internal NativeMonsterDropTable Extra { get; }
     internal int MaximumMonsterDropPerMap { get; }
@@ -55,6 +56,7 @@ internal sealed class NativeMonsterDropRules
     internal static NativeMonsterDropRules Load(NativePvfArchive archive, NativeClearRewardRules clearRewards)
         => new(
             ReadMonsterTable(archive, "etc/itemdropinfo_monseter.etc", true),
+            ReadObjectDropTable(archive),
             ReadHellTable(archive),
             ReadMonsterTable(archive, "etc/itemdropinfo_monseter_extra.etc", false),
             ReadServerDropCap(archive),
@@ -66,14 +68,41 @@ internal sealed class NativeMonsterDropRules
             ReadWorldTable(archive, "etc/worlddroppcroom2.etc"),
             ReadWorldTable(archive, "etc/worlddropwarareapcroom.etc"));
 
-    private NativeMonsterDropRules(NativeMonsterDropTable normal, NativeHellDropTable hell,
+    internal static NativeMonsterDropTable ReadObjectDropTable(NativePvfArchive archive)
+    {
+        const string resource = "etc/itemdropinfo_object.etc";
+        var sections = Sections(archive.Tokens(resource), resource);
+        string[] required = ["[drop prob count]", "[drop prob]", "[basis of rarity dicision]",
+            "[dungeon difficulty drop bonusrate]", "[monster type drop bonusrate]", "[item drop ref table]"];
+        if (sections.Keys.Any(tag => tag is not ("[drop prob count]" or "[drop prob]"
+                or "[basis of rarity dicision]" or "[party member drop bonusrate]"
+                or "[dungeon difficulty drop bonusrate]" or "[monster type drop bonusrate]"
+                or "[item drop ref table]"))
+            || required.Any(tag => !sections.ContainsKey(tag)))
+            throw new InvalidDataException($"对象掉落脚本标签缺失或未知：{resource}");
+
+        // CObjectDrop::loadScript sets its party table to 1.0 before the
+        // shared parser runs; the section is optional and overrides that base.
+        float[] party = sections.ContainsKey("[party member drop bonusrate]")
+            ? Floats(sections, "[party member drop bonusrate]", 20, resource)
+            : Enumerable.Repeat(1.0f, 20).ToArray();
+        return new(ReadProbabilities(sections, "[drop prob count]", "[drop prob]", resource),
+            Integers(sections, "[basis of rarity dicision]", 24, resource), party,
+            Floats(sections, "[dungeon difficulty drop bonusrate]", 25, resource),
+            Floats(sections, "[monster type drop bonusrate]", 20, resource),
+            ItemReferenceRanges(Integers(sections, "[item drop ref table]", 600, resource), resource),
+            [], [], [], []);
+    }
+
+    private NativeMonsterDropRules(NativeMonsterDropTable normal, NativeMonsterDropTable objectDrop,
+        NativeHellDropTable hell,
         NativeMonsterDropTable extra, int maximumMonsterDropPerMap, byte[] dropRoutineByParty,
         IReadOnlyDictionary<int, (int Base, int Deviation)> commonGoldRanges,
         NativeWorldDropTableData world, NativeWorldDropTableData worldWarArea,
         NativeWorldDropTableData pcRoomWorld, NativeWorldDropTableData pcRoomWorld2,
         NativeWorldDropTableData pcRoomWarArea)
     {
-        Normal = normal; Hell = hell; Extra = extra; MaximumMonsterDropPerMap = maximumMonsterDropPerMap;
+        Normal = normal; Object = objectDrop; Hell = hell; Extra = extra; MaximumMonsterDropPerMap = maximumMonsterDropPerMap;
         DropRoutineByParty = dropRoutineByParty;
         CommonGoldRanges = commonGoldRanges;
         World = world; WorldWarArea = worldWarArea; PcRoomWorld = pcRoomWorld;

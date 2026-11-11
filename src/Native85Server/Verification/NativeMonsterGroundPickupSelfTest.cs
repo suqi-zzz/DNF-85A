@@ -41,7 +41,7 @@ internal static class NativeMonsterGroundPickupSelfTest
             }
             throw new InvalidDataException($"The verified tutorial generator did not yield {owner} in 4096 independent native seeds.");
         }
-        var generatedStackable = FindDrop(item => item.ItemId != 0, "a stackable item");
+        var generatedStackable = FindDrop(item => item.ItemId != 0 && item.Stackable, "a stackable item");
         var generatedGold = FindDrop(item => item.ItemId == 0, "gold currency");
 
         var registry = new NativeGroundItemRegistry(0);
@@ -105,7 +105,55 @@ internal static class NativeMonsterGroundPickupSelfTest
                 && item.Count >= target.Item.Count && item.Slot == picked.DestinationSlot)
             && reloaded.State.Money == loaded.State.Money + goldPickup.Gained,
             "the end-to-end monster drop/pickup durably commits its stackable and key-zero currency item");
-        Console.WriteLine($"PASS tutorial CMD39 -> room MapInfo UIDs -> CMD43 SQLite pickup -> NOTI39 stackable={target.Item.ItemId} gold={goldPickup.Gained} slots={target.UniqueId}/{gold.UniqueId}");
+
+        var boots = NativeItemCatalog.For(archive).Get(100260012);
+        var equipment = new NativeItemFactory(1, 5490).CreateMonsterEquipment(
+            boots, rarity: 0, gradeAddInfo: 23207, upgrade: 0,
+            damagedEquipmentRatio: NativeItemFarmingRules.For(archive).DamagedEquipmentRatio);
+        var equipmentRegistry = new NativeGroundItemRegistry(600);
+        var equipmentDrop = equipmentRegistry.Register(equipment, checked((ushort)monster.Id), amplifierResolved: true);
+        var equipmentMapRoom = new TutorialRoom(scene.StartX, scene.StartY, 61022, 5678, 600,
+            new Dictionary<ushort, TutorialMonster>());
+        Check(equipmentMapRoom.GroundItems.CommitPrepared([equipmentDrop]),
+            "equipment map UID is reserved in the room's native UID sequence");
+        var upgradedPreview = new NativeItemFactory(2, 5491).CreateMonsterEquipment(
+            boots, rarity: 0, gradeAddInfo: 23207, upgrade: 3,
+            damagedEquipmentRatio: NativeItemFarmingRules.For(archive).DamagedEquipmentRatio);
+        var previewDrop = new NativeGroundItemRegistry(601).Register(upgradedPreview,
+            checked((ushort)monster.Id), amplifierResolved: true);
+        var previewRoom = new TutorialRoom(scene.StartX, scene.StartY, 61022, 5679, 601,
+            new Dictionary<ushort, TutorialMonster>());
+        Check(previewRoom.GroundItems.CommitPrepared([previewDrop]),
+            "equipment map-preview UID is reserved for the native PutItem row fixture");
+        byte[] equipmentMapPacket = WorldPackets.TutorialMap(scene, equipmentMapRoom);
+        var equipmentMapRow = equipmentMapPacket.AsSpan(18, 16);
+        byte[] upgradedPreviewPacket = WorldPackets.TutorialMap(scene, previewRoom);
+        var upgradedPreviewRow = upgradedPreviewPacket.AsSpan(18, 16);
+        Check(equipmentMapPacket[17] == 1 && equipmentMapRow[13] == 0
+            && BinaryPrimitives.ReadInt32LittleEndian(equipmentMapRow[7..]) == equipment.AdditionalInfo,
+            "NOTI29 item rows use the native amplifier prefix instead of the equipment item's durability");
+        Check(upgradedPreviewPacket[17] == 1 && upgradedPreviewRow[13] == 0
+            && upgradedPreviewRow[13] != upgradedPreview.Attributes
+            && BinaryPrimitives.ReadInt32LittleEndian(upgradedPreviewRow[7..]) == upgradedPreview.AdditionalInfo,
+            "NOTI29 native PutItem does not serialize CMD39 item-attribute upgrade bits in its amplifier-type byte");
+        var equipmentPickup = store.PickupMonsterEquipment(account.Id, character.Id, template, archive,
+            equipmentDrop.Item);
+        Check(equipmentPickup.Error == 0 && equipmentPickup.DestinationSlot >= 9
+            && equipmentDrop.Item.Identity != null,
+            "CMD43 inserts a type1 equipment drop with its native item identity into an ordinary equipment page");
+        Check(equipmentPickup.Error == 0 && equipmentRegistry.RemoveAfterCommit(equipmentDrop.UniqueId, equipmentDrop)
+            && !equipmentRegistry.TryGet(equipmentDrop.UniqueId, out _),
+            "the equipment map UID is consumed only after its durable inventory transaction");
+        byte[] equipmentGet = MonsterItemPickupPackets.SuccessNotification(equipmentDrop, 0x1234,
+            equipmentPickup.DestinationSlot, 0);
+        var persistedEquipment = new LocalStore(database).LoadCharacter(account.Id, character.Id, template, archive)
+            .State.Items.Single(item => item.ItemId == boots.Id && item.Location == "main");
+        Check(BinaryPrimitives.ReadUInt16LittleEndian(equipmentGet.AsSpan(14)) == equipmentPickup.DestinationSlot
+            && persistedEquipment.Identity == equipment.Identity
+            && persistedEquipment.AdditionalInfo == 23207 && persistedEquipment.Attributes == 0
+            && persistedEquipment.Durability == equipment.Durability,
+            "CMD43 equipment pickup preserves the GUID, PVF grade, upgrade attribute and damaged durability after SQLite reload");
+        Console.WriteLine($"PASS tutorial CMD39/CMD43 stackable, currency and ordinary equipment pickup; stackable={target.Item.ItemId} equipment={boots.Id} gold={goldPickup.Gained}");
     }
 
     private static void Check(bool condition, string operation)

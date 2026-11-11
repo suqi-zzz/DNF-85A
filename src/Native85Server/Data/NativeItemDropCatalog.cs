@@ -141,7 +141,7 @@ internal sealed class NativeItemDropCatalog
             randomOption, ordinaryPoolDraw, pool.TotalWeight);
     }
 
-    private NativeItemDropPool MonsterPool(IReadOnlyDictionary<int, (byte Lower, byte Upper)> ranges,
+    internal NativeItemDropPool MonsterPool(IReadOnlyDictionary<int, (byte Lower, byte Upper)> ranges,
         int dropType, int rarity, int level)
     {
         if (dropType is < 1 or > 4 || rarity is < 0 or > 5 || level is < 0 or > 200

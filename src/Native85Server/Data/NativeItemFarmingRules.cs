@@ -10,9 +10,11 @@ internal sealed record NativeDungeonUpgradeMultiplier(int DungeonLevel, float Mu
 /// <summary>PVF inputs for GenerateRandomUpgrade; caller supplies its separate CMTRand draw.</summary>
 internal sealed class NativeItemFarmingRules
 {
+    private static readonly int[] EquipmentGradeItems = [23207, 4006, 27171, 24048, 29296];
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeItemFarmingRules> Catalogs = new();
     internal IReadOnlyDictionary<int, NativeUpgradeRarityTable> RarityTables { get; }
     internal IReadOnlyList<NativeDungeonUpgradeMultiplier> DungeonMultipliers { get; }
+    internal int DamagedEquipmentRatio { get; }
     internal static NativeItemFarmingRules For(NativePvfArchive archive)
         => Catalogs.GetValue(archive, value => new NativeItemFarmingRules(value));
 
@@ -21,6 +23,7 @@ internal sealed class NativeItemFarmingRules
         var tokens = archive.Tokens("etc/serverparameter.etc");
         RarityTables = ReadRarityTables(tokens);
         DungeonMultipliers = ReadDungeonMultipliers(tokens);
+        DamagedEquipmentRatio = ReadDamagedEquipmentRatio(tokens);
     }
 
     internal float DungeonMultiplier(int dungeonLevel)
@@ -37,13 +40,23 @@ internal sealed class NativeItemFarmingRules
 
     internal int GenerateEquipmentGrade(int dungeonLevel, uint draw)
     {
-        int[] grades = [23207, 4006, 27171, 24048, 29296];
-        if (DungeonMultipliers.Count == 0) return grades[0]; // native returns before consuming this RNG owner
-        int[] weights = [checked((int)(1000.0f * DungeonMultiplier(dungeonLevel))), 1000, 1000, 1000, 1000];
+        if (DungeonMultipliers.Count == 0) return EquipmentGradeItems[0]; // native returns before consuming this RNG owner
+        int[] weights = [checked((int)(1000 * (double)DungeonMultiplier(dungeonLevel))), 1000, 1000, 1000, 1000];
         int total = 0; foreach (int weight in weights) total = checked(total + weight);
-        int selected = SelectInclusive(grades, weights, draw, total);
-        return selected != 0 ? selected : grades[0];
+        int selected = SelectInclusive(EquipmentGradeItems, weights, draw, total);
+        return selected != 0 ? selected : EquipmentGradeItems[0];
     }
+
+    internal int GenerateEquipmentGrade(int dungeonLevel, Func<uint, uint> drawInclusive)
+    {
+        ArgumentNullException.ThrowIfNull(drawInclusive);
+        if (DungeonMultipliers.Count == 0) return EquipmentGradeItems[0];
+        int firstWeight = checked((int)(1000 * (double)DungeonMultiplier(dungeonLevel)));
+        uint total = checked((uint)(firstWeight + 4000));
+        return GenerateEquipmentGrade(dungeonLevel, drawInclusive(total));
+    }
+
+    internal static bool IsEquipmentGradeId(int itemId) => EquipmentGradeItems.Contains(itemId);
 
     internal int GenerateUpgrade(int rarity, int dungeonLevel, uint draw)
     {
@@ -54,6 +67,16 @@ internal sealed class NativeItemFarmingRules
         uint total = unchecked((uint)table.TotalWeight - (uint)original + (uint)weights[0]);
         if (draw > total) throw new ArgumentOutOfRangeException(nameof(draw));
         return SelectInclusive(table.Items.Select(item => item.ItemId).ToArray(), weights, draw, total);
+    }
+
+    internal int GenerateUpgrade(int rarity, int dungeonLevel, Func<uint, uint> drawInclusive)
+    {
+        ArgumentNullException.ThrowIfNull(drawInclusive);
+        if (!RarityTables.TryGetValue(rarity, out var table) || table.TotalWeight == 0 || table.Items.Count == 0)
+            return 0;
+        int firstWeight = checked((int)(table.Items[0].Weight * (double)DungeonMultiplier(dungeonLevel)));
+        uint total = unchecked((uint)table.TotalWeight - (uint)table.Items[0].Weight + (uint)firstWeight);
+        return GenerateUpgrade(rarity, dungeonLevel, drawInclusive(total));
     }
 
     private static int SelectInclusive(int[] values, int[] weights, uint draw, int total)
@@ -122,6 +145,19 @@ internal sealed class NativeItemFarmingRules
             rows.Add(new(level, multiplier));
         }
         return rows.ToArray();
+    }
+
+    private static int ReadDamagedEquipmentRatio(IReadOnlyList<ScriptToken> tokens)
+    {
+        int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5
+                && pair.token.Text == "[damaged equipment ratio]")
+            .Select(pair => pair.at).LastOrDefault(-1);
+        if (start < 0) return 0;
+        int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
+        var row = tokens.Skip(start + 1).Take(end - start - 1).ToArray();
+        if (row.Length != 1)
+            throw new InvalidDataException("PVF damaged equipment ratio row must contain one integer.");
+        return ScanInt(row[0]);
     }
 
     private static int ScanInt(ScriptToken token)

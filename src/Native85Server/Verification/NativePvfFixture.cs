@@ -75,6 +75,54 @@ internal static class NativePvfFixture
     internal static byte[] ChangeStringAfter(NativePvfArchive source, string path, string tag, int offset, string value, byte[]? original = null) =>
         ChangeAfter(source, path, tag, offset, StringIndex(source, value), original);
 
+    internal static byte[] AppendStringSections(NativePvfArchive source, string path, string tag,
+        IReadOnlyList<string[]> sections, byte[]? original = null)
+    {
+        byte[] bytes = original ?? source.Read(path);
+        using var records = new MemoryStream(); using var writer = new BinaryWriter(records, Encoding.UTF8, true);
+        uint tagIndex = StringIndex(source, tag);
+        foreach (var section in sections)
+        {
+            writer.Write((byte)5); writer.Write(tagIndex);
+            foreach (string value in section)
+            { writer.Write((byte)7); writer.Write(StringIndex(source, value)); }
+        }
+        int insertAt = TokenStreamEnd(bytes);
+        return bytes.Take(insertAt).Concat(records.ToArray()).Concat(bytes.Skip(insertAt)).ToArray();
+    }
+
+    internal static byte[] AppendNumericSetting(NativePvfArchive source, string path, string tag,
+        byte type, uint raw, byte[]? original = null)
+    {
+        if (type is not (2 or 3 or 4)) throw new InvalidDataException("PVF fixture numeric token type is invalid.");
+        using var record = new MemoryStream(); using var writer = new BinaryWriter(record, Encoding.UTF8, true);
+        writer.Write((byte)5); writer.Write(StringIndex(source, tag)); writer.Write(type); writer.Write(raw);
+        byte[] bytes = original ?? source.Read(path); int insertAt = TokenStreamEnd(bytes);
+        return bytes.Take(insertAt).Concat(record.ToArray()).Concat(bytes.Skip(insertAt)).ToArray();
+    }
+
+    private static int TokenStreamEnd(byte[] bytes)
+    {
+        if (bytes.Length < 2 || bytes[0] != 0xB0 || bytes[1] != 0xD0)
+            throw new InvalidDataException("PVF fixture resource is not a compiled token stream.");
+        int at = 2;
+        while (at < bytes.Length)
+        {
+            byte type = bytes[at];
+            if (type == 0)
+            {
+                if (at != bytes.Length - 1) throw new InvalidDataException("PVF fixture EOF is not the final token.");
+                return at;
+            }
+            int size = type == 11 ? 6 : 5;
+            if (type > 11 || type == 1 || at + size > bytes.Length
+                || type == 11 && bytes[at + 1] != 7)
+                throw new InvalidDataException("PVF fixture token stream is truncated or malformed.");
+            at += size;
+        }
+        return bytes.Length;
+    }
+
     internal static byte[] SetIntegerTags(NativePvfArchive source, string path, IReadOnlyDictionary<string, int> values, byte[]? original = null)
     {
         byte[] bytes = original ?? source.Read(path); var tokens = source.Tokens(path);

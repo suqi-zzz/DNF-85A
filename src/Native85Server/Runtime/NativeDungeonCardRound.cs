@@ -56,7 +56,7 @@ internal sealed class NativeDungeonCardRound
         _received = received; Phase = phase; CardDeadlineMilliseconds = deadline;
         StageDeadlineMilliseconds = stageDeadline;
     }
-    internal static NativeDungeonCardRound AfterRewardPreparation(TutorialRun completedRun,
+    internal static NativeDungeonCardRound AfterRewardPreparation(INativeDungeonRun completedRun,
         IReadOnlyList<NativeCardMember?> members, long? nowMilliseconds = null)
     {
         if (!completedRun.ClearNotificationSent)

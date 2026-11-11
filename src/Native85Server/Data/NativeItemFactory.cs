@@ -24,8 +24,8 @@ internal sealed class NativeItemFactory
     internal NativeItemFactory(int serverId, NativeLibcRandom random, TimeProvider? time = null)
     { _serverId = serverId; _random = random; _time = time ?? TimeProvider.System; }
 
-    internal WorldItem CreateDefault(NativeItemDefinition definition, int count, int slot)
-        => CreateDefaultCore(definition, count, slot, true);
+    internal WorldItem CreateDefault(NativeItemDefinition definition, int count, int slot, int? addInfo = null)
+        => CreateDefaultCore(definition, count, slot, true, addInfo);
 
     // Native creation precedes inventory preflight. A pending oversized stack
     // remains an insertion attempt; it must never enter an owned WorldState.
@@ -43,7 +43,59 @@ internal sealed class NativeItemFactory
         return new(item, AmplifierResolved: true);
     }
 
-    private WorldItem CreateDefaultCore(NativeItemDefinition definition, int count, int slot, bool enforceStackLimit)
+    internal WorldItem CreateObjectSpecificEquipment(NativeItemDefinition definition, int damagedEquipmentRatio)
+    {
+        if (definition.Stackable || definition.InventoryCategory != 1 || definition.RandomOption
+            || definition.AttachType != "[free]"
+            || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22)
+            || definition.Durability <= 0)
+            throw new InvalidDataException("Native type1 object factory only supports ordinary free equipment.");
+
+        // CObjectDrop's assigned/dungeon routes call create_item(1, item, 1):
+        // seed add_info before make_item, then consume only the type1 endurance draw.
+        var item = CreateDefault(definition, 1, 0, addInfo: 1);
+        int randomValue = _random.GetRandInt(100);
+        return item with { Durability = DamagedEndurance(definition.Durability, damagedEquipmentRatio, randomValue) };
+    }
+
+    internal WorldItem CreateMonsterEquipment(NativeItemDefinition definition, int rarity,
+        int gradeAddInfo, int upgrade, int damagedEquipmentRatio)
+    {
+        if (definition.Stackable || definition.InventoryCategory != 1 || definition.RandomOption
+            || definition.AttachType != "[free]"
+            || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22)
+            || definition.Durability <= 0 || rarity is < 0 or > 1 || gradeAddInfo <= 0 || upgrade is < 0 or > 31
+            || upgrade != 0 && !definition.CanNormalUpgrade)
+            throw new InvalidDataException("Native monster equipment factory only supports ordinary, non-amplifiable PVF equipment.");
+
+        // create_item(type=1) seeds add_info before make_item, clears the
+        // amplifier, then applies serverparameter's durability reduction.
+        // CEquipItem::make_item consumes a libc draw even though the monster
+        // generator later replaces that seed with GenerateRandomUpgrade's grade.
+        var item = CreateDefault(definition, 1, 0);
+        int randomValue = _random.GetRandInt(100);
+        int durability = DamagedEndurance(definition.Durability, damagedEquipmentRatio, randomValue);
+        return item with
+        {
+            AdditionalInfo = gradeAddInfo,
+            Attributes = unchecked((byte)((item.Attributes & 0xE0) | upgrade)),
+            Durability = durability
+        };
+    }
+
+    internal static int DamagedEndurance(int maximum, int damagedEquipmentRatio, int randomValue)
+    {
+        if (maximum < 0 || randomValue is < 0 or > 100)
+            throw new ArgumentOutOfRangeException(nameof(randomValue));
+        int enduranceRange = checked((int)((long)maximum * unchecked(100 - damagedEquipmentRatio) / 100));
+        // Native truncates the complete sum, not the negative loss alone.
+        int result = checked((int)(((long)maximum * 100 - (long)enduranceRange * randomValue) / 100));
+        if (result < 0) return 1;
+        return Math.Min(result, maximum);
+    }
+
+    private WorldItem CreateDefaultCore(NativeItemDefinition definition, int count, int slot, bool enforceStackLimit,
+        int? addInfo = null)
     {
         if (count <= 0 || enforceStackLimit && count > definition.StackLimit || !definition.Stackable && count != 1)
             throw new InvalidDataException("原生物品创建数量与类型不符。");
@@ -52,7 +104,7 @@ internal sealed class NativeItemFactory
         lock (_gate)
         {
             int now = unchecked((int)_time.GetUtcNow().ToUnixTimeSeconds());
-            int addInfo = definition.Stackable ? 0 : _random.NextInt31();
+            int itemAddInfo = definition.Stackable ? 0 : addInfo ?? _random.NextInt31();
             ushort avatarSelect = definition.Stackable ? (ushort)0 : unchecked((ushort)definition.Durability);
             byte attributes = 0, seal = !definition.Stackable && definition.AttachType == "[sealing]" ? (byte)1 : (byte)0;
             if (definition.Stackable || definition.UnsealPeriodDays == 0)
@@ -70,7 +122,7 @@ internal sealed class NativeItemFactory
                 identity = new(_serverId, now, _sequence);
             }
             return new("main", slot, definition.Id, count, avatarSelect, definition.Stackable, definition.StackLimit)
-            { AdditionalInfo = addInfo, Attributes = attributes, SealState = seal, Identity = identity };
+            { AdditionalInfo = itemAddInfo, Attributes = attributes, SealState = seal, Identity = identity };
         }
     }
     internal static ushort EncodeExpiration(int unixTime) => unchecked((ushort)(unchecked(unixTime - 1151683200) / 86400));

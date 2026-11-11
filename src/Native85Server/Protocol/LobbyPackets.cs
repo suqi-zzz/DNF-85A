@@ -42,7 +42,9 @@ internal static class LobbyPackets
             writer.U16(quest == null ? ushort.MaxValue : checked((ushort)quest.QuestId));
             writer.I32(quest?.Trigger ?? 0);
         }
-        for (int index = 0; index < 5; index++) writer.I32(0); // quest notify
+        if (state.QuestNotify.Length != 10)
+            throw new InvalidDataException("World quest-notify state must contain ten native IDs.");
+        for (int index = 0; index < 5; index++) writer.U32(state.QuestNotify[index]);
         writer.Byte(checked((byte)state.Village));
         writer.Byte(0); // tutorial skipable
         var tutorialFlags = new List<byte>();

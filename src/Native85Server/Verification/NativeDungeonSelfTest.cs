@@ -86,7 +86,8 @@ internal static class NativeDungeonSelfTest
                 && scene.BossX == boss.X && scene.BossY == boss.Y && scene.Monsters.Count > 0,
                 $"build real ordinary map and monster candidates for start {start} / boss {boss}");
             var time = new ManualDungeonTime();
-            var run = new TutorialRun(scene, 1000, time);
+            var run = new TutorialRun(scene, 1000, time,
+                NativeTutorialMonsterDropGenerator.For(archive));
             var report = new PlayResultReport(0, 0, [(0, 0, 95)], 95, 1, 9999, new int[5], 0);
             bool earlyResultRejected = false;
             try { NativeDungeonResult.FromCompletedRun(run, rankRules, report); }

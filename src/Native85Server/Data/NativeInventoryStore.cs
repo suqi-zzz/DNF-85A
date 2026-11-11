@@ -9,6 +9,7 @@ internal sealed record StackableUseResult(LoadedCharacter Loaded, byte Error, bo
     bool FatigueChanged, WorldCoolTimeItem? SessionCooldown);
 internal sealed record MonsterStackablePickupResult(LoadedCharacter Loaded, byte Error,
     short DestinationSlot, byte NotificationCategory);
+internal sealed record MonsterEquipmentPickupResult(LoadedCharacter Loaded, byte Error, short DestinationSlot);
 internal sealed record MonsterGoldPickupResult(LoadedCharacter Loaded, byte Error,
     int Requested, int Gained);
 
@@ -81,6 +82,40 @@ internal sealed partial class LocalStore
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             byte notificationCategory = definition.StackableType == "[creature]" ? (byte)7 : (byte)0;
             return new(loaded with { State = updated }, 0, destinationSlot, notificationCategory);
+        }
+    }
+
+    internal MonsterEquipmentPickupResult PickupMonsterEquipment(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, WorldItem droppedItem)
+    {
+        lock (_gate)
+        {
+            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            MonsterEquipmentPickupResult Reject(byte error) => new(loaded, error, -1);
+            var catalog = NativeItemCatalog.For(archive);
+            if (!catalog.Contains(droppedItem.ItemId)) return Reject(23);
+            var definition = catalog.Get(droppedItem.ItemId);
+            if (definition.Stackable || droppedItem.Stackable || definition.InventoryCategory != 1
+                || definition.RandomOption || !NativeItemFarmingRules.IsEquipmentGradeId(droppedItem.AdditionalInfo)
+                || droppedItem.Identity == null || droppedItem.Attributes > 31
+                || droppedItem.Count != 1 || droppedItem.StackLimit != 1 || droppedItem.Durability < 0
+                || (droppedItem.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
+                || droppedItem.Durability > definition.Durability
+                || droppedItem.SealState != 0
+                || definition.AttachType != "[free]") return Reject(19);
+
+            // insertItemIntoInventory tries the corresponding page before
+            // insertInvenItemIntoQuickSlot, which also accepts category1 gear.
+            var slots = definition.StorageSlots(loaded.State.InventoryCapacity).Concat(Enumerable.Range(3, 6));
+            int empty = slots.FirstOrDefault(slot => !loaded.State.Items.Any(item =>
+                item.Location == "main" && item.Slot == slot), -1);
+            if (empty < 0) return Reject(4);
+            var stored = droppedItem with { Location = "main", Slot = empty };
+            var updated = loaded.State with { Items = [..loaded.State.Items, stored] };
+            ValidateWorldState(loaded.Character, updated);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            return new(loaded with { State = updated }, 0, checked((short)empty));
         }
     }
 
@@ -289,7 +324,7 @@ internal sealed partial class LocalStore
 
     internal static bool TryInsertNativeItems(WorldState state,
         IEnumerable<(int ItemId, int Count)> rewards, NativeItemCatalog catalog,
-        out (WorldState State, IReadOnlyList<ItemGrant> Changed) insertedItems)
+        out (WorldState State, IReadOnlyList<ItemGrant> Changed) insertedItems, int? equipAddInfo = null)
     {
         insertedItems = (state, []);
         var items = state.Items.ToList(); var changed = new Dictionary<int, ItemGrant>();
@@ -318,7 +353,8 @@ internal sealed partial class LocalStore
                     if (slot < 0) return false;
                     int count = Math.Min(remaining, definition.StackLimit);
                     added = count;
-                    inserted = NativeItemFactory.Standalone.CreateDefault(definition, count, slot);
+                    inserted = NativeItemFactory.Standalone.CreateDefault(definition, count, slot,
+                        definition.Stackable ? null : equipAddInfo);
                     items.Add(inserted); remaining -= count;
                 }
                 int grantedBefore = changed.GetValueOrDefault(inserted.Slot)?.Count ?? 0;
@@ -337,7 +373,8 @@ internal sealed partial class LocalStore
             var loaded = LoadCharacter(accountId, characterId, template, archive);
             InventoryMoveResult Reject() => new(loaded, 21, move.DestinationSlot);
             if (move.SourceSpace is not (0 or 3) || move.DestinationSpace is not (0 or 3)
-                || move.ChannelSwitch != 0 || move.ExpansionSwitch != 0 || move.SourceSlot < 0) return Reject();
+                || move.ChannelSwitch != 0 || move.ExpansionSwitch != 0 || move.SourceSlot < 0
+                || move.SourceCount < 0) return Reject();
             string sourceLocation = move.SourceSpace == 3 ? "equipment" : "main";
             string destinationLocation = move.DestinationSpace == 3 ? "equipment" : "main";
             var catalog = NativeItemCatalog.For(archive);
@@ -349,10 +386,12 @@ internal sealed partial class LocalStore
             int destinationSlot = move.DestinationSlot;
             if (destinationSlot == -1 && destinationLocation == "main")
                 destinationSlot = catalog.Get(source.ItemId).StorageSlots(loaded.State.InventoryCapacity)
+                    .Concat(!source.Stackable ? Enumerable.Range(3, 6) : [])
                     .FirstOrDefault(slot => !loaded.State.Items.Any(item => item.Location == "main" && item.Slot == slot), -1);
             byte FitError(WorldItem item, string location, int slot) => location == "equipment"
                 ? catalog.Get(item.ItemId).EquipError(loaded.Character, slot, loaded.State)
-                : catalog.Get(item.ItemId).StorageSlots(loaded.State.InventoryCapacity).Contains(slot) ? (byte)0 : (byte)21;
+                : catalog.Get(item.ItemId).StorageSlots(loaded.State.InventoryCapacity).Contains(slot)
+                    || !item.Stackable && slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
             if (destinationSlot < 0) return Reject();
             byte sourceFit = FitError(source, destinationLocation, destinationSlot);
             if (sourceFit != 0) return new(loaded, sourceFit, move.DestinationSlot);

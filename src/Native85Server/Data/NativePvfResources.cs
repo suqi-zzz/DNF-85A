@@ -11,12 +11,14 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeTutorialRewards TutorialRewards { get; }
     internal NativeQuestDialogCatalog QuestDialogs { get; }
     internal NativeQuestCatalog Quests { get; }
+    internal NativeInitialQuestCatalog InitialQuests { get; }
     internal NativeQuestRewardRules QuestRewards { get; }
     internal NativeTownCatalog Towns { get; }
     internal NativeExpertJobCatalog ExpertJobs { get; }
     internal NativeSkillCatalog Skills { get; }
     internal NativeDungeonRankRules Ranks { get; }
     internal NativeWorldMapCatalog WorldMaps { get; }
+    internal NativeMapCatalog Maps => NativeMapCatalog.Load(Archive);
     internal NativeDungeonCatalog Dungeons { get; }
     internal NativeClearRewardRules ClearRewards { get; }
     internal NativeMonsterDropRules MonsterDrops { get; }
@@ -48,6 +50,7 @@ internal sealed class NativePvfResources : IDisposable
             TutorialRewards = NativeTutorialRewards.Load(Archive);
             QuestDialogs = NativeQuestDialogCatalog.Load(Archive);
             Quests = NativeQuestCatalog.Load(Archive);
+            InitialQuests = NativeInitialQuestCatalog.For(Quests);
             QuestRewards = NativeQuestRewardRules.Load(Archive);
             Towns = NativeTownCatalog.For(Archive);
             ExpertJobs = NativeExpertJobCatalog.For(Archive);

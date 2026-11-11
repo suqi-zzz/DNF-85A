@@ -8,8 +8,10 @@ namespace Native85Server.Verification;
 
 internal static class NativeSkillBuySelfTest
 {
-    internal static void Run(NativePvfArchive archive, string directory, CharacterTemplate template)
+    internal static void Run(NativePvfArchive archive, string directory,
+        IReadOnlyDictionary<byte, CharacterTemplate> templates)
     {
+        CharacterTemplate template = templates[11];
         // Explicit synthetic level/point contexts in a selftest-only temporary
         // database. No real character records or running-server data are opened.
         Directory.CreateDirectory(directory); string database = Path.Combine(directory, "native85.db");
@@ -113,8 +115,69 @@ internal static class NativeSkillBuySelfTest
         Check(zeroAmount.Entries.Single().Amount == 1, "native zero requested amount means one level");
         Check(store.BuySkills(account.Id, learner.Character.Id, template, archive, new(1, [new(1, 0, 1)])).Error == 19,
             "an unavailable independent tree never becomes a successful action on the current tree");
+        for (byte job = 0; job < NativeJobIds.Count; job++)
+        {
+            var professionTemplate = templates[job];
+            var professionAccount = store.Login($"skill-buy-profession-{job}", 20, 1);
+            Check(store.Create(professionAccount, System.Text.Encoding.ASCII.GetBytes($"SkillBuy{job:D2}"), professionTemplate) == 0,
+                $"create profession-{job} skill buyer");
+            var professionRole = store.Characters(professionAccount.Id).Single();
+            var initialProfession = store.LoadCharacter(professionAccount.Id, professionRole.Id, professionTemplate, archive);
+            var professionProgress = NativeExperience.Add(initialProfession,
+                NativeCharacterInitialData.LevelExperience(archive, 85), professionTemplate, archive);
+            var professionCatalog = NativeSkillCatalog.For(archive);
+            var learnable = professionProgress.State.Skills
+                .Select(owned => (Owned: owned, Definition: professionCatalog.Get(job, owned.Id)))
+                .Where(pair => !pair.Definition.Learning.IsStealable(professionProgress.Character.FirstGrowType,
+                        professionProgress.Character.SecondGrowType)
+                    && pair.Definition.Learning.CanLearn(professionProgress.Character.Level,
+                        professionProgress.Character.FirstGrowType, professionProgress.Character.SecondGrowType,
+                        pair.Owned.Level + 1)
+                    && pair.Definition.Learning.Cost(pair.Owned.Level, pair.Owned.Level + 1,
+                        professionProgress.Character.FirstGrowType, professionProgress.Character.SecondGrowType) is > 0 and var cost
+                    && (pair.Definition.Learning.Special ? professionProgress.State.Sfp : professionProgress.State.Sp) >= cost
+                    && pair.Definition.Learning.Prerequisites.All(prerequisite =>
+                        professionProgress.State.Skills.Any(skill => skill.Id == prerequisite.Skill && skill.Level >= prerequisite.Level)))
+                .OrderBy(pair => pair.Owned.Id).ToArray();
+            if (learnable.Length == 0)
+                throw new InvalidDataException($"PVF has no initial skill eligible for a profession-{job} learning smoke test.");
+            var choice = learnable[0];
+            int pointCost = choice.Definition.Learning.Cost(choice.Owned.Level, choice.Owned.Level + 1,
+                professionProgress.Character.FirstGrowType, professionProgress.Character.SecondGrowType);
+            PersistProgress(database, professionRole.Id, professionProgress);
+            var learnedProfession = store.BuySkills(professionAccount.Id, professionRole.Id, professionTemplate,
+                archive, new(0, [new(choice.Owned.Id, 0, 1)]));
+            var professionReload = new LocalStore(database).LoadCharacter(professionAccount.Id, professionRole.Id,
+                professionTemplate, archive);
+            int beforePoints = choice.Definition.Learning.Special ? professionProgress.State.Sfp : professionProgress.State.Sp;
+            int afterPoints = choice.Definition.Learning.Special ? professionReload.State.Sfp : professionReload.State.Sp;
+            Check(learnedProfession.Error == 0
+                && professionReload.State.Skills.Single(skill => skill.Id == choice.Owned.Id).Level == choice.Owned.Level + 1
+                && beforePoints - afterPoints == pointCost,
+                $"profession-{job} learns a PVF-owned skill level using its correct SP/SFP pool");
+        }
         Console.WriteLine("PASS native skill costs, level/awakening/prerequisite gates, SP/SFP accounting, ordered batches and atomic persistence");
     }
+
+    private static void PersistProgress(string database, int characterId, LoadedCharacter loaded)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+        db.Open();
+        using var transaction = db.BeginTransaction();
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "UPDATE characters SET level=$level WHERE id=$id";
+        command.Parameters.AddWithValue("$level", loaded.Character.Level);
+        command.Parameters.AddWithValue("$id", characterId);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("Could not persist isolated profession skill level.");
+        command.Parameters.Clear();
+        command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+        command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(loaded.State));
+        command.Parameters.AddWithValue("$id", characterId);
+        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("Could not persist isolated profession skill state.");
+        transaction.Commit();
+    }
+
     private static void Check(bool value, string operation)
     { if (!value) throw new InvalidDataException("Native skill purchase selftest failed: " + operation); }
 }

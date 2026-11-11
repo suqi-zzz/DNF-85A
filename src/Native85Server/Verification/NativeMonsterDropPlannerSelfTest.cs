@@ -73,41 +73,15 @@ internal static class NativeMonsterDropPlannerSelfTest
             if (generated.Any(item => item.ItemId != 0)) break;
         }
         if (generated is not { Count: > 0 } || !generated.Any(item => item.ItemId != 0))
-            throw new InvalidDataException("Tutorial normal type1 generator did not produce a PVF weighted stackable in 1024 independent native seeds.");
+            throw new InvalidDataException("Tutorial normal type1 generator did not produce a PVF weighted item in 1024 independent native seeds.");
         var supportedStackables = new HashSet<int> { 6003, 80006, 6004 };
         Check(generated.All(item => item.ItemId == 0 && item.Count > 0
-                || supportedStackables.Contains(item.ItemId) && item.Stackable && item.Count == 1)
+                || supportedStackables.Contains(item.ItemId) && item.Stackable && item.Count == 1
+                || !item.Stackable && item.Identity != null && NativeItemFarmingRules.IsEquipmentGradeId(item.AdditionalInfo)
+                    && item.Attributes <= 31 && NativeItemCatalog.For(archive).Get(item.ItemId).InventoryCategory == 1)
             && generated.All(item => item.ItemId != 8474),
-            "tutorial CMD39 generator materializes only PVF-enabled currency/throw stacks and keeps flag38 potion out of monster drops");
-        Console.WriteLine($"PASS native tutorial CMD39 stackable/currency generation seed-search stackable={generated.Count(item => item.ItemId != 0)} currency={generated.Count(item => item.ItemId == 0)}");
-        VerifyEquipmentOmission(archive, scene);
-    }
-
-    private static void VerifyEquipmentOmission(NativePvfArchive archive, TutorialScene scene)
-    {
-        var monsters = scene.Monsters.SelectMany(pair => pair.Value
-            .Where(monster => monster.Team == 100)
-            .Select(monster => (MapId: pair.Key, Monster: monster))).ToArray();
-        bool omitted = false;
-        string? details = null;
-        for (uint seed = 1; seed <= 512 && !omitted; seed++)
-        {
-            var generator = NativeTutorialMonsterDropGenerator.CreateForTest(archive, seed);
-            foreach (var (mapId, monster) in monsters)
-            {
-                try
-                {
-                    _ = generator.Generate(scene, mapId, monster, suppressRandomDrop: 0,
-                        characterLevel: 1, characterMoney: 0, characterLuckPoint: 0,
-                        onUnsupportedEquipment: value => { omitted = true; details = value; });
-                }
-                catch (NotSupportedException) { }
-                if (omitted) break;
-            }
-        }
-        Check(omitted && !string.IsNullOrWhiteSpace(details),
-            "a fixed tutorial PVF/seed hits an unsupported equipment candidate");
-        Console.WriteLine($"PASS tutorial CMD39 records and skips unsupported equipment without rejecting the kill: {details}");
+            "tutorial CMD39 materializes supported PVF currency, stacks and low-rarity ordinary equipment while omitting unsupported routes");
+        Console.WriteLine($"PASS native tutorial CMD39 type1 generation stackable={generated.Count(item => item.ItemId != 0 && item.Stackable)} equipment={generated.Count(item => !item.Stackable)} currency={generated.Count(item => item.ItemId == 0)}");
     }
 
     private static void Check(bool condition, string name)

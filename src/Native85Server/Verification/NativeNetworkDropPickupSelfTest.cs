@@ -36,8 +36,8 @@ internal static class NativeNetworkDropPickupSelfTest
             request.U16(10003); request.Byte(0); request.Byte(0); request.Byte(0);
             await client.Send(16, request.ToArray());
         }
-        var startMap = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
-        var monster = ParseFirstEnemy(startMap.Body);
+        var startMapPacket = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
+        var monster = ParseFirstEnemy(startMapPacket.Body);
 
         using (var request = new PacketWriter())
         {
@@ -49,7 +49,8 @@ internal static class NativeNetworkDropPickupSelfTest
 
         await client.Send(39, DieMonster(monster.Uid, monster.TemplateId));
         var death = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_DIE_MONSTER);
-        var stackable = ParseStackableDrop(death.Body);
+        var dropCatalog = NativeItemCatalog.For(archive);
+        var stackable = ParseStackableDrop(death.Body, dropCatalog);
         ushort worldUid = ReadWorldUid(client.Seen);
 
         byte[] pickup = Pickup(stackable.DropUid);
@@ -74,7 +75,7 @@ internal static class NativeNetworkDropPickupSelfTest
             "replaying a consumed map UID is rejected and cannot duplicate the persisted item");
         var afterReplay = new LocalStore(database).LoadCharacter(account.Id, character.Id, template, archive);
         Check(afterReplay.State.Items.Where(item => item.ItemId == stackable.ItemId).Sum(item => item.Count) == afterCount,
-            "replayed CMD43 leaves persisted inventory unchanged");
+            "replayed CMD43 leaves the persisted item unchanged");
 
         Console.WriteLine($"PASS 真实加密TCP CMD39→NOTI38→CMD43→NOTI39/ACK、SQLite库存提交与UID重放拒绝 item={stackable.ItemId} uid={stackable.DropUid}");
     }
@@ -101,7 +102,7 @@ internal static class NativeNetworkDropPickupSelfTest
                 {
                     var generated = NativeTutorialMonsterDropGenerator.CreateForTest(archive, seed)
                         .Generate(scene, mapId, monster, suppressRandomDrop: 0, characterLevel: 1, characterMoney: 0);
-                    if (!generated.Any(item => item.ItemId != 0))
+                    if (!generated.Any(item => item.ItemId != 0 && item.Stackable))
                     {
                         allStartMapsDrop = false;
                         break;
@@ -115,7 +116,7 @@ internal static class NativeNetworkDropPickupSelfTest
             }
             if (allStartMapsDrop) return seed;
         }
-        throw new InvalidDataException("No deterministic seed produced a normal stackable drop on every native tutorial starting map.");
+        throw new InvalidDataException("No deterministic native seed produced a normal stackable drop on every tutorial starting map.");
     }
 
     private static (ushort Uid, ushort TemplateId) ParseFirstEnemy(byte[] body)
@@ -138,7 +139,7 @@ internal static class NativeNetworkDropPickupSelfTest
         throw new InvalidDataException("Native START_MAP contained no ordinary enemy for the CMD39 test.");
     }
 
-    private static (ushort DropUid, int ItemId, int Count) ParseStackableDrop(byte[] body)
+    private static (ushort DropUid, int ItemId, int Count) ParseStackableDrop(byte[] body, NativeItemCatalog items)
     {
         if (body.Length < 6) throw new InvalidDataException("Native NOTI38 test body is truncated.");
         int count = body[2];
@@ -149,7 +150,7 @@ internal static class NativeNetworkDropPickupSelfTest
             ushort uid = BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(at));
             int itemId = BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(at + 2));
             int itemCount = BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(at + 7));
-            if (itemId != 0 && itemCount > 0) return (uid, itemId, itemCount);
+            if (itemId != 0 && itemCount > 0 && items.Get(itemId).Stackable) return (uid, itemId, itemCount);
         }
         throw new InvalidDataException("The seeded native CMD39 did not publish a stackable NOTI38 row.");
     }

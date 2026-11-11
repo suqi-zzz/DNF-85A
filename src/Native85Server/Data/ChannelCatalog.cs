@@ -5,6 +5,7 @@ internal sealed record ChannelDefinition(int ServerGroup, int ChannelId, string 
 {
     internal int Port => checked(ServerGroup * 10000 + ChannelId);
     internal bool IsPvp => Environment is >= 0 and <= 16 && ((1u << Environment) & 0x1E7F0u) != 0 || Environment == 20;
+    internal bool IsPvpSkillTreeChannel => Environment is >= 14 and <= 16;
 }
 
 internal static class ChannelCatalog

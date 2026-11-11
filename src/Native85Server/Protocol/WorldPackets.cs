@@ -8,7 +8,8 @@ internal sealed record NativePacket(byte Class, ushort Id, byte[] Body);
 internal static class WorldPackets
 {
     internal static IReadOnlyList<NativePacket> Enter(LoadedCharacter loaded, ushort uid, ChannelDefinition channel,
-        LocalAccount account, NativeTownDefinition town, byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        LocalAccount account, NativeTownDefinition town, NativeQuestCatalog quests,
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
     {
         var s=loaded.State; var packets=new List<NativePacket>();
         void Noti(NotificationType type,byte[] bytes)=>packets.Add(new NativePacket(0,(ushort)type,bytes));
@@ -26,9 +27,8 @@ internal static class WorldPackets
         foreach (var packet in TownAreaEntry(loaded, uid, town, visibleValues)) packets.Add(packet);
         Noti(NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,ExpandedEquip(uid));
         using(var w=new PacketWriter()){w.I32(s.ClearedQuests.Length);w.Bytes(s.ClearedQuests);Noti(NotificationType.ENUM_NOTIPACKET_CLEAR_QUEST_LIST,w.ToArray());}
+        Noti(NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST, QuestPackets.AcceptableList(loaded, quests));
         Noti(NotificationType.ENUM_NOTIPACKET_CHARAC_QP_POINT, QuestPackets.QuestPoints(s));
-        // The PVF-owned available-quest selector is not implemented yet. Do
-        // not claim that a fresh character has no eligible quests.
         Noti(NotificationType.ENUM_NOTIPACKET_ENTER_GAMEWORLD_COMPLETE,[]);
         return packets;
     }
@@ -268,10 +268,10 @@ internal static class WorldPackets
             foreach (var groundItem in groundItems)
             {
                 if (!groundItem.AmplifierResolved || groundItem.AmplifyType != 0 || groundItem.AmplifyValue != 0
-                    || groundItem.Item.Attributes != 0 || groundItem.Item.SealState != 0
-                    || groundItem.Item.Identity != null || groundItem.Item.Count <= 0)
+                    || (groundItem.Item.Attributes & 0xE0) != 0 || groundItem.Item.SealState != 0
+                    || groundItem.Item.Count <= 0)
                     throw new InvalidDataException($"Tutorial ground item {groundItem.UniqueId} requires an unsupported START_MAP item owner.");
-                w.Byte(0); // map_item.packet_value_01_ defaults to zero for monster drops
+                w.Byte(unchecked((byte)groundItem.PacketValue01)); // object action index; monster drops keep the native zero
                 w.U16(groundItem.UniqueId);
                 w.I32(groundItem.Item.ItemId);
                 w.I32(groundItem.Item.WireAddInfo);

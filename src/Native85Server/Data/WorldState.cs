@@ -39,6 +39,14 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public sbyte SkillTreeIndex { get; init; } = -1;
     public WorldDungeonBestTime[] DungeonBestTimes { get; init; } = [];
     public WorldCoolTimeItem[] CoolTimeItems { get; init; } = [];
+    // Native UserQuest persists ten 32-bit quest_notify entries (40 bytes);
+    // CMD504 exposes at most the first five and zero-fills the rest, while
+    // CMD4 sends the first five back.
+    public uint[] QuestNotify { get; init; } = new uint[10];
+    // UserQuest::urgent_quest_index is UINT32_MAX when no urgent quest has
+    // been selected. Null in older local world documents means that sentinel.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? UrgentQuestIndex { get; init; }
     // Legacy world documents that never stored LuckPoint remain unknown.
     // New roles receive the 85A native zero initializer in LocalStore.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -168,6 +176,8 @@ internal sealed partial class LocalStore
             || state.ActiveQuests.Length > 20 || state.ActiveQuests.Any(quest => quest.Slot is < 0 or >= 20 || quest.QuestId is <= 0 or >= 30000 || quest.Trigger < 0)
             || state.ActiveQuests.Select(quest => quest.Slot).Distinct().Count() != state.ActiveQuests.Length
             || state.ActiveQuests.Select(quest => quest.QuestId).Distinct().Count() != state.ActiveQuests.Length
+            || state.QuestNotify.Length != 10 || state.QuestNotify.Any(questId => questId > int.MaxValue)
+            || state.UrgentQuestIndex is <= 0 or >= 30000
             || state.Items.Any(x=>x.ItemId<=0 || x.Count<=0 || x.Count>x.StackLimit || x.StackLimit<=0
                 || (!x.Stackable && x.Count!=1) || (x.Stackable && x.Location!="main")
                 || x.Slot<0 || x.Location is not ("main" or "equipment") || x.Durability is < 0 or > ushort.MaxValue

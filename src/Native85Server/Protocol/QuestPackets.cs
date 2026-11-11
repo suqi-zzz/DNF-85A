@@ -6,6 +6,43 @@ internal readonly record struct QuestActionRequest(ushort Command, ushort QuestI
     short SelectedReward = -1, short Multiplier = 1);
 internal static class QuestPackets
 {
+    internal static byte[] AcceptableList(LoadedCharacter loaded, NativeQuestCatalog catalog)
+    {
+        var quests = catalog.Available(loaded).ToList();
+        if (loaded.State.UrgentQuestIndex is int urgentQuestId)
+        {
+            if (catalog.Find(urgentQuestId) is not { Grade: 8 })
+                throw new InvalidDataException($"持久化 urgent quest {urgentQuestId} 不在当前 PVF grade8 目录。");
+            if (!quests.Any(quest => quest.Id == urgentQuestId)) quests.Add(catalog.Find(urgentQuestId)!);
+        }
+        if (quests.Count > ushort.MaxValue) throw new InvalidDataException("可接任务数量超出原生通知范围。");
+        using var w = new PacketWriter();
+        w.Byte(loaded.Character.Level);
+        w.U16(checked((ushort)quests.Count));
+        foreach (var quest in quests)
+        {
+            if (quest.Id is < 0 or > ushort.MaxValue) throw new InvalidDataException("可接任务编号超出原生通知范围。");
+            w.U16(checked((ushort)quest.Id));
+        }
+        return w.ToArray();
+    }
+
+    internal static byte[] ReadUrgentRequest(byte[] body)
+    {
+        // Dispatcher_Req_Urgent_Quest::read consumes no command body.
+        new PacketReader(body).EndWithCipherTail();
+        return [];
+    }
+
+    internal static byte[] UrgentResult(int? questId, byte error)
+    {
+        using var w = new PacketWriter();
+        w.Byte(questId is null ? (byte)0 : (byte)1);
+        if (questId is int id) w.U16(checked((ushort)id));
+        else w.Byte(error);
+        return w.ToArray();
+    }
+
     internal static QuestActionRequest ReadAction(byte[] body)
     {
         var r = new PacketReader(body); ushort command = r.U16(), quest = r.U16();
@@ -72,5 +109,11 @@ internal static class QuestPackets
     internal static byte[] QuestPoints(WorldState state)
     {
         using var w = new PacketWriter(); w.I32(state.QuestPoints); w.U16(0); w.Byte(0); return w.ToArray();
+    }
+    internal static byte[] MoneyFullNotification(QuestMoneyFull money)
+    {
+        if (money.Requested <= money.Inserted || money.Inserted < 0)
+            throw new ArgumentOutOfRangeException(nameof(money));
+        using var w = new PacketWriter(); w.Byte(4); w.I32(money.Requested); w.I32(money.Inserted); return w.ToArray();
     }
 }

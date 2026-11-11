@@ -53,7 +53,33 @@ internal static class NativeMonsterDropPacketSelfTest
         }
         catch (InvalidDataException) { unsupportedRejected = true; }
         Check(unsupportedRejected,
-            "NOTI38 codec rejects equipment rows until random-option/amplify/growth sidecar owners are complete");
+            "NOTI38 equipment cannot be sent through the stackable-only Inven_Item row owner");
+        var equipmentFactory = new NativeItemFactory(1, 5489);
+        var equipment = equipmentFactory.CreateMonsterEquipment(
+            equipmentDefinition, rarity: 0, gradeAddInfo: 23207, upgrade: 0, damagedEquipmentRatio: 0);
+        var upgradedEquipment = equipmentFactory.CreateMonsterEquipment(
+            equipmentDefinition, rarity: 0, gradeAddInfo: 23207, upgrade: 4, damagedEquipmentRatio: 0);
+        var equipmentDrop = new NativeGroundDrop(0x2346, 62525, equipment,
+            AmplifierResolved: true);
+        byte[] equipmentRow = MonsterDropPackets.EquipmentRow(equipmentDrop with { Item = upgradedEquipment }, equipmentDefinition);
+        Check(equipmentRow.Length == 29
+            && BinaryPrimitives.ReadUInt16LittleEndian(equipmentRow) == equipmentDrop.UniqueId
+            && BinaryPrimitives.ReadInt32LittleEndian(equipmentRow.AsSpan(2)) == equipmentDefinition.Id
+            && equipmentRow[6] == 4
+            && BinaryPrimitives.ReadInt32LittleEndian(equipmentRow.AsSpan(7)) == 23207
+            && BinaryPrimitives.ReadUInt16LittleEndian(equipmentRow.AsSpan(11)) == upgradedEquipment.Durability
+            && equipmentRow[13] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(equipmentRow.AsSpan(14)) == 0
+            && equipmentRow[20] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(equipmentRow.AsSpan(27)) == 62525,
+            "NOTI38 equipment row carries native grade AddInfo, upgrade bits, damaged durability and the complete empty type1 tail");
+        unsupportedRejected = false;
+        try
+        {
+            _ = new NativeItemFactory(1, 5489).CreateMonsterEquipment(
+                equipmentDefinition, rarity: 2, gradeAddInfo: 23207, upgrade: 0, damagedEquipmentRatio: 0);
+        }
+        catch (InvalidDataException) { unsupportedRejected = true; }
+        Check(unsupportedRejected,
+            "type1 equipment factory refuses rare/unique rows until amplifier and LuckPoint spend owners are materialized");
         unsupportedRejected = false;
         try { _ = MonsterDropPackets.BasicStackableRow(drop with { AmplifierResolved = false }, potion); }
         catch (InvalidDataException) { unsupportedRejected = true; }

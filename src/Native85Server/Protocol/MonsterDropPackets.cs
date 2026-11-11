@@ -3,7 +3,8 @@ using Native85Server.Data;
 namespace Native85Server.Protocol;
 
 internal sealed record NativeGroundDrop(ushort UniqueId, ushort MonsterType, WorldItem Item,
-    bool AmplifierResolved = false, byte AmplifyType = 0, ushort AmplifyValue = 0);
+    bool AmplifierResolved = false, byte AmplifyType = 0, ushort AmplifyValue = 0,
+    sbyte PacketValue01 = 0);
 
 /// <summary>Wire owner for NOTI38 rows whose native Inven_Item has no random-option or equipment tail.</summary>
 internal static class MonsterDropPackets
@@ -52,6 +53,38 @@ internal static class MonsterDropPackets
         return writer.ToArray();
     }
 
+    internal static byte[] EquipmentRow(NativeGroundDrop drop, NativeItemDefinition definition)
+    {
+        var item = drop.Item;
+        if (definition.Stackable || item.Stackable || item.ItemId != definition.Id
+            || definition.InventoryCategory != 1 || definition.RandomOption
+            || definition.AttachType != "[free]"
+            || !NativeItemFarmingRules.IsEquipmentGradeId(item.AdditionalInfo)
+            || item.Identity == null || item.Attributes > 31 || item.Durability > definition.Durability
+            || item.Count != 1 || item.StackLimit != 1 || item.SealState != 0 || item.Durability < 0
+            || (item.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
+            || !drop.AmplifierResolved || drop.AmplifyType != 0 || drop.AmplifyValue != 0)
+            throw new InvalidDataException("NOTI38 equipment row cannot represent the supplied ordinary type1 item state.");
+
+        using var writer = new PacketWriter();
+        writer.U16(drop.UniqueId);
+        writer.I32(item.ItemId);
+        writer.Byte(item.Attributes);
+        writer.I32(item.AdditionalInfo);
+        writer.U16(checked((ushort)item.Durability));
+        writer.Byte(0); // low-rarity type1 equipment is not amplifier-investable
+        writer.U16(0);
+        writer.I32(0); // empty ChronicleRandomOptionInfo
+        writer.Byte(0); // empty RandomOption
+        writer.Byte(0); // no UpgradeSeparate state
+        writer.Byte(0); // free/sealing ordinary equipment has no trade restriction
+        writer.U16(0); // no equipment growth progress
+        writer.Byte(0); // no maintained growth fatigue
+        writer.Byte(0); // not an avatar with extension records
+        writer.U16(drop.MonsterType);
+        return writer.ToArray();
+    }
+
     internal static byte[] TutorialDieMonster(ushort monsterUid, byte monsterKind,
         IReadOnlyList<NativeGroundDrop> drops, NativeItemCatalog items, int keyCount = -1)
     {
@@ -69,7 +102,9 @@ internal static class MonsterDropPackets
             else
             {
                 var definition = items.Get(drop.Item.ItemId);
-                writer.Bytes(BasicStackableRow(drop, definition));
+                writer.Bytes(definition.Stackable
+                    ? BasicStackableRow(drop, definition)
+                    : EquipmentRow(drop, definition));
             }
         }
         writer.Byte(0); // ordinary dungeon death branch

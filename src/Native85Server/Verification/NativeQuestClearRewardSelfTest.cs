@@ -159,7 +159,8 @@ internal static class NativeQuestClearRewardSelfTest
     {
         var definition = NativeDungeonCatalog.For(archive).Get(1); var maze = definition.Mazes.Single();
         var scene = NativeDungeonSceneLoader.Load(archive, job, definition, maze, (0, 0), (0, 2));
-        var run = new TutorialRun(scene, 1000);
+        var run = new TutorialRun(scene, 1000,
+            monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
         void Clear()
         {
             run.FinishLoading();

@@ -22,13 +22,19 @@ internal sealed class ServerHost : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly TextWriter _log;
     private readonly Func<NativePvfArchive, NativeTutorialMonsterDropGenerator> _tutorialDropGenerator;
+    private readonly Func<NativePvfArchive, byte, TutorialScene>? _tutorialSceneFactoryForTest;
+    private readonly int? _tutorialStartMapForTest;
 
     internal ServerHost(NativePvfArchive archive, string dataDirectory, TextWriter log, TimeProvider? time = null,
-        Func<NativePvfArchive, NativeTutorialMonsterDropGenerator>? tutorialDropGenerator = null)
+        Func<NativePvfArchive, NativeTutorialMonsterDropGenerator>? tutorialDropGenerator = null,
+        Func<NativePvfArchive, byte, TutorialScene>? tutorialSceneFactoryForTest = null,
+        int? tutorialStartMapForTest = null)
     {
         _log = log;
         _time = time ?? TimeProvider.System;
         _tutorialDropGenerator = tutorialDropGenerator ?? NativeTutorialMonsterDropGenerator.For;
+        _tutorialSceneFactoryForTest = tutorialSceneFactoryForTest;
+        _tutorialStartMapForTest = tutorialStartMapForTest;
         _pvf = new(archive.Path);
         try
         {
@@ -167,7 +173,9 @@ internal sealed class ServerHost : IAsyncDisposable
             await stream.WriteAsync(response, token);
         }
     }
-    internal async Task ServeGame(TcpClient client, ChannelDefinition channel, Guid id, CancellationToken token)
+    // Isolated protocol tests can model future PVF channel types without editing the pinned archive.
+    internal async Task ServeGame(TcpClient client, ChannelDefinition channel, Guid id, CancellationToken token,
+        int? channelEnvironmentOverrideForTest = null)
     {
         if (channel.ServerGroup != ChannelCatalog.ActiveServerGroup)
             throw new InvalidDataException("本地角色库归属希罗克，拒绝其他大区连接。");
@@ -179,6 +187,8 @@ internal sealed class ServerHost : IAsyncDisposable
         NativePvfResources settings = helloLease.Resources;
         channel = settings.Channels.SingleOrDefault(value => value.ServerGroup == channel.ServerGroup && value.ChannelId == channel.ChannelId)
             ?? throw new InvalidDataException("该频道已从当前原生 PVF 中移除。");
+        if (channelEnvironmentOverrideForTest is int testEnvironment)
+            channel = channel with { Environment = testEnvironment };
         using var worldUidLease = _worldUids.Allocate();
         ushort worldUid = worldUidLease.Id;
         Log($"WORLD_UID session={id} uid={worldUid}");
@@ -194,9 +204,33 @@ internal sealed class ServerHost : IAsyncDisposable
         byte? loadedHotkeyType = null;
         bool dungeonSelectionOpen = false;
         bool tutorialDungeonStarted = false;
+        var questRewardThrottle = new NativeQuestRewardThrottle(_time);
         TutorialRun? tutorialRun = null;
         TutorialScene? selectedTutorial = null;
-        TutorialScene Tutorial() => tutorialRun?.Scene ?? selectedTutorial ?? settings.Tutorial;
+        var tutorialScenes = new Dictionary<byte, TutorialScene>();
+        TutorialScene Tutorial() => tutorialRun?.Scene ?? selectedTutorial ?? TutorialForActiveCharacter();
+        // The fallback used to be settings.Tutorial, which is the female
+        // slayer's scene. Resolve by the loaded character's job instead so a
+        // non-slayer is never handed the slayer's room graph, and cache per
+        // job because building a scene reads the whole dungeon definition.
+        TutorialScene TutorialForActiveCharacter()
+        {
+            if (activeCharacter == null) return settings.Tutorial;
+            byte job = activeCharacter.Character.Job;
+            if (_tutorialSceneFactoryForTest != null)
+            {
+                if (tutorialScenes.TryGetValue(job, out var injected)) return injected;
+                var injectedScene = _tutorialSceneFactoryForTest(settings.Archive, job);
+                if (injectedScene.Job != job) throw new InvalidDataException("Injected tutorial scene does not match the character job.");
+                tutorialScenes[job] = injectedScene;
+                return injectedScene;
+            }
+            if (job == settings.Tutorial.Job) return settings.Tutorial;
+            if (tutorialScenes.TryGetValue(job, out var cached)) return cached;
+            var scene = NativeTutorial.Load(settings.Archive, job, settings.Maps);
+            tutorialScenes[job] = scene;
+            return scene;
+        }
         bool IsGateArea(int village, int area) => settings.Towns.Towns.TryGetValue(village, out var town)
             && town.Areas.TryGetValue(area, out var townArea) && townArea.Type == "[gate]";
         bool IsSeriaRoom(int village, int area)
@@ -397,6 +431,8 @@ internal sealed class ServerHost : IAsyncDisposable
             settings = settingsLease.Resources;
             channel = settings.Channels.SingleOrDefault(value => value.ServerGroup == channel.ServerGroup && value.ChannelId == channel.ChannelId)
                 ?? throw new InvalidDataException("该频道已从更新后的原生 PVF 中移除。");
+            if (channelEnvironmentOverrideForTest is int activeTestEnvironment)
+                channel = channel with { Environment = activeTestEnvironment };
             var command = (CommandType)header.Type;
             if (command == CommandType.ENUM_CMDPACKET_LOGIN)
             {
@@ -549,6 +585,87 @@ internal sealed class ServerHost : IAsyncDisposable
                     await Reply(command, error == 0 ? [1] : [0, error]);
                     if (error == 0) { Log($"CREATE uid={account.Id} job={job} committed=true"); await Roster(); }
                     break;
+                case CommandType.ENUM_CMDPACKET_BUY_ITEM:
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadBuy, out var shopBuy)) break;
+                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
+                    { await Reply(command, [0, 19]); break; }
+                    try
+                    {
+                        var purchased = _store.BuyNpcItem(account.Id, activeCharacter.Character.Id,
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, shopBuy);
+                        activeCharacter = purchased.Loaded;
+                        await Reply(command, NativeTownEconomyPackets.BuyResult(purchased));
+                        if (purchased.Error == 0)
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
+                        Log($"NPC_SHOP_BUY account={account.Id} shop={shopBuy.ShopId} item={shopBuy.ItemId} countOrSeed={shopBuy.CountOrSeed} error={purchased.Error}");
+                    }
+                    catch (Exception e) when (e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"NPC_SHOP_BUY unavailable account={account.Id} shop={shopBuy.ShopId} item={shopBuy.ItemId} reason={e.Message}");
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_SELL_ITEM:
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadSell, out var sell)) break;
+                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
+                    { await Reply(command, [0, 19]); break; }
+                    try
+                    {
+                        var sold = _store.SellNpcItem(account.Id, activeCharacter.Character.Id,
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, sell);
+                        activeCharacter = sold.Loaded;
+                        await Reply(command, NativeTownEconomyPackets.SellResult(sell, activeCharacter, sold.Error));
+                        if (sold.Error == 0)
+                        {
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, WorldPackets.Detail(activeCharacter, worldUid, visibleValues));
+                        }
+                        Log($"NPC_SHOP_SELL account={account.Id} space={sell.Space} slot={sell.Slot} count={sell.Count} price={sold.Price} error={sold.Error}");
+                    }
+                    catch (Exception e) when (e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"NPC_SHOP_SELL unavailable account={account.Id} space={sell.Space} slot={sell.Slot} reason={e.Message}");
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_REPAIR_EQUIPMENT:
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadRepair, out var repair)) break;
+                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
+                    { await Reply(command, [0, 19]); break; }
+                    try
+                    {
+                        var repaired = _store.RepairEquipment(account.Id, activeCharacter.Character.Id,
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, repair);
+                        activeCharacter = repaired.Loaded;
+                        if (repaired.Error == 0)
+                        {
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, WorldPackets.Detail(activeCharacter, worldUid, visibleValues));
+                        }
+                        await Reply(command, NativeTownEconomyPackets.RepairResult(repair, activeCharacter,
+                            repaired.Error, repaired.RepairedValue));
+                        Log($"EQUIPMENT_REPAIR account={account.Id} space={repair.Space} slot={repair.Slot} price={repaired.Price} error={repaired.Error}");
+                    }
+                    catch (Exception e) when (e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"EQUIPMENT_REPAIR unavailable account={account.Id} space={repair.Space} slot={repair.Slot} reason={e.Message}");
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_BUY_CERASHOP_ITEM:
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadCeraPurchase, out var ceraPurchase)) break;
+                    // The 85A owner sends successful purchases to Nexon
+                    // billing/IPG and persists its goods/coin receipt there.
+                    // The local profile has neither that receipt service nor
+                    // an authoritative CERA balance, so never invent a sale.
+                    await Reply(command, NativeTownEconomyPackets.CeraPurchaseUnavailable(ceraPurchase));
+                    Log($"CERA_SHOP rejected account={account.Id} goods={ceraPurchase.FirstGoodsNo} reason=external-billing-unavailable");
+                    break;
+                case CommandType.ENUM_CMDPACKET_UPGRADE_ITEM:
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadUpgrade, out var upgradeRequest)) break;
+                    await Reply(command, NativeTownEconomyPackets.UpgradeUnavailable(19));
+                    Log($"EQUIPMENT_UPGRADE rejected account={account.Id} target={upgradeRequest.TargetItemId} slot={upgradeRequest.TargetSlot} reason=native-penalty-state-machine-not-implemented");
+                    break;
                 case CommandType.ENUM_CMDPACKET_CHANGE_SKILLSLOT:
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadMove, out var skillMove)) break;
                     if (activeCharacter == null) { await Reply(command, [0, 19]); break; }
@@ -558,6 +675,9 @@ internal sealed class ServerHost : IAsyncDisposable
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, skillMove);
                         activeCharacter = moved.Loaded;
                         await Reply(command, SkillPackets.MoveResult(skillMove, activeCharacter.State.SkillTreeIndex, moved.Error));
+                        if (moved.Error == 0)
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO,
+                                WorldPackets.Skills(activeCharacter.State));
                         Log($"SKILL_MOVE account={account.Id} character={activeCharacter.Character.Id} source={skillMove.Source} destination={skillMove.Destination} error={moved.Error}");
                     }
                     catch (InvalidDataException e) { await Reply(command, [0, 1]); Log($"SKILL_MOVE rejected account={account.Id} reason={e.Message}"); }
@@ -608,9 +728,24 @@ internal sealed class ServerHost : IAsyncDisposable
                 case CommandType.ENUM_CMDPACKET_ACCEPT_QUEST:
                 case CommandType.ENUM_CMDPACKET_GIVEUP_QUEST:
                 case CommandType.ENUM_CMDPACKET_SET_QUEST_TRIGGER:
+                    if (activeCharacter == null)
+                    {
+                        Log($"QUEST_ACTION ignored account={account.Id} command={(ushort)command} reason=character-not-selected");
+                        break;
+                    }
+                    if (channel.IsPvpSkillTreeChannel)
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"QUEST_ACTION rejected account={account.Id} command={(ushort)command} reason=pvp-skill-tree-channel type={channel.Environment}");
+                        break;
+                    }
                     if (!TryReadTutorialRequest(command, body, QuestPackets.ReadAction, out var questRequest)) break;
-                    if (activeCharacter == null || questRequest.Command != (ushort)command)
-                    { await Reply(command, [0, 1]); break; }
+                    if (questRequest.Command != (ushort)command) break;
+                    if (settings.Quests.Find(questRequest.QuestId) is not { Grade: not 7 })
+                    {
+                        Log($"QUEST_ACTION ignored account={account.Id} command={(ushort)command} quest={questRequest.QuestId} reason=unknown-or-title");
+                        break;
+                    }
                     try
                     {
                         var questResult = command == CommandType.ENUM_CMDPACKET_SET_QUEST_TRIGGER
@@ -624,14 +759,26 @@ internal sealed class ServerHost : IAsyncDisposable
                                 InventoryPackets.UpdatedSlot(activeCharacter.State, changedSlot));
                         await Reply(command, QuestPackets.ActionResult((ushort)command, questRequest.QuestId,
                             questResult.Trigger, questResult.Error, questResult.Granted, activeCharacter.State));
-                        if (questResult.Granted.Count != 0)
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
                         Log($"QUEST_ACTION account={account.Id} character={activeCharacter.Character.Id} command={(ushort)command} quest={questRequest.QuestId} error={questResult.Error} trigger={questResult.Trigger}");
                     }
                     catch (InvalidDataException e)
                     {
                         await Reply(command, [0, 1]);
                         Log($"QUEST_ACTION unavailable account={account.Id} quest={questRequest.QuestId} reason={e.Message}");
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_SAVE_QUEST_NOTIFY:
+                    if (activeCharacter == null
+                        || !TryReadTutorialRequest(command, body, SessionReports.ReadQuestNotify, out var questNotify)) break;
+                    try
+                    {
+                        activeCharacter = _store.SaveQuestNotify(account.Id, activeCharacter.Character.Id,
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, settings.Quests, questNotify);
+                        Log($"QUEST_NOTIFY saved account={account.Id} character={activeCharacter.Character.Id} count={questNotify.Count(id => id != 0)}");
+                    }
+                    catch (InvalidDataException e)
+                    {
+                        Log($"QUEST_NOTIFY rejected account={account.Id} reason={e.Message}");
                     }
                     break;
                 case CommandType.ENUM_CMDPACKET_SELECT_CHARACTER:
@@ -684,36 +831,79 @@ internal sealed class ServerHost : IAsyncDisposable
                     // NOTI124 and the real tutorial flags let the client
                     // decide whether to start/resume the introduction.
                     var entryPackets = WorldPackets.Enter(loaded, worldUid, channel, account,
-                        settings.Towns.Towns[loaded.State.Village], visibleValues);
+                        settings.Towns.Towns[loaded.State.Village], settings.Quests, visibleValues);
                     foreach (var packet in entryPackets)
                         await Send(packet.Class, packet.Id, packet.Body);
                     await RefreshChatEmoticons();
                     Log($"SELECT_CHARACTER account={account.Id} worldUid={worldUid} slot={selectSlot} character={selected.Id} entry=sent village={loaded.State.Village} area={loaded.State.Area}");
                     break;
                 case CommandType.ENUM_CMDPACKET_FINISH_QUEST:
+                    if (activeCharacter == null)
+                    {
+                        Log($"QUEST_FINISH ignored account={account.Id} command={(ushort)command} reason=character-not-selected");
+                        break;
+                    }
+                    if (channel.IsPvpSkillTreeChannel)
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"QUEST_FINISH rejected account={account.Id} command={(ushort)command} reason=pvp-skill-tree-channel type={channel.Environment}");
+                        break;
+                    }
                     if (!TryReadTutorialRequest(command, body, QuestPackets.ReadAction, out var finishRequest)) break;
-                    if (activeCharacter == null || finishRequest.Command != (ushort)command)
-                    { await Reply(command, [0, 22]); break; }
+                    if (finishRequest.Command != (ushort)command) break;
+                    var finishDefinition = settings.Quests.Find(finishRequest.QuestId);
+                    if (finishDefinition == null || finishDefinition.Grade == 7)
+                    {
+                        Log($"QUEST_FINISH ignored account={account.Id} quest={finishRequest.QuestId} reason=unknown-or-title");
+                        break;
+                    }
+                    // Native DisPatcher_QuestAction only calls quest_action
+                    // when trigger_value (the multiplier) is positive. A
+                    // zero or negative value produces no reward response and
+                    // does not consume the per-user reward throttle.
+                    if (finishRequest.Multiplier <= 0)
+                    {
+                        Log($"QUEST_FINISH ignored account={account.Id} quest={finishRequest.QuestId} reason=nonpositive-multiplier");
+                        break;
+                    }
+                    if (!questRewardThrottle.TryAcquire())
+                    {
+                        await Reply(command, [0, 1]);
+                        Log($"QUEST_FINISH throttled account={account.Id} quest={finishRequest.QuestId}");
+                        break;
+                    }
                     try
                     {
                         var finished = _store.FinishQuest(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, settings.Quests, settings.QuestRewards, finishRequest);
                         if (finished.Error == 0)
                         {
+                            if (finished.Definition?.QuestPoint > 0)
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CHARAC_QP_POINT,
+                                    QuestPackets.QuestPoints(finished.Loaded.State));
                             bool leveled = finished.Loaded.Character.Level != activeCharacter.Character.Level;
                             activeCharacter = finished.Loaded;
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CHARAC_QP_POINT, QuestPackets.QuestPoints(activeCharacter.State));
                             if (leveled)
                             {
                                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, WorldPackets.Minimum(activeCharacter, worldUid, channel, account, visibleValues));
                                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, WorldPackets.Detail(activeCharacter, worldUid, visibleValues));
                             }
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXP, WorldPackets.Experience(activeCharacter));
+                            if (finished.Experience > 0)
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXP, WorldPackets.Experience(activeCharacter));
+                            if (leveled && finished.ProgressBeforeQuestCompletion is { } progressed)
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST,
+                                    QuestPackets.AcceptableList(progressed, settings.Quests));
                             if (leveled) await RefreshChatEmoticons();
                         }
                         await Reply(command, QuestPackets.FinishResult(finishRequest.QuestId, finished));
                         if (finished.Error == 0)
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
+                        {
+                            if (finished.MoneyFull is { } moneyFull)
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_MONEY_FULL,
+                                    QuestPackets.MoneyFullNotification(moneyFull));
+                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST,
+                                QuestPackets.AcceptableList(activeCharacter, settings.Quests));
+                        }
                         Log($"QUEST_FINISH account={account.Id} character={activeCharacter.Character.Id} quest={finishRequest.QuestId} error={finished.Error} exp={finished.Experience} inserted={finished.Granted.Count}");
                     }
                     catch (Exception e) when (e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
@@ -752,6 +942,23 @@ internal sealed class ServerHost : IAsyncDisposable
                     await Reply(command, [1]);
                     Log($"RETURN_SELECT_CHARACTER accepted account={account.Id} character={leavingCharacterId} roster={roster.Count}");
                     break;
+                case CommandType.ENUM_CMDPACKET_REQ_URGENT_QUEST:
+                    if (!TryReadTutorialRequest(command, body, QuestPackets.ReadUrgentRequest, out _)) break;
+                    if (activeCharacter == null) break;
+                    try
+                    {
+                        var urgent = _store.RequestUrgentQuest(account.Id, activeCharacter.Character.Id,
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, settings.Quests);
+                        activeCharacter = urgent.Loaded;
+                        await Reply(command, QuestPackets.UrgentResult(urgent.QuestId, urgent.Error));
+                        Log($"URGENT_QUEST account={account.Id} level={activeCharacter.Character.Level} quest={urgent.QuestId?.ToString() ?? "none"} error={urgent.Error}");
+                    }
+                    catch (InvalidDataException e)
+                    {
+                        await Reply(command, QuestPackets.UrgentResult(null, 1));
+                        Log($"URGENT_QUEST unavailable account={account.Id} reason={e.Message}");
+                    }
+                    break;
                 case CommandType.ENUM_CMDPACKET_SET_USER_AREA:
                     if (!TryReadTutorialRequest(command, body, SessionReports.TownArea, out var areaRequest)) break;
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen) break;
@@ -787,13 +994,19 @@ internal sealed class ServerHost : IAsyncDisposable
                     catch (InvalidDataException e) { Log($"TOWN_POSITION rejected account={account.Id} reason={e.Message}"); }
                     break;
                 case CommandType.ENUM_CMDPACKET_ENTER_SELECT_DUNGEON:
-                    if (activeCharacter == null || !NativeTutorial.MeetsEntryRequirements(activeCharacter, Tutorial())
+                    if (activeCharacter == null || LocalStore.HasLeftIntroduction(activeCharacter.State)
+                        || !NativeTutorial.MeetsEntryRequirements(activeCharacter, Tutorial())
                         || tutorialDungeonStarted || dungeonSelectionOpen)
                     {
-                        Log($"TUTORIAL_START rejected uid={account.Id} active={activeCharacter != null} alreadyStarted={tutorialDungeonStarted}");
+                        Log($"TUTORIAL_START rejected uid={account.Id} active={activeCharacter != null} introductionComplete={activeCharacter != null && LocalStore.HasLeftIntroduction(activeCharacter.State)} alreadyStarted={tutorialDungeonStarted}");
                         break;
                     }
-                    selectedTutorial = settings.Tutorial;
+                    // Pin the scene chosen for this character's job. This used
+                    // to assign settings.Tutorial, which is the female slayer's
+                    // scene, so every other class was handed dungeon 10003 and
+                    // its own client-selected tutorial dungeon (10000) was
+                    // rejected. Tutorial() already resolves per job here.
+                    selectedTutorial = Tutorial();
                     sessionResources.SelectDungeon(settingsLease);
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USER_AREA,
                         WorldPackets.TutorialEntryVanished(activeCharacter, worldUid, visibleValues));
@@ -804,7 +1017,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     Log($"TUTORIAL_SELECT ready uid={account.Id} dungeon={Tutorial().DungeonId}");
                     break;
                 case CommandType.ENUM_CMDPACKET_SELECT_DUNGEON:
-                    if (activeCharacter == null || !dungeonSelectionOpen || tutorialDungeonStarted)
+                    if (activeCharacter == null || tutorialDungeonStarted)
                     {
                         Log($"TUTORIAL_DUNGEON rejected uid={account.Id} selectionOpen={dungeonSelectionOpen}");
                         break;
@@ -812,11 +1025,30 @@ internal sealed class ServerHost : IAsyncDisposable
                     if (!TryReadTutorialRequest(command, body, TutorialRequests.ReadSelectDungeon, out var dungeonRequest)) break;
                     ushort dungeonId = dungeonRequest.DungeonId; byte difficulty = dungeonRequest.Difficulty;
                     byte dungeonMode = dungeonRequest.Mode; byte requestFlag = dungeonRequest.Flag;
+                    if (NativeTutorial.IsInitialModeFourSelection(activeCharacter.Character.Job,
+                        activeCharacter.Character.Level, activeCharacter.State.TutorialFlags, dungeonSelectionOpen,
+                        dungeonId, difficulty, dungeonMode, requestFlag))
+                    {
+                        dungeonMode = 0;
+                        Log($"TUTORIAL_DUNGEON normalized initial mode=4 uid={account.Id} job={activeCharacter.Character.Job} dungeon={dungeonId}");
+                    }
+                    if (!dungeonSelectionOpen && !LocalStore.HasLeftIntroduction(activeCharacter.State))
+                    {
+                        Log($"TUTORIAL_DUNGEON rejected uid={account.Id} selectionOpen=false dungeon={dungeonId}");
+                        await Reply(command, [0, 21]);
+                        break;
+                    }
                     if (dungeonId != Tutorial().DungeonId || difficulty != 0 || dungeonMode != 0 || requestFlag != 0)
                     {
                         Log($"TUTORIAL_DUNGEON rejected uid={account.Id} dungeon={dungeonId} difficulty={difficulty} mode={dungeonMode} flag={requestFlag}");
-                        using var errorWriter = new PacketWriter(); errorWriter.Byte(0); errorWriter.Byte(21);
-                        await Reply(command, errorWriter.ToArray());
+                        await Reply(command, [0, 21]);
+                        await ReturnToTown("unsupported-dungeon");
+                        break;
+                    }
+                    if (!dungeonSelectionOpen)
+                    {
+                        await Reply(command, [0, 21]);
+                        await ReturnToTown("unexpected-dungeon-after-introduction");
                         break;
                     }
                     if (!NativeTutorial.MeetsEntryRequirements(activeCharacter, Tutorial()))
@@ -825,7 +1057,8 @@ internal sealed class ServerHost : IAsyncDisposable
                         settings.Templates[activeCharacter.Character.Job], settings.Archive, Tutorial());
                     tutorialRun = new TutorialRun(Tutorial(),
                         checked((ushort)Random.Shared.Next(1000, 50000)),
-                        monsterDrops: _tutorialDropGenerator(settings.Archive));
+                        monsterDrops: _tutorialDropGenerator(settings.Archive),
+                        startMapForTest: _tutorialStartMapForTest);
                     characterStatistics = null; playResult = null; returnTownDeadline = null;
                     foreach (var packet in WorldPackets.StartTutorialDungeon(
                         Tutorial(), tutorialRun.Current))
@@ -853,11 +1086,6 @@ internal sealed class ServerHost : IAsyncDisposable
                             if (flagUpdate.RewardItems is { Count: > 0 } awarded)
                             {
                                 await Reply(command, InventoryPackets.TutorialReward(awarded, flagUpdate.State));
-                                // The original reward consumer adds the awarded
-                                // quantity locally. Publish the authoritative
-                                // inventory afterwards so it cannot add to an
-                                // already published new stack a second time.
-                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(flagUpdate.State));
                             }
                             Log($"TUTORIAL_FLAG {(flagUpdate.Changed ? "persisted" : "duplicate")} uid={account.Id} char={activeCharacter.Character.Id} flag={tutorialFlag} reward={reward} granted={flagUpdate.RewardItems?.Count ?? 0}");
                             if (tutorialFlag == 31 && flagUpdate.Changed && tutorialDungeonStarted)
@@ -885,6 +1113,15 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_MOVE_ITEMSPACE:
                     if (!TryReadTutorialRequest(command, body, InventoryPackets.ReadMove, out var itemMove)) break;
+                    // Native DisPatcher_MoveItem::check_error returns -1 for
+                    // a negative source_add_info. IPacketDispatcher treats a
+                    // negative process result as a silent preflight reject:
+                    // no swap, error ACK, or session teardown.
+                    if (itemMove.SourceCount < 0)
+                    {
+                        Log($"MOVE_ITEM ignored uid={account.Id} source={itemMove.SourceSpace}/{itemMove.SourceSlot} reason=negative-source-add-info");
+                        break;
+                    }
                     if (activeCharacter == null)
                     {
                         await Reply(command, InventoryPackets.MoveResult(itemMove, 21, itemMove.DestinationSlot));
@@ -995,9 +1232,18 @@ internal sealed class ServerHost : IAsyncDisposable
                     }
                     catch (Exception e) when (e is InvalidDataException or NotSupportedException or ArgumentOutOfRangeException)
                     {
-                        await Reply(command, TutorialCombatPackets.RejectedDieMonster(death.MonsterUniqueId));
-                        Log($"TUTORIAL_DROP rejected uid={account.Id} map={tutorialRun.Current.MapId} monsterUid={death.MonsterUniqueId} reason={e.Message}");
-                        break;
+                        // The native owner treats the kill and its drop as
+                        // separate steps: a monster that died is dead even if
+                        // its drop route is not modelled yet. Rejecting the
+                        // whole death packet made the monster alive again, so
+                        // the room never emptied and the exit gate stayed
+                        // locked. Degrade to "this monster drops nothing" and
+                        // still commit the kill below; never invent drop data.
+                        pendingDrops = [];
+                        deathNotification = MonsterDropPackets.TutorialDieMonster(death.MonsterUniqueId,
+                            liveMonster.Kind, pendingDrops, NativeItemCatalog.For(settings.Archive),
+                            liveMonster.Kind == 0 ? -1 : 0);
+                        Log($"TUTORIAL_DROP omitted uid={account.Id} map={tutorialRun.Current.MapId} monsterUid={death.MonsterUniqueId} monster={liveMonster.Id} reason={e.Message}");
                     }
                     if (!tutorialRun.TryKill(death, out var killedMonster) || killedMonster == null)
                     {
@@ -1070,6 +1316,46 @@ internal sealed class ServerHost : IAsyncDisposable
                             MonsterItemPickupPackets.GoldSuccessNotification(groundDrop, worldUid, goldPickup.Gained));
                         await Reply(command, [1]);
                         Log($"MONSTER_GOLD_PICKUP committed account={account.Id} character={activeCharacter.Character.Id} map={tutorialRun.Current.MapId} uid={groundDrop.UniqueId} requested={goldPickup.Requested} gained={goldPickup.Gained}");
+                        break;
+                    }
+                    if (!groundDrop.Item.Stackable)
+                    {
+                        MonsterEquipmentPickupResult equipmentPickup;
+                        try
+                        {
+                            equipmentPickup = _store.PickupMonsterEquipment(account.Id, activeCharacter.Character.Id,
+                                settings.Templates[activeCharacter.Character.Job], settings.Archive, groundDrop.Item);
+                        }
+                        catch (Microsoft.Data.Sqlite.SqliteException e)
+                        {
+                            await Reply(command, MonsterItemPickupPackets.Error(1));
+                            Log($"MONSTER_EQUIPMENT_PICKUP database-error account={account.Id} uid={groundDrop.UniqueId} code={e.SqliteErrorCode}");
+                            break;
+                        }
+                        catch (InvalidDataException e)
+                        {
+                            await Reply(command, MonsterItemPickupPackets.Error(19));
+                            Log($"MONSTER_EQUIPMENT_PICKUP rejected account={account.Id} uid={groundDrop.UniqueId} reason={e.Message}");
+                            break;
+                        }
+                        if (equipmentPickup.Error != 0)
+                        {
+                            await Reply(command, MonsterItemPickupPackets.Error(equipmentPickup.Error));
+                            Log($"MONSTER_EQUIPMENT_PICKUP inventory-rejected account={account.Id} uid={groundDrop.UniqueId} error={equipmentPickup.Error}");
+                            break;
+                        }
+                        if (!tutorialRun.RemoveGroundItemAfterCommit(pickupRequest.DropUniqueId, groundDrop))
+                        {
+                            Log($"MONSTER_EQUIPMENT_PICKUP registry-invariant-failed account={account.Id} uid={groundDrop.UniqueId} inventory-committed=1");
+                            await Reply(command, MonsterItemPickupPackets.Error(1));
+                            break;
+                        }
+                        activeCharacter = equipmentPickup.Loaded;
+                        await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_GET_ITEM,
+                            MonsterItemPickupPackets.SuccessNotification(groundDrop, worldUid,
+                                equipmentPickup.DestinationSlot, 0));
+                        await Reply(command, [1]);
+                        Log($"MONSTER_EQUIPMENT_PICKUP committed account={account.Id} character={activeCharacter.Character.Id} map={tutorialRun.Current.MapId} uid={groundDrop.UniqueId} item={groundDrop.Item.ItemId} addInfo={groundDrop.Item.AdditionalInfo} upgrade={groundDrop.Item.Attributes & 0x1f} durability={groundDrop.Item.Durability} slot={equipmentPickup.DestinationSlot}");
                         break;
                     }
                     MonsterStackablePickupResult pickup;
@@ -1248,7 +1534,8 @@ internal sealed class ServerHost : IAsyncDisposable
                 case CommandType.ENUM_CMDPACKET_TUTORIAL_LEVEL_UP:
                     if (!TryReadTutorialRequest(command, body, TutorialRequests.ReadLevelUp, out _)) break;
                     if (!tutorialDungeonStarted || activeCharacter == null || tutorialRun == null
-                        || !tutorialRun.Current.Loaded || tutorialRun.Current.MapId != NativeTutorial.LevelUpMapId
+                        || !tutorialRun.Current.Loaded
+                        || tutorialRun.Current.MapId != NativeTutorial.LevelUpMapIdFor(activeCharacter.Character.Job)
                         || activeCharacter.Character.Job != Tutorial().Job
                         || activeCharacter.Character.Level is not (1 or 2))
                     {
@@ -1273,6 +1560,8 @@ internal sealed class ServerHost : IAsyncDisposable
                         Log($"TUTORIAL_LEVEL_UP rejected uid={account.Id} error={e.Message}");
                         break;
                     }
+                    await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST,
+                        QuestPackets.AcceptableList(activeCharacter, settings.Quests));
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXP, WorldPackets.Experience(activeCharacter));
                         await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,
                             WorldPackets.Detail(activeCharacter, worldUid, visibleValues));

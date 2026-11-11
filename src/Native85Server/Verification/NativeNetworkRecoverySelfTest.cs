@@ -94,7 +94,8 @@ internal static class NativeNetworkRecoverySelfTest
     private static TutorialRun CompletedLorien(NativePvfArchive archive)
     {
         var dungeon = NativeDungeonCatalog.For(archive).Get(1); var maze = dungeon.Mazes.Single();
-        var run = new TutorialRun(NativeDungeonSceneLoader.Load(archive, 0, dungeon, maze, (0, 0), (0, 2)), 1000);
+        var run = new TutorialRun(NativeDungeonSceneLoader.Load(archive, 0, dungeon, maze, (0, 0), (0, 2)),
+            1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
         void Clear()
         {
             run.FinishLoading();
@@ -109,6 +110,7 @@ internal static class NativeNetworkRecoverySelfTest
     {
         private readonly GameWire _crypto = new(); private ushort _sequence; private bool _disposed;
         internal List<NativePacket> Seen { get; } = [];
+        internal Task Serving => serving;
         internal int InitialMoney { get; private set; }
         internal static async Task<Client> Connect(ServerHost host, ChannelDefinition channel, CancellationToken token)
         {

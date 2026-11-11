@@ -3,6 +3,8 @@ namespace Native85Server.Data;
 internal sealed record TutorialMonster(int Id, byte Level, byte Kind, byte Team, byte SpawnOrder,
     byte SpecificDropCount = 1, byte RandomDropCount = 1);
 internal sealed record TutorialMapGeometry(int[] PathGatePositions, int[] PathGateRecognizeRanges);
+internal sealed record NativeSpecialPassiveItemDrop(int AssignmentIndex, sbyte AssignedItemCount,
+    sbyte RandomDropCount, sbyte PacketValue01);
 internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     int Width, int Height, int StartX, int StartY, int BossX, int BossY,
     IReadOnlyDictionary<(int X, int Y), int[]> Maps,
@@ -22,18 +24,49 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     internal IReadOnlyList<int> StartMaps { get; init; } = [];
     internal IReadOnlyDictionary<(int X, int Y), int[]> BossMaps { get; init; } = new Dictionary<(int, int), int[]>();
     internal IReadOnlySet<(int X, int Y)> RandomMapCells { get; init; } = new HashSet<(int, int)>();
+    internal IReadOnlyDictionary<int, NativeSpecialPassiveItemDrop[]> SpecialPassiveItemDrops { get; init; }
+        = new Dictionary<int, NativeSpecialPassiveItemDrop[]>();
     internal bool QuestMaze { get; init; }
     internal required NativeDungeonKillRules KillRules { get; init; }
     internal required string ArchiveHash { get; init; }
 }
 
-/// <summary>Strict, PVF-owned subset for the native first-run Slayer tutorial.</summary>
+/// <summary>Strict, PVF-owned subset for the native first-run tutorial.</summary>
 internal static class NativeTutorial
 {
-    private const int DungeonId = 10003;
-    // Current 85A client sub_1377A60 compares CMap's map ID against 0xEE5F
-    // before emitting empty CMD481: the second room, not map 61024.
-    internal const int LevelUpMapId = 61023;
+    // The current 85A client sub_1377730 picks the tutorial dungeon from the
+    // character's job before sending CMD15:
+    //     mov ecx,2710h ; cmp eax,9  -> 2711h ; cmp eax,0Ah -> 2712h
+    //     cmp eax,0Bh   -> 2713h
+    // i.e. jobs 9/10/11 each own a dedicated script and every other class
+    // shares the generic one. The IDs are the client's own constants, not a
+    // server-side choice, so they are listed with that origin recorded here.
+    private static readonly IReadOnlyDictionary<byte, int> DedicatedDungeons = new Dictionary<byte, int>
+    {
+        [9] = 10001,  // Tutorial/Tutorial_timegate.dgn
+        [10] = 10002, // Tutorial/Tutorial_timegate2.dgn
+        [11] = 10003  // Tutorial/Tutorial_atslayer.dgn
+    };
+    internal const int DefaultDungeonId = 10000; // Tutorial/Tutorial.dgn
+
+    internal static int DungeonIdFor(byte job) =>
+        DedicatedDungeons.TryGetValue(job, out int dungeon) ? dungeon : DefaultDungeonId;
+
+    internal static bool IsInitialModeFourSelection(byte job, byte level, uint tutorialFlags,
+        bool selectionOpen, int dungeonId, byte difficulty, byte mode, byte requestFlag) =>
+        selectionOpen && level == 1 && tutorialFlags == 0 && difficulty == 0 && mode == 4 && requestFlag == 0
+            && (job == 9 && dungeonId == 10001 || job == 10 && dungeonId == 10002);
+
+    // sub_1377A60 compares the current map against one of four second-room
+    // IDs selected by the tutorial dungeon. Generic job tutorials use 61001.
+    internal static int LevelUpMapIdFor(byte job) => DungeonIdFor(job) switch
+    {
+        10000 => 61001,
+        10001 => 61009,
+        10002 => 61016,
+        10003 => 61023,
+        _ => throw new InvalidDataException($"教程地下城没有等级提升房间映射：{job}")
+    };
 
     internal static bool MeetsEntryRequirements(LoadedCharacter loaded, TutorialScene scene) =>
         loaded.Character.Job == scene.Job && loaded.Character.Level >= scene.MinimumRequiredLevel
@@ -41,8 +74,7 @@ internal static class NativeTutorial
 
     internal static TutorialScene Load(NativePvfArchive archive, byte job, NativeMapCatalog? mapCatalog = null)
     {
-        if (job != 11) throw new InvalidDataException("Native first-run tutorial is not defined for this job.");
-        var definition = NativeDungeonCatalog.For(archive).Get(DungeonId);
+        var definition = NativeDungeonCatalog.For(archive).Get(DungeonIdFor(job));
         var candidates = definition.Mazes.Where(maze => maze.QuestType == -1).ToArray();
         if (candidates.Length == 0) throw new InvalidDataException("原生教程没有普通迷宫。");
         var maze = candidates[Random.Shared.Next(candidates.Length)];

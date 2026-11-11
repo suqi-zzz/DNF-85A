@@ -5,6 +5,15 @@ namespace Native85Server.Data;
 internal sealed record NativeItemDefinition(int Id, string Resource, bool Stackable, int StackLimit, int Durability,
     int EquipmentSlot, int MinimumLevel, int[] UsableJobs, string StackableType)
 {
+    internal int Grade { get; init; }
+    internal int Price { get; init; }
+    internal int SellPrice { get; init; }
+    internal int CashPrice { get; init; }
+    internal int WinPointPrice { get; init; }
+    internal int FinishPointPrice { get; init; }
+    internal int NeedMaterialId { get; init; } = -1;
+    internal int NeedMaterialCount { get; init; }
+    internal int RepairPrice { get; init; }
     internal bool ConsumesOnUse => !Stackable || StackableType != "[unlimited waste]";
     // Current 85A equipment-script clear 0x1570F90 writes 85 at +0x228;
     // the recovered Linux source still carries the older default 70.
@@ -15,6 +24,9 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int UnsealPeriodDays { get; init; }
     internal int TradeLimitCount { get; init; }
     internal bool RandomOption { get; init; }
+    internal bool ImpossibleUpgrade { get; init; }
+    internal bool CanNormalUpgrade => !Stackable && !ImpossibleUpgrade
+        && (EquipmentSlot == 11 || EquipmentSlot is >= 13 and <= 22);
     internal int RequiredSkill { get; init; } = -1;
     internal int ControlRateLimit { get; init; } = -1;
     internal (int Type, int MinimumLevel)[] ExpertJobs { get; init; } = [];
@@ -81,6 +93,10 @@ internal static class NativeJobIds
 {
     private static readonly string[] Tags = ["[swordman]", "[fighter]", "[gunner]", "[mage]", "[priest]", "[at gunner]", "[thief]",
         "[at fighter]", "[at mage]", "[demonic swordman]", "[creator mage]", "[at swordman]", "[all]"];
+    // The trailing [all] entry is a target wildcard, not a playable class.
+    internal const int AllTag = 12;
+    internal const int Count = AllTag;
+    internal static string TagFor(int job) => job >= 0 && job < Tags.Length ? Tags[job] : $"[unknown:{job}]";
     internal static int FromTag(string value)
     {
         int id = Array.IndexOf(Tags, value);
@@ -149,6 +165,17 @@ internal sealed class NativeItemCatalog
                 _ => throw new InvalidDataException($"物品 {id} 的装备分类尚未核验：{type}")
             } : -1;
             var expertJobs = new List<(int, int)>();
+            var needMaterial = Row("[need material]");
+            int needMaterialId = -1, needMaterialCount = 0;
+            if (needMaterial.Length != 0)
+            {
+                if (needMaterial.Length != 2 || needMaterial.Any(token => token.Type != 2))
+                    throw new InvalidDataException($"物品 {id} 的素材价格记录无效。");
+                needMaterialId = needMaterial[0].Integer;
+                needMaterialCount = needMaterial[1].Integer;
+                if (needMaterialId < -1 || needMaterialCount < 0 || needMaterialId == -1 && needMaterialCount != 0)
+                    throw new InvalidDataException($"物品 {id} 的素材价格值无效。");
+            }
             var expertRows = Row("[expertjob only]");
             for (int at = 0; at < expertRows.Length; at += 2)
             {
@@ -159,8 +186,26 @@ internal sealed class NativeItemCatalog
                     _ => throw new InvalidDataException($"物品 {id} 的专业职业条件未知。") };
                 expertJobs.Add((expertType, expertRows[at + 1].Integer));
             }
+            bool impossibleUpgrade = false;
+            if (equipment)
+                for (int at = 0; at < tokens.Count; at++)
+                {
+                    if (tokens[at].Type != 5 || tokens[at].Text != "[impossible contents]") continue;
+                    for (at++; at < tokens.Count && tokens[at].Type != 5; at++)
+                        impossibleUpgrade |= tokens[at].Type == 7 && tokens[at].Text == "upgrade";
+                    at--;
+                }
             definition = new NativeItemDefinition(id, path, stackable, limit, equipment ? OptionalInt("[durability]", 0) : 0, slot, level, jobs, stackable ? type : "")
             {
+                Grade = OptionalInt("[grade]", 0),
+                Price = OptionalInt("[price]", 0),
+                SellPrice = OptionalInt("[value]", OptionalInt("[sell price]", 0)),
+                CashPrice = OptionalInt("[cash price]", 0),
+                WinPointPrice = OptionalInt("[medal price]", 0),
+                FinishPointPrice = OptionalInt("[finish point price]", 0),
+                NeedMaterialId = needMaterialId,
+                NeedMaterialCount = needMaterialCount,
+                RepairPrice = equipment ? OptionalInt("[repair price]", 0) : 0,
                 MaximumLevel = equipment ? OptionalInt("[maximum level]", 85) : 0,
                 AttachType = Row("[attach type]").FirstOrDefault(token => token.Type == 7)?.Text ?? "[free]",
                 PeriodDays = OptionalInt("[usable period]", 0),
@@ -168,6 +213,7 @@ internal sealed class NativeItemCatalog
                 UnsealPeriodDays = equipment ? OptionalInt("[usable period after unsealing]", 0) : 0,
                 TradeLimitCount = stackable ? OptionalInt("[trade limit max]", 0) : 0,
                 RandomOption = equipment && tokens.Any(token => token.Type == 5 && token.Text == "[random option]"),
+                ImpossibleUpgrade = impossibleUpgrade,
                 RequiredSkill = equipment ? OptionalInt("[required skill]", -1) : -1,
                 ControlRateLimit = equipment ? OptionalInt("[control index]", -1) : -1,
                 ExpertJobs = expertJobs.ToArray(),

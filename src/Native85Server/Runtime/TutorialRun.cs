@@ -21,7 +21,7 @@ internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
 }
 
 /// <summary>Per-session authority for the PVF tutorial's live map objects.</summary>
-internal sealed class TutorialRun
+internal sealed class TutorialRun : INativeDungeonRun
 {
     private readonly TutorialScene _scene;
     internal TutorialScene Scene => _scene;
@@ -35,17 +35,23 @@ internal sealed class TutorialRun
     internal int SkillsUsed { get; private set; }
     internal TutorialRoom Current { get; private set; }
     internal NativeDungeonClock Clock { get; }
+    Guid INativeDungeonRun.InstanceId => InstanceId;
+    TutorialScene INativeDungeonRun.Scene => Scene;
+    NativeDungeonClock INativeDungeonRun.Clock => Clock;
+    bool INativeDungeonRun.ClearNotificationSent => ClearNotificationSent;
     internal int MapMoves { get; private set; }
     internal NativeDungeonKillStatistics Kills { get; } = new();
 
     internal TutorialRun(TutorialScene scene, ushort firstMonsterUid, TimeProvider? time = null,
-        NativeTutorialMonsterDropGenerator? monsterDrops = null)
+        NativeTutorialMonsterDropGenerator? monsterDrops = null, int? startMapForTest = null)
     {
         Clock = new(time);
         _scene = scene;
         _monsterDrops = monsterDrops;
         if (scene.StartMaps.Count == 0) throw new InvalidDataException("教程没有 PVF 起始地图候选项。");
-        _startMap = scene.StartMaps[Random.Shared.Next(scene.StartMaps.Count)];
+        _startMap = startMapForTest ?? scene.StartMaps[Random.Shared.Next(scene.StartMaps.Count)];
+        if (!scene.Monsters.ContainsKey(_startMap))
+            throw new InvalidDataException("Tutorial start-map override has no native PVF monster script.");
         _nextUid = firstMonsterUid;
         Current = GetRoom(scene.StartX, scene.StartY);
     }
@@ -63,6 +69,16 @@ internal sealed class TutorialRun
             monsters.Add(checked((ushort)_nextUid++), template);
         var room = new TutorialRoom(x, y, mapId, Random.Shared.Next(1, int.MaxValue),
             NativeLibcRandom.Shared.GetRandInt(60000), monsters);
+        bool hasObjectItemActions = _scene.SpecialPassiveItemDrops.TryGetValue(mapId, out var actions)
+            && actions.Length != 0;
+        if (hasObjectItemActions && _monsterDrops == null)
+            throw new InvalidDataException($"Native map {mapId} has object item actions but no PVF object-drop owner.");
+        if (_monsterDrops != null)
+        {
+            foreach (var item in _monsterDrops.GenerateObjectDrops(_scene, mapId))
+                room.GroundItems.Register(item.Item, 0, amplifierResolved: true,
+                    packetValue01: item.PacketValue01);
+        }
         _rooms.Add((x, y), room);
         return room;
     }

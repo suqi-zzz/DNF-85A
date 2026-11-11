@@ -54,6 +54,24 @@ internal static class NativeSkillSelfTest
         Check(Move(demon, demonActive.Slot, 0).Error == 19
             && Move(demon, demonActive.Slot, 198).Error == 0,
             "class-specific combo restrictions match the native first-row/extension-row distinction");
+        for (byte job = 0; job < NativeJobIds.Count; job++)
+        {
+            var template = templates[job];
+            var professionAccount = store.Login($"skill-slot-profession-{job}", 20, 1);
+            Check(store.Create(professionAccount, System.Text.Encoding.ASCII.GetBytes($"SkillSlot{job:D2}"), template) == 0,
+                $"create profession-{job} skill-slot fixture");
+            var professionRole = store.Characters(professionAccount.Id).Single();
+            var professionLoaded = store.LoadCharacter(professionAccount.Id, professionRole.Id, template, archive);
+            var professionActive = professionLoaded.State.Skills.First(skill => catalog.Get(job, skill.Id).Active);
+            byte professionExtension = checked((byte)Enumerable.Range(198, 6)
+                .First(slot => !professionLoaded.State.Skills.Any(skill => skill.Slot == slot)));
+            var professionMove = store.MoveSkillSlots(professionAccount.Id, professionRole.Id, template, archive,
+                new(0, professionActive.Slot, professionExtension));
+            var professionReload = new LocalStore(database).LoadCharacter(professionAccount.Id, professionRole.Id, template, archive);
+            Check(professionMove.Error == 0
+                && professionReload.State.Skills.Single(skill => skill.Id == professionActive.Id).Slot == professionExtension,
+                $"profession-{job} moves an owned active skill into the extension quickbar");
+        }
         Console.WriteLine("PASS PVF skill groups, native slot swaps, extended quickbar, class restrictions and persistent learned-skill authority");
     }
     private static void Check(bool value, string operation)
