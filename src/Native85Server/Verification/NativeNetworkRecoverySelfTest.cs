@@ -21,6 +21,7 @@ internal static class NativeNetworkRecoverySelfTest
     internal static async Task Run(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
     {
+        await VerifyReadFailureCleanup();
         // Actual TCP/cipher/ServerHost and real SQLite recovery, with explicitly
         // ISOLATED SYNTHETIC accounts, balances, prepared rewards and clock.
         Directory.CreateDirectory(directory); string database = Path.Combine(directory, "native85.db");
@@ -44,7 +45,9 @@ internal static class NativeNetworkRecoverySelfTest
         store.PrepareDungeonClear(run, result, archive, templates,
             [Member(first.Account, first.Owner, new(26, boot)), Member(second.Account, second.Owner, new(51, potion)), null, null], start);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        using var log = new StringWriter(); await using var host = new ServerHost(archive, directory, log, clock);
+        using var log = new StringWriter();
+        await using var host = new ServerHost(archive, directory, log, clock,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await using var a = await Client.Connect(host, channel, timeout.Token);
         await a.Login("wire-recover-a"); await a.Select();
         await using var b = await Client.Connect(host, channel, timeout.Token);
@@ -81,6 +84,31 @@ internal static class NativeNetworkRecoverySelfTest
         Check(store.LoadCharacter(third.Account.Id, third.Owner.Character.Id, template, archive).State.Money == 1026,
             "the queued absolute reconciliation cannot double the recovered balance after initial world synchronization");
         Console.WriteLine("PASS 真实加密TCP选角/空闲到期恢复、半包保留、多成员通知路由、选角唯一归属与重连真实库存；未接普通奖励生成入口");
+    }
+
+    private static async Task VerifyReadFailureCleanup()
+    {
+        var failure = new InvalidDataException("Isolated inbox stream read failed.");
+        using var stream = new FailingReadStream(failure);
+        await using var inbox = new NativeGameInbox(stream, CancellationToken.None);
+        bool reported = false;
+        try { _ = await inbox.Next(null).WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (InvalidDataException error) when (ReferenceEquals(error, failure)) { reported = true; }
+        Check(reported, "the inbox reports the original stream read failure");
+        await inbox.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Check(stream.ReadCalls == 1, "disposing the inbox succeeds without replaying or retrying the failed read");
+        Console.WriteLine("PASS inbox disposal completes after reporting a stream read failure once");
+    }
+
+    private sealed class FailingReadStream(InvalidDataException failure) : MemoryStream
+    {
+        internal int ReadCalls { get; private set; }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadCalls++;
+            return ValueTask.FromException<int>(failure);
+        }
     }
 
     private static int Money(NativePacket packet)

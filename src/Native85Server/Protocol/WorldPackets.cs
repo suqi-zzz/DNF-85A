@@ -150,8 +150,8 @@ internal static class WorldPackets
         return w.ToArray();
     }
 
-    internal static IReadOnlyList<NativePacket> EnterTutorialDungeon(LoadedCharacter loaded, ushort uid,
-        TutorialScene scene, byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+    internal static IReadOnlyList<NativePacket> EnterDungeonSelection(LoadedCharacter loaded, ushort uid,
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
     {
         var packets = new List<NativePacket>();
         void Noti(NotificationType type, byte[] body) => packets.Add(new NativePacket(0, (ushort)type, body));
@@ -333,10 +333,10 @@ internal static class WorldPackets
         return w.ToArray();
     }
 
-    internal static byte[] BossDeathChecked(TutorialBossCheckRequest request, bool accepted)
+    internal static byte[] BossDeathChecked(TutorialBossCheckRequest request, TutorialBossCheckResult result)
     {
         using var w = new PacketWriter();
-        if (accepted) { w.Byte(1); w.Byte(1); w.U16(request.MonsterUid); }
+        if (result.Accepted) { w.Byte(1); w.Byte(result.Depleted ? (byte)1 : (byte)0); w.U16(request.MonsterUid); }
         else { w.Byte(0); w.Byte(21); }
         return w.ToArray();
     }

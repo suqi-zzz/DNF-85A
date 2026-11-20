@@ -23,12 +23,12 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             if (questIds.Length != 10 || questIds.Any(id => id != 0 && (id > int.MaxValue || catalog.Find((int)id) == null)))
                 throw new InvalidDataException("任务提醒包含不存在的原生任务 ID。");
             var updated = loaded.State with { QuestNotify = questIds.ToArray() };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return loaded with { State = updated };
         }
@@ -39,15 +39,15 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
-            if (loaded.Character.Level is <= 26 or >= 85 || loaded.State.UrgentQuestIndex != null
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            if (loaded.Character.Level is <= 26 or >= 85 || catalog.WaitingUrgentQuest(loaded.State) != null
                 || catalog.Available(loaded).Any(quest => quest.IsEpicBlockerForUrgent(loaded)))
                 return new(loaded, 1, null);
             var candidates = catalog.UrgentCandidates(loaded);
             if (candidates.Count == 0) return new(loaded, 4, null);
             var selected = candidates[Random.Shared.Next(candidates.Count)];
             var updated = loaded.State with { UrgentQuestIndex = selected.Id };
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, selected.Id);
         }
@@ -58,11 +58,13 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             QuestFinishResult Reject(byte error) => new(loaded, error, 0, []);
             var definition = catalog.Find(request.QuestId);
             var active = loaded.State.ActiveQuests.SingleOrDefault(quest => quest.QuestId == request.QuestId);
             if (request.Command != 34 || definition == null || active == null || active.Trigger != 0
+                || active.AcceptedTrigger?.Matches(definition) == false
                 || (!definition.Repeatable && loaded.State.ClearedQuests[request.QuestId] != 0)
                 || request.Multiplier <= 0 || (definition.Grade != 4 && request.Multiplier != 1)) return Reject(22);
             int multiplier = request.Multiplier;
@@ -111,19 +113,22 @@ internal sealed partial class LocalStore
                 moneyAdded = checked(moneyAdded + amount); grants.Add(new(0, 0, amount));
             }
             if (grants.Count > byte.MaxValue) throw new InvalidDataException("任务插入物品记录超出原生回调数量范围。");
+            long questPoints = (long)inserted.State.QuestPoints + definition.QuestPoint;
+            long questPieces = (long)inserted.State.QuestPieces + definition.QuestPiece;
+            if (questPoints is < 0 or > int.MaxValue || questPieces is < 0 or > int.MaxValue)
+                throw new InvalidDataException($"任务 {definition.Id} 的点数或碎片奖励超出本地保存范围。");
             byte[] cleared = (byte[])inserted.State.ClearedQuests.Clone();
             if (!definition.Repeatable) cleared[request.QuestId] = 1;
             var updated = inserted.State with
             {
                 Money = checked(inserted.State.Money + moneyAdded),
-                QuestPoints = checked(inserted.State.QuestPoints + definition.QuestPoint),
-                QuestPieces = checked(inserted.State.QuestPieces + definition.QuestPiece),
+                QuestPoints = (int)questPoints,
+                QuestPieces = (int)questPieces,
                 ClearedQuests = cleared,
                 ActiveQuests = inserted.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray(),
                 UrgentQuestIndex = definition.Grade == 8 ? null : inserted.State.UrgentQuestIndex
             };
             ValidateWorldState(upgraded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             using var command = db.CreateCommand(); command.Transaction = transaction;
             command.CommandText = "UPDATE characters SET level=$level WHERE id=$id AND account_id=$account AND slot>=0 AND level=$before";
             command.Parameters.AddWithValue("$level", upgraded.Character.Level); command.Parameters.AddWithValue("$id", characterId);
@@ -153,20 +158,21 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             var definition = catalog.Find(request.QuestId);
             var quest = loaded.State.ActiveQuests.SingleOrDefault(quest => quest.QuestId == request.QuestId);
             // Native check_quest_type_condition permits these ordinary
             // trigger families directly. Other families require inventory,
             // map/authentication or event context and are not made true here.
             if (request.Command != 33 || quest == null || definition == null || definition.TriggerType is not
-                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]" or "[seek n meet npc]"))
+                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]" or "[seek n meet npc]")
+                || quest.AcceptedTrigger?.Matches(definition) == false)
                 return new(loaded, 22, 0);
             int packed = ApplyQuestTrigger(quest.Trigger, request.TriggerFlags, request.Add);
             var updated = loaded.State with { ActiveQuests = loaded.State.ActiveQuests.Select(entry =>
                 entry == quest ? entry with { Trigger = packed } : entry).ToArray() };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, packed);
         }
@@ -199,42 +205,75 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            if (request.QuestId is <= 0 or >= 30000 || request.Command is not (31 or 32)) return new(loaded, 1, 0);
             var definition = catalog.Find(request.QuestId);
-            var existing = loaded.State.ActiveQuests.SingleOrDefault(quest => quest.QuestId == request.QuestId);
-            if (definition == null || definition.Id is <= 0 or >= 30000 || request.Command is not (31 or 32)) return new(loaded, 1, 0);
-            WorldState updated; int trigger = 0;
-            IReadOnlyList<ItemGrant> granted = [];
-            IReadOnlyList<NativeItemRemoval> removed = [];
+            QuestActionResult result;
             if (request.Command == 31)
             {
-                if (existing != null || (!definition.Repeatable && loaded.State.ClearedQuests[definition.Id] != 0)) return new(loaded, 18, 0);
-                if (!definition.CanAccept(loaded)) return new(loaded, 1, 0);
-                var pending = MissingQuestDependItems(loaded.State, definition.GivenItems, NativeItemCatalog.For(archive));
-                if (!TryInsertNativeItems(loaded.State, pending, NativeItemCatalog.For(archive), out var inserted)) return new(loaded, 17, 0);
-                var acceptedState = inserted.State; granted = inserted.Changed;
-                if (granted.Count > byte.MaxValue) return new(loaded, 17, 0);
-                int slot = Enumerable.Range(0, 20).FirstOrDefault(slot => !loaded.State.ActiveQuests.Any(quest => quest.Slot == slot), -1);
-                if (slot < 0) return new(loaded, 4, 0);
-                trigger = definition.InitialTrigger();
-                byte[] cleared = (byte[])acceptedState.ClearedQuests.Clone(); cleared[definition.Id] = 0;
-                updated = acceptedState with { ActiveQuests = [..acceptedState.ActiveQuests, new(slot, definition.Id, trigger)], ClearedQuests = cleared };
+                if (definition == null) return new(loaded, 1, 0);
+                result = PlanQuestAcceptance(loaded, archive, definition);
+                if (result.Error != 0) return result;
             }
             else
             {
-                if (existing == null || definition.CannotGiveUp) return new(loaded, 19, 0);
-                var reclaimed = RemoveNativeEventItems(loaded.State, NativeItemPairs(definition.GivenItems), NativeItemCatalog.For(archive));
+                var active = loaded.State.ActiveQuests.SingleOrDefault(quest => quest.QuestId == request.QuestId);
+                if (active == null || definition?.CannotGiveUp == true)
+                    return new(loaded, 19, 0);
+                var items = NativeItemCatalog.For(archive);
+                var reclaim = QuestDependenciesToReclaim(loaded.State, active, definition, items);
+                var reclaimed = RemoveNativeEventItems(loaded.State, reclaim, items);
                 // The native give-up owner clears the slot even when a
                 // previously consumed dependency can no longer be reclaimed.
                 // Commit its actual successful prefix, never invent a deletion.
-                removed = reclaimed.Removed;
-                updated = reclaimed.State with { ActiveQuests = reclaimed.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray() };
+                var updated = reclaimed.State with { ActiveQuests = reclaimed.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray() };
+                result = new(loaded with { State = updated }, 0, 0) { Removed = reclaimed.Removed };
             }
-            ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
-            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
-            return new(loaded with { State = updated }, 0, trigger) { Granted = granted, Removed = removed };
+            ValidateWorldState(loaded.Character, result.Loaded.State);
+            SaveWorldAndItems(db, transaction, characterId, result.Loaded.State); transaction.Commit();
+            return result;
         }
+    }
+
+    private static QuestActionResult PlanQuestAcceptance(LoadedCharacter loaded, NativePvfArchive archive,
+        NativeQuestDefinition definition)
+    {
+        var state = loaded.State;
+        if (state.ActiveQuests.Any(quest => quest.QuestId == definition.Id)
+            || !definition.Repeatable && state.ClearedQuests[definition.Id] != 0) return new(loaded, 18, 0);
+        if (!definition.CanAccept(loaded)) return new(loaded, 1, 0);
+        var items = NativeItemCatalog.For(archive);
+        var pending = MissingQuestDependItems(state, definition.GivenItems, items);
+        if (!TryInsertNativeItems(state, pending, items, out var inserted) || inserted.Changed.Count > byte.MaxValue)
+            return new(loaded, 17, 0);
+        int slot = Enumerable.Range(0, 20).FirstOrDefault(slot => !state.ActiveQuests.Any(quest => quest.Slot == slot), -1);
+        if (slot < 0) return new(loaded, 4, 0);
+        int trigger = definition.InitialTrigger();
+        byte[] cleared = (byte[])state.ClearedQuests.Clone(); cleared[definition.Id] = 0;
+        var accepted = new WorldQuest(slot, definition.Id, trigger)
+        {
+            AcceptedDependencies = NativeItemPairs(definition.GivenItems).Select(item => new WorldQuestDependency(
+                item.ItemId, item.Count, item.ItemId is 0 or 2 ? null : items.Get(item.ItemId).InventoryCategory)).ToArray(),
+            AcceptedTrigger = new(definition.TriggerType, definition.TriggerSubtype, definition.Conditions.ToArray())
+        };
+        var updated = inserted.State with { ActiveQuests = [..state.ActiveQuests, accepted], ClearedQuests = cleared };
+        return new(loaded with { State = updated }, 0, trigger) { Granted = inserted.Changed };
+    }
+
+    private static IReadOnlyList<(int ItemId, int Count)> QuestDependenciesToReclaim(WorldState state,
+        WorldQuest quest, NativeQuestDefinition? definition, NativeItemCatalog items)
+    {
+        if (quest.AcceptedDependencies is not { } accepted)
+            return definition == null ? [] : NativeItemPairs(definition.GivenItems);
+        foreach (var dependency in accepted)
+        {
+            if (dependency.ItemId is 0 or 2) continue;
+            var item = items.Get(dependency.ItemId);
+            if (item.InventoryCategory != dependency.InventoryCategory || HasConflictingItemKind(state.Items, item))
+                throw new InvalidDataException($"任务 {quest.QuestId} 的接取物品 {dependency.ItemId} 分类已变更，无法安全回收。");
+        }
+        return accepted.Select(dependency => (dependency.ItemId, dependency.Count)).ToArray();
     }
 
     /// <summary>
@@ -249,8 +288,8 @@ internal sealed partial class LocalStore
     /// marks every flag complete. Either way the character is left finished
     /// with the tutorial but holding no quest.
     ///
-    /// This runs on every character load and is idempotent by construction:
-    /// it returns null when a quest is already active, when the opening quest
+    /// Explicit maintenance recovery is idempotent: it returns null when a
+    /// quest is already active, when the opening quest
     /// was already cleared, or when the introduction is still in progress.
     /// "Left the introduction" is the same native flag condition the client
     /// uses (highest tutorial flag >= 31), so a character still inside the
@@ -262,24 +301,23 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             if (!HasLeftIntroduction(loaded.State)) return null;
             if (loaded.State.ActiveQuests.Length != 0) return null;
             int? questId = initialQuests.ForJob(loaded.Character.Job);
             if (questId is not int id) return null;
             var definition = catalog.Find(id)
                 ?? throw new InvalidDataException($"首个任务 {id} 不在原生任务目录中。");
-            if (!definition.Repeatable && loaded.State.ClearedQuests[id] != 0) return null;
-            if (!definition.CanAccept(loaded)) return null;
-            int slot = Enumerable.Range(0, 20)
-                .FirstOrDefault(slot => loaded.State.ActiveQuests.All(quest => quest.Slot != slot), -1);
-            if (slot < 0) return null;
-            int trigger = definition.InitialTrigger();
-            var updated = loaded.State with { ActiveQuests = [new(slot, id, trigger)] };
-            ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
-            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
-            return new InitialQuestGrant(loaded with { State = updated }, id, slot, trigger);
+            if (definition.Id is <= 0 or >= 30000) throw new InvalidDataException($"首个任务 {id} 超出原生记事范围。");
+            var accepted = PlanQuestAcceptance(loaded, archive, definition);
+            if (accepted.Error == 17)
+                throw new InvalidDataException($"首个任务 {id} 的依赖物品无法放入背包。");
+            if (accepted.Error != 0) return null;
+            var state = accepted.Loaded.State;
+            ValidateWorldState(loaded.Character, state);
+            SaveWorldAndItems(db, transaction, characterId, state); transaction.Commit();
+            return new InitialQuestGrant(accepted.Loaded, id, state.ActiveQuests.Single().Slot, accepted.Trigger);
         }
     }
 

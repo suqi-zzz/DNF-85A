@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 using Native85Server.Data;
 using Native85Server.Runtime;
 
@@ -8,10 +9,28 @@ internal static class NativePvfRuntimeSelfTest
 {
     internal static void Run(NativePvfArchive source, string directory)
     {
-        Directory.CreateDirectory(directory); string live = Path.Combine(directory, "Script.pvf");
+        Directory.CreateDirectory(directory);
+        VerifySnapshotDirectoryOwnership(source, Path.Combine(directory, "snapshot-ownership"));
+        string live = Path.Combine(directory, "Script.pvf");
         NativePvfFixture.Write(source, live, new Dictionary<string, byte[]>());
-        using var runtime = new NativePvfRuntime(live);
+        bool holdCleanup = false;
+        Action? changeSourceAfterParse = null;
+        using var runtime = new NativePvfRuntime(live, closeResourcesForTest: resources =>
+        {
+            if (holdCleanup) throw new IOException("Isolated archive close failure.");
+            resources.Dispose();
+        }, candidateParsedForTest: () =>
+        {
+            var change = changeSourceAfterParse;
+            changeSourceAfterParse = null;
+            change?.Invoke();
+        }, snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         using var old = runtime.Acquire(); string oldPath = old.Resources.Archive.Path;
+        long readsBefore = runtime.ContentHashReadCount;
+        using (var unchanged = runtime.Acquire())
+            Check(unchanged.Resources.Generation == 1
+                && runtime.ContentHashReadCount == readsBefore + (runtime.UsesLocalFileIdentityCache ? 0 : 1),
+                "unchanged local identity reuses the digest and fallback verifies again");
         using var dungeonSession = new NativePvfSession(runtime);
         dungeonSession.SelectDungeon(old);
         Check(old.Resources.TutorialRewards.ForFlag(38).Single().Count == 1, "initial runtime generation reads actual reward table");
@@ -38,6 +57,28 @@ internal static class NativePvfRuntimeSelfTest
         BinaryPrimitives.WriteUInt32LittleEndian(changedSkill.AsSpan(3 + 5 * (costAt + 1)), 7);
         const string server = "etc/serverparameter.etc", potion = "stackable/tutorial/tutorial_8474.stk";
         const string clearRewards = "etc/itemdropinfo_clearreward.etc";
+        const string repairTable = "equipment/pricetable.tbl", repairTag = "[repair cost]";
+        const string upgradeTable = "etc/upgrade.etc", upgradeRepairTag = "[repair cost rate by upgrade level]";
+        const string goldLimits = "etc/goldlimitbylevel.etc", goldLimitSection = "[gold limit from level]";
+        var limitTokens = source.Tokens(goldLimits);
+        int limitStart = NativePvfSections.FindUnique(limitTokens, goldLimits, goldLimitSection);
+        int levelOne = Enumerable.Range(0, 100).Select(row => limitStart + 1 + row * 2)
+            .Single(at => limitTokens[at].Integer == 1);
+        byte[] changedGoldLimits = NativePvfFixture.ChangeTokenType(source, goldLimits,
+            limitTokens[levelOne + 1], 4, BitConverter.SingleToUInt32Bits(2001.75f));
+        var closeGoldLimits = limitTokens[limitStart + 201];
+        Check(closeGoldLimits.Type == 5 && closeGoldLimits.Text == "[/gold limit from level]",
+            "the source has exactly 100 gold limit pairs before the closing tag");
+        byte[] extraPair = new byte[10];
+        extraPair[0] = extraPair[5] = 2;
+        BinaryPrimitives.WriteInt32LittleEndian(extraPair.AsSpan(1), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(extraPair.AsSpan(6), 990000);
+        changedGoldLimits = [..changedGoldLimits.AsSpan(0, closeGoldLimits.SourceOffset),
+            ..extraPair, ..changedGoldLimits.AsSpan(closeGoldLimits.SourceOffset)];
+        var repairTokens = source.Tokens(repairTable);
+        var upgradeTokens = source.Tokens(upgradeTable);
+        int repairRate = NativePvfSections.FindUnique(repairTokens, repairTable, repairTag) + 1;
+        int firstUpgradeRate = NativePvfSections.FindUnique(upgradeTokens, upgradeTable, upgradeRepairTag) + 1;
         byte[] changedClearRewards = NativePvfFixture.ChangeAfter(source, clearRewards, "[gold card cost table]", 2, 77);
         var clearRewardTokens = source.Tokens(clearRewards);
         int probabilityAt = clearRewardTokens.Select((token, at) => (token, at)).Single(pair => pair.token.Text == "[drop prob]").at + 4;
@@ -67,6 +108,9 @@ internal static class NativePvfRuntimeSelfTest
             [gloveDrop] = NativePvfFixture.PrependIntegerTag(source, gloveDrop, "[creation rate]", 41),
             [accountCoat] = NativePvfFixture.ChangeAfter(source, accountCoat, "[maximum level]", 1, 50),
             [clearRewards] = changedClearRewards,
+            [repairTable] = NativePvfFixture.ChangeTokenType(source, repairTable, repairTokens[repairRate], 2, 1),
+            [upgradeTable] = NativePvfFixture.ChangeTokenType(source, upgradeTable, upgradeTokens[firstUpgradeRate], 3, 2),
+            [goldLimits] = changedGoldLimits,
             ["etc/itemdropinfo_common.etc"] = NativePvfFixture.ChangeAfter(source,
                 "etc/itemdropinfo_common.etc", "[gold drop ref table]", 2, 39),
             [potion] = NativePvfFixture.ChangeAfter(source, potion, "[stack limit]", 1, 9),
@@ -123,15 +167,44 @@ internal static class NativePvfRuntimeSelfTest
         BinaryPrimitives.WriteUInt32LittleEndian(replacements["etc/ranksysteminfo.etc"].AsSpan(3 + 5 * (bonusAt + 4)), 4);
         string update = Path.Combine(directory, "update.pvf"); NativePvfFixture.Write(source, update, replacements);
         File.Move(update, live, true);
+        File.Copy(live, update);
+        changeSourceAfterParse = () => File.Move(update, live, true);
+        long parsesBeforeReplacement = runtime.ParseAttemptCount;
         var syntheticExperience = NativeDungeonEconomySelfTest.CreateSyntheticReference(Path.Combine(directory, "economy"));
         using (var changed = runtime.Acquire())
         {
+            Check(changeSourceAfterParse == null && changed.Resources.Generation == 2
+                && runtime.ParseAttemptCount == parsesBeforeReplacement + 1,
+                "a byte-identical source replacement after parsing still publishes the candidate once");
+            long readsAfterReplacement = runtime.ContentHashReadCount;
+            using (var same = runtime.Acquire())
+                Check(ReferenceEquals(same.Resources, changed.Resources)
+                    && runtime.ContentHashReadCount == readsAfterReplacement + (runtime.UsesLocalFileIdentityCache ? 0 : 1),
+                    "the published snapshot uses the final stable source identity");
+            const int repairItemId = 102000001;
+            var repairDefinition = NativeItemCatalog.For(old.Resources.Archive).Get(repairItemId);
+            var damaged = NativeItemFactory.Standalone.CreateDefault(repairDefinition, 1, 9) with { Attributes = 0, Durability = 0 };
+            using var repairLease = dungeonSession.Acquire();
+            var oldRepairRules = NativeTownEconomyRules.For(repairLease.Resources.Archive);
+            int beforeRepair = oldRepairRules.RepairPrice(damaged, repairDefinition);
+            var changedRepairDefinition = NativeItemCatalog.For(changed.Resources.Archive).Get(repairItemId);
+            var newRepairRules = NativeTownEconomyRules.For(changed.Resources.Archive);
+            long fullRepair = (long)changedRepairDefinition.RepairPrice * ((long)changedRepairDefinition.Grade + 5) / 10;
+            int expectedRepair = (int)((double)fullRepair / changedRepairDefinition.Durability * changedRepairDefinition.Durability * 2);
+            Check(repairLease.Resources.Generation == 1 && fullRepair > 0
+                && newRepairRules.RepairPrice(damaged, changedRepairDefinition) == expectedRepair
+                && beforeRepair < fullRepair && oldRepairRules.RepairPrice(damaged, repairDefinition) == beforeRepair,
+                "published repair tables apply the new integer rates while the pinned generation retains its original price");
             var isolatedQuestOwner = original with { State = original.State with { ActiveQuests = [new(0, 201, 1)] } };
             var beforeQuestClear = NativeQuestClearRewards.Generate(isolatedQuestOwner, 1, 0, old.Resources.Archive, new(17, 1));
             var afterQuestClear = NativeQuestClearRewards.Generate(isolatedQuestOwner, 1, 0, changed.Resources.Archive, new(17, 1));
             Check(beforeQuestClear.Items.Length == 0 && afterQuestClear.Items.Single().Item is { ItemId: 8474, Count: 2 }
                 && old.Resources.Quests.Find(201)!.ClearRewards.Length == 0 && changed.Resources.Quests.Find(201)!.ClearRewards.Single().Attempts == 2,
                 "a real live PVF generation update reaches native quest clear-item generation while old cached quest rules remain unchanged");
+            Check(ReferenceEquals(old.Resources.Maps, NativeMapCatalog.For(old.Resources.Archive))
+                && ReferenceEquals(changed.Resources.Maps, NativeMapCatalog.For(changed.Resources.Archive))
+                && !ReferenceEquals(old.Resources.Maps, changed.Resources.Maps),
+                "map readers share one catalog per archive and a published update has a separate catalog");
             Check(changed.Resources.Tutorial.KillRules.MaximumOrdinaryDropsPerMap == 1
                 && changed.Resources.Tutorial.KillRules.MaximumForMap(61022) == 2
                 && changed.Resources.Tutorial.KillRules.MaximumForMap(61023) == 1,
@@ -322,6 +395,11 @@ internal static class NativePvfRuntimeSelfTest
             Check(awarded.State.Items.Single(item => item.ItemId == 8474).Count == 3
                 && awarded.State.Items.Single(item => item.ItemId == 8474).StackLimit == 9
                 && awarded.RewardItems!.Single().Count == 3, "production reward persistence uses the updated PVF values");
+            var goldPickup = store.PickupMonsterGold(account.Id, character.Id, changed.Resources.Templates[11],
+                changed.Resources.Archive, 3000);
+            Check(goldPickup.Error == 0 && goldPickup.Gained == 2001 && goldPickup.Loaded.State.Money == 2001
+                && NativeGoldLimits.Load(pinned.Resources.Archive).AtLevel(1) == 100000,
+                "gold pickup uses the truncated PVF amount within the native 100-pair block while pinned readers retain the old limit");
         }
         old.Dispose();
         Check(File.Exists(oldPath), "a dungeon lease retains its generation after the original request ends");
@@ -331,24 +409,62 @@ internal static class NativePvfRuntimeSelfTest
             Check(request.Resources.Generation == 1 && request.Resources.Archive.Tokens(dungeon).Count > 0,
                 "concurrent requests read the retained dungeon archive");
         });
-        dungeonSession.LeaveDungeon();
-        Check(!File.Exists(oldPath), "retired snapshots are deleted only after the last dungeon/request reader releases them");
+        holdCleanup = true;
+        try
+        {
+            dungeonSession.LeaveDungeon();
+            using var refreshed = dungeonSession.Acquire();
+            Check(refreshed.Resources.Generation == 2 && File.Exists(refreshed.Resources.Archive.Path)
+                && File.Exists(oldPath) && runtime.DeferredSnapshotCleanupCount == 1,
+                "archive close failure after release leaves the active snapshot intact");
+        }
+        finally { holdCleanup = false; }
         using (var refreshed = dungeonSession.Acquire())
-            Check(refreshed.Resources.Generation == 2, "leaving the dungeon adopts the current PVF generation on the next request");
-        long length = new FileInfo(live).Length; DateTime modified = File.GetLastWriteTimeUtc(live);
+            Check(refreshed.Resources.Generation == 2 && !File.Exists(oldPath),
+                "the next acquisition reclaims the retired snapshot");
+        long length = new FileInfo(live).Length;
+        DateTime modified = File.GetLastWriteTimeUtc(live);
+        DateTime created = File.GetCreationTimeUtc(live);
         // Preserve size and timestamp to ensure the directory/header revision
         // detects real edits instead of relying only on file metadata.
         int rewardAt = source.Tokens(server).Select((token, at) => (token, at))
             .Single(pair => pair.token.Text == "[escalade tutorial reward]").at;
         BinaryPrimitives.WriteUInt32LittleEndian(script.AsSpan(3 + 5 * (rewardAt + 3)), 5);
-        NativePvfFixture.Write(source, update, replacements); File.SetLastWriteTimeUtc(update, modified); File.Move(update, live, true);
-        Check(new FileInfo(live).Length == length, "same-length replacement fixture");
+        NativePvfFixture.Write(source, update, replacements);
+        File.SetCreationTimeUtc(update, created);
+        File.SetLastWriteTimeUtc(update, modified);
+        File.Move(update, live, true);
+        Check(new FileInfo(live).Length == length && File.GetCreationTimeUtc(live) == created
+            && File.GetLastWriteTimeUtc(live) == modified, "replacement preserves size, creation and write timestamps");
+        string racingUpdate = Path.Combine(directory, "racing-update.pvf");
+        File.WriteAllBytes(racingUpdate, [0]);
+        changeSourceAfterParse = () =>
+        {
+            File.Move(live, update);
+            File.Move(racingUpdate, live);
+        };
+        bool rejectedRacingUpdate = false;
+        try { using var unexpected = runtime.Acquire(); }
+        catch (InvalidDataException error)
+        { rejectedRacingUpdate = error.Message.Contains("解析期间再次改变", StringComparison.Ordinal); }
+        Check(changeSourceAfterParse == null && rejectedRacingUpdate,
+            "a different source digest after parsing prevents candidate publication");
+        File.Move(update, live, true);
         using (var third = runtime.Acquire())
         {
             Check(third.Resources.Generation == 3 && third.Resources.TutorialRewards.ForFlag(38).Single().Count == 5,
                 "an edited archive with preserved length and timestamp invalidates all related cached readers");
             Check(third.Resources.Tutorial.StartMaps.SequenceEqual(new[] { 61022 }), "start map is discovered from PVF dungeon/greed/start-area ownership");
         }
+        using var fallback = new NativePvfRuntime(live, forceContentHashForTest: true,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
+        using (var first = fallback.Acquire())
+            Check(first.Resources.TutorialRewards.ForFlag(38).Single().Count == 5,
+                "fallback independently reads the latest resources");
+        long fallbackReads = fallback.ContentHashReadCount;
+        using (var same = fallback.Acquire())
+            Check(!fallback.UsesLocalFileIdentityCache && fallback.ContentHashReadCount == fallbackReads + 1,
+                "fallback proves freshness by hashing every acquisition");
         // Alter a referenced .mob past the directory, preserving both metadata
         // and the entire first 4096 bytes. Header-only revision detection misses
         // this actual in-place edit and incorrectly serves stale game rules.
@@ -376,29 +492,390 @@ internal static class NativePvfRuntimeSelfTest
             Check(header.SequenceEqual(unchangedHeader) && new FileInfo(live).Length == length,
                 "body-only corruption preserves the complete old header and size");
         }
-        Check(SpinWait.SpinUntil(() =>
-        {
-            try { using var stale = runtime.Acquire(); return false; }
-            catch (InvalidDataException) { return true; }
-        }, TimeSpan.FromSeconds(5)), "content edits past the header reject corrupted referenced resources instead of silently serving the old generation");
+        bool rejectedBody = false;
+        try { using var stale = runtime.Acquire(); }
+        catch (InvalidDataException) { rejectedBody = true; }
+        Check(rejectedBody, "the next acquisition rejects a corrupted referenced entry with unchanged size and timestamps");
         using (var write = new FileStream(live, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
         { write.Position = corruptAt; write.WriteByte(originalByte); }
         File.SetLastWriteTimeUtc(live, modified);
-        Check(SpinWait.SpinUntil(() =>
-        {
-            try { using var repairedBody = runtime.Acquire(); return repairedBody.Resources.Generation == 3; }
-            catch (InvalidDataException) { return false; }
-        }, TimeSpan.FromSeconds(5)), "repairing an in-place body edit restores the valid current generation");
-        string invalid = Path.Combine(directory, "invalid.pvf"); File.WriteAllBytes(invalid, [0, 0, 0, 0]); File.Move(invalid, live, true);
-        bool refused = false;
-        try { using var rejected = runtime.Acquire(); }
-        catch (InvalidDataException) { refused = true; }
-        Check(refused, "invalid PVF replacement rejects the request instead of silently using stale configuration");
+        using (var repairedBody = runtime.Acquire())
+            Check(repairedBody.Resources.Generation == 3, "repairing an in-place body edit restores the valid current generation");
+        File.WriteAllBytes(update, [0]); File.Move(update, live, true);
+        RejectCandidate("原生 PVF 数据被截断");
         NativePvfFixture.Write(source, update, replacements); File.Move(update, live, true);
-        using (var repaired = runtime.Acquire()) Check(repaired.Resources.Generation == 4, "a corrected PVF recovers without restarting the runtime");
+        using (var repaired = runtime.Acquire())
+            Check(repaired.Resources.Generation == 3, "byte-identical restoration recovers without a duplicate generation");
+        const string shopRestrictions = "etc/newcashshop_restrict.etc";
+        // All tokens and CRCs are valid. Reject the business date before publication.
+        var restrictionTokens = source.Tokens(shopRestrictions);
+        int restrictionStart = Enumerable.Range(0, restrictionTokens.Count)
+            .First(index => restrictionTokens[index].Text is "[account restrict]" or "[character restrict]"
+                && index + 5 < restrictionTokens.Count && restrictionTokens[index + 5].Type == 2);
+        var invalidDate = NativePvfFixture.ChangeToken(source, shopRestrictions,
+            restrictionTokens[restrictionStart + 5], 13);
+        NativePvfFixture.Write(source, update, new Dictionary<string, byte[]>
+        {
+            [shopRestrictions] = invalidDate
+        });
+        File.Move(update, live, true);
+        bool refusedShop = false;
+        try { using var rejected = runtime.Acquire(); }
+        catch (InvalidDataException error) { refusedShop = error.InnerException is ArgumentOutOfRangeException; }
+        Check(refusedShop, "malformed checkout configuration prevents candidate publication");
+        long parsesBeforeRetry = runtime.ParseAttemptCount;
+        bool refusedAgain = false;
+        try { using var rejected = runtime.Acquire(); }
+        catch (InvalidDataException) { refusedAgain = true; }
+        Check(refusedAgain && runtime.ParseAttemptCount == parsesBeforeRetry,
+            "repeated requests reject identical malformed content without parsing it again");
+        byte[]? utcUnderflow = null;
+        uint[] underflowDate = [1, 1, 1, 0];
+        for (int part = 0; part < underflowDate.Length; part++)
+            utcUnderflow = NativePvfFixture.ChangeToken(source, shopRestrictions,
+                restrictionTokens[restrictionStart + 4 + part], underflowDate[part], utcUnderflow);
+        RejectConfiguration(shopRestrictions, utcUnderflow!, "商城商品");
+        const string questParameters = "n_quest/questparameter.etc";
+        const string characterList = "character/character.lst";
+        const string emoticonList = "chatemoticon/chatemoticon.lst";
+        string characterScript = CharacterTemplates.Load(source)[11].Resource;
+        var characterTokens = source.Tokens(characterScript);
+        int initialAt = NativePvfSections.FindUnique(characterTokens, characterScript, "[initial value]");
+        const string missingCharacterScript = "character/[initial value]";
+        Check(!source.Entries.ContainsKey(missingCharacterScript), "missing script fixture has no matching archive entry");
+        NativePvfFixture.Write(source, update, new Dictionary<string, byte[]>
+        {
+            [characterList] = NativePvfFixture.ChangeToken(source, characterList,
+                source.Tokens(characterList)[1], characterTokens[initialAt].Raw)
+        });
+        File.Move(update, live, true);
+        RejectCandidate(missingCharacterScript);
+        var initialStats = characterTokens.Skip(initialAt + 1)
+            .TakeWhile(token => token.Type != 5 || token.Text?.StartsWith("[growtype ", StringComparison.Ordinal) != true)
+            .ToArray();
+        int hpAt = NativePvfSections.FindUnique(initialStats, characterScript, "[HP MAX]") + 1;
+        int awakeningGrant = Enumerable.Range(initialAt + initialStats.Length + 1,
+                characterTokens.Count - initialAt - initialStats.Length - 2)
+            .First(index => characterTokens[index].Type == 5 && characterTokens[index].Text == "[awakening skill]"
+                && characterTokens[index + 1].Type == 2);
+        var weightTokens = source.Tokens(server);
+        int rarityStart = NativePvfSections.FindUnique(weightTokens, server, "[drop upgrade rarity]");
+        int weightStart = Enumerable.Range(rarityStart + 1, weightTokens.Count - rarityStart - 1)
+            .First(index => index + 4 < weightTokens.Count && weightTokens[index].Type is 6 or 7
+                && Enumerable.Range(index + 1, 4).All(field => weightTokens[field].Type == 2));
+        byte[] oversizedWeights = NativePvfFixture.ChangeToken(source, server, weightTokens[weightStart + 2], int.MaxValue);
+        oversizedWeights = NativePvfFixture.ChangeToken(source, server, weightTokens[weightStart + 4], 1, oversizedWeights);
+        RejectConfiguration(characterList,
+            NativePvfFixture.ChangeToken(source, characterList, source.Tokens(characterList)[0], 256), "256");
+        RejectConfiguration(characterScript,
+            NativePvfFixture.ChangeTokenType(source, characterScript, initialStats[hpAt], 2, 300000000), "[HP MAX]");
+        RejectConfiguration(characterScript,
+            NativePvfFixture.ChangeToken(source, characterScript, characterTokens[awakeningGrant + 1], 256), "[awakening skill]");
+        const byte enhancedSkillId = 210;
+        Check(!old.Resources.Templates[11].Skills.Any(skill => skill.Id == enhancedSkillId),
+            "prerequisite fixture uses a non-starter skill");
+        var enhancedSkill = old.Resources.Skills.Get(11, enhancedSkillId);
+        var jobSkillLists = NativeCharacterInitialData.Index(source, "skill/skilllist.lst");
+        var jobSkills = NativeCharacterInitialData.Index(source, "skill/" + jobSkillLists[11]);
+        int unknownPrerequisite = Enumerable.Range(1, byte.MaxValue).First(id => !jobSkills.ContainsKey(id));
+        RejectConfiguration(enhancedSkill.Resource,
+            NativePvfFixture.ChangeAfter(source, enhancedSkill.Resource, "[pre required skill]", 1, (uint)unknownPrerequisite),
+            $"前置技能 {unknownPrerequisite}");
+        RejectConfiguration(questParameters,
+            NativePvfFixture.AppendNumericSetting(source, questParameters, "[difficulty]", 2, 0), "[difficulty]");
+        RejectConfiguration(goldLimits, NativePvfFixture.ChangeTokenType(source, goldLimits,
+            limitTokens[limitStart + 1], 4, BitConverter.SingleToUInt32Bits(float.NaN)), goldLimitSection);
+        RejectConfiguration(upgradeTable, NativePvfFixture.ChangeTokenType(source, upgradeTable,
+            upgradeTokens[firstUpgradeRate], 4, BitConverter.SingleToUInt32Bits(float.NaN)), upgradeRepairTag);
+        RejectConfiguration(server, oversizedWeights, "权重总和");
+        RejectConfiguration(emoticonList,
+            NativePvfFixture.ChangeToken(source, emoticonList, source.Tokens(emoticonList)[0], 65536), "65536");
+        var startMapTokens = source.Tokens(startMapResource);
+        int monsterAt = NativePvfSections.FindUnique(startMapTokens, startMapResource, "[monster]") + 1;
+        var firstMonster = startMapTokens[monsterAt];
+        var nextMonster = startMapTokens[monsterAt + 10];
+        Check(firstMonster.SourcePath == startMapResource && nextMonster.SourcePath == startMapResource
+            && nextMonster.SourceOffset - firstMonster.SourceOffset == 50,
+            "monster count fixture uses one complete inline record");
+        byte[] originalMap = source.Read(startMapResource);
+        byte[] monsterRow = originalMap[firstMonster.SourceOffset..nextMonster.SourceOffset];
+        byte[] oversizedMap = [..originalMap.AsSpan(0, firstMonster.SourceOffset),
+            ..Enumerable.Repeat(monsterRow, byte.MaxValue + 1).SelectMany(row => row),
+            ..originalMap.AsSpan(nextMonster.SourceOffset)];
+        RejectConfiguration(startMapResource, oversizedMap, "START_MAP monster count limit");
+
+        void RejectConfiguration(string resource, byte[] content, string diagnostic)
+        {
+            NativePvfFixture.Write(source, update, new Dictionary<string, byte[]> { [resource] = content });
+            File.Move(update, live, true);
+            RejectCandidate(resource, diagnostic);
+        }
+
+        void RejectCandidate(string context, string? diagnostic = null)
+        {
+            long before = runtime.ParseAttemptCount;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                string? reason = null;
+                try { using var unexpected = runtime.Acquire(); }
+                catch (InvalidDataException error) { reason = error.Message; }
+                Check(reason != null && reason.Contains(context, StringComparison.OrdinalIgnoreCase)
+                    && (diagnostic == null || reason.Contains(diagnostic, StringComparison.Ordinal))
+                    && runtime.ParseAttemptCount == before + 1,
+                    $"reject and remember the invalid configuration for {context}, reason: {reason ?? "candidate accepted"}");
+            }
+        }
+        NativePvfFixture.Write(source, update, replacements);
+        File.Move(update, live, true);
+        string activeSnapshot;
+        using (var recoveredShop = runtime.Acquire())
+        {
+            Check(recoveredShop.Resources.Generation == 3, "repairing checkout configuration restores the last valid content");
+            activeSnapshot = recoveredShop.Resources.Archive.Path;
+        }
+        holdCleanup = true;
+        try
+        {
+            runtime.Dispose();
+            Check(runtime.DeferredSnapshotCleanupCount == 1 && File.Exists(activeSnapshot),
+                "shutdown retains ownership when its archive has not closed");
+        }
+        finally { holdCleanup = false; }
+        runtime.Dispose();
+        Check(runtime.DeferredSnapshotCleanupCount == 0 && !File.Exists(activeSnapshot),
+            "shutdown retries the archive close and then deletes the snapshot");
         File.Delete(live);
         Console.WriteLine("PASS live PVF generations, real encrypted archive mutation, cache invalidation, old-reader isolation and invalid-update rejection");
+        VerifyNestedIncludes(source, Path.Combine(directory, "nested-includes.pvf"));
+        NativeChannelReadinessSelfTest.Run(source, Path.Combine(directory, "channel-readiness")).GetAwaiter().GetResult();
     }
+
+    private static void VerifySnapshotDirectoryOwnership(NativePvfArchive source, string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string root = Path.Combine(directory, "native85-pvf-runtime");
+        Directory.CreateDirectory(root);
+        string live = Path.Combine(directory, "Script.pvf");
+        NativePvfFixture.Write(source, live, new Dictionary<string, byte[]>());
+
+        string abandonedDirectory = MakeOwnedDirectory(root);
+        string abandonedSnapshot = Path.Combine(abandonedDirectory, "snapshot-" + Guid.NewGuid().ToString("N") + ".pvf");
+        File.WriteAllBytes(abandonedSnapshot, [1, 2, 3]);
+
+        string preservedDirectory = MakeOwnedDirectory(root);
+        string preservedSnapshot = Path.Combine(preservedDirectory, "snapshot-" + Guid.NewGuid().ToString("N") + ".pvf");
+        string unknownFile = Path.Combine(preservedDirectory, "operator-note.txt");
+        File.WriteAllBytes(preservedSnapshot, [4, 5, 6]);
+        File.WriteAllText(unknownFile, "keep");
+        string unownedDirectory = Path.Combine(root, "instance-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(unownedDirectory);
+        string unownedFile = Path.Combine(unownedDirectory, "operator-data.pvf");
+        File.WriteAllBytes(unownedFile, [7, 8, 9]);
+        string legacyFlatSnapshot = Path.Combine(root, "native85-pvf-" + Guid.NewGuid().ToString("N") + ".pvf");
+        File.WriteAllBytes(legacyFlatSnapshot, [10, 11, 12]);
+
+        using var first = new NativePvfRuntime(live, snapshotTempRootForTest: root);
+        using var firstReader = first.Acquire();
+        string firstDirectory = Directory.GetParent(firstReader.Resources.Archive.Path)!.FullName;
+        Check(File.Exists(firstReader.Resources.Archive.Path), "the first runtime owns its active snapshot");
+        if (OperatingSystem.IsWindows())
+        {
+            Check(!File.Exists(abandonedSnapshot) && !Directory.Exists(abandonedDirectory),
+                "a later runtime reclaims only a stale instance with a valid released owner lock");
+            Check(!File.Exists(preservedSnapshot) && File.Exists(unknownFile) && Directory.Exists(preservedDirectory),
+                "an abandoned owner loses only its named snapshot while unknown data remains");
+            Check(File.Exists(unownedFile), "a directory without a valid ownership record is untouched");
+        }
+        Check(File.Exists(legacyFlatSnapshot), "legacy flat temporary snapshots are never swept");
+
+        using var second = new NativePvfRuntime(live, snapshotTempRootForTest: root);
+        using var secondReader = second.Acquire();
+        string secondSnapshot = secondReader.Resources.Archive.Path;
+        string secondDirectory = Directory.GetParent(secondSnapshot)!.FullName;
+        if (OperatingSystem.IsWindows())
+            Check(File.Exists(firstReader.Resources.Archive.Path), "a concurrent runtime does not reclaim a live owner's snapshot");
+
+        second.Dispose();
+        Check(File.Exists(secondSnapshot), "disposing a runtime keeps its snapshot until the last reader releases it");
+        secondReader.Dispose();
+        if (OperatingSystem.IsWindows())
+            Check(!Directory.Exists(secondDirectory), "the last reader releases the owned temporary directory");
+
+        first.Dispose();
+        Check(File.Exists(firstReader.Resources.Archive.Path), "the first live reader pins its snapshot beyond runtime disposal");
+        firstReader.Dispose();
+        if (OperatingSystem.IsWindows())
+            Check(!Directory.Exists(firstDirectory), "the final reader releases the remaining owned directory");
+        Check(File.Exists(unknownFile) && File.Exists(unownedFile) && File.Exists(legacyFlatSnapshot),
+            "owned cleanup preserves unknown, unowned and legacy flat files");
+
+        if (OperatingSystem.IsWindows())
+        {
+            string contendedRoot = Path.Combine(directory, "contended-root");
+            Directory.CreateDirectory(contendedRoot);
+            string pendingDirectory = MakeOwnedDirectory(contendedRoot);
+            string pendingSnapshot = Path.Combine(pendingDirectory, "snapshot-" + Guid.NewGuid().ToString("N") + ".pvf");
+            File.WriteAllBytes(pendingSnapshot, [13, 14, 15]);
+            string firstInstanceDirectory;
+            using (var sweepLock = new FileStream(Path.Combine(contendedRoot, ".sweep.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None))
+            using (var busy = new NativePvfRuntime(live, snapshotTempRootForTest: contendedRoot))
+            {
+                using var lease = busy.Acquire();
+                firstInstanceDirectory = Directory.GetParent(lease.Resources.Archive.Path)!.FullName;
+                Check(File.Exists(pendingSnapshot), "a concurrent startup skips orphan sweeping without failing acquisition");
+                busy.Dispose(); lease.Dispose();
+            }
+            using (var retry = new NativePvfRuntime(live, snapshotTempRootForTest: contendedRoot))
+            using (var lease = retry.Acquire())
+                Check(!File.Exists(pendingSnapshot) && !Directory.Exists(pendingDirectory)
+                    && !Directory.Exists(firstInstanceDirectory),
+                    "the next exclusive sweeper reclaims the abandoned instance and deferred cleanup");
+
+            int archiveCloseCount = 0;
+            using var blocked = new NativePvfRuntime(live, closeResourcesForTest: resources =>
+            {
+                archiveCloseCount++;
+                resources.Dispose();
+            }, snapshotTempRootForTest: contendedRoot);
+            string blockedSnapshot;
+            using (var lease = blocked.Acquire()) blockedSnapshot = lease.Resources.Archive.Path;
+            string blockedDirectory = Directory.GetParent(blockedSnapshot)!.FullName;
+            using (var blocker = new FileStream(blockedSnapshot, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                blocked.Dispose();
+                Check(archiveCloseCount == 1 && File.Exists(blockedSnapshot)
+                    && blocked.DeferredSnapshotCleanupCount == 1,
+                    "a deletion failure queues only the file after closing its archive");
+                using var releasedOwner = new FileStream(Path.Combine(blockedDirectory, "owner.lock"), FileMode.Open,
+                    FileAccess.ReadWrite, FileShare.None);
+            }
+            using (var retry = new NativePvfRuntime(live, snapshotTempRootForTest: contendedRoot))
+            using (var lease = retry.Acquire())
+                Check(!Directory.Exists(blockedDirectory) && archiveCloseCount == 1,
+                    "the next sweep removes a deferred file after shutdown released its ownership lock");
+            blocked.Dispose();
+            Check(blocked.DeferredSnapshotCleanupCount == 0 && archiveCloseCount == 1,
+                "retrying cleanup recognizes the removed directory without closing the archive again");
+            Console.WriteLine("PASS PVF archive closure and blocked snapshot deletion are cleaned independently");
+        }
+        Console.WriteLine("PASS owned PVF snapshot directories reclaim stale files without deleting active, unknown or legacy files");
+
+        static string MakeOwnedDirectory(string root)
+        {
+            Guid owner = Guid.NewGuid();
+            string owned = Path.Combine(root, "instance-" + owner.ToString("N"));
+            Directory.CreateDirectory(owned);
+            byte[] marker = [.. "Native85PVFSnapshot/1\n"u8,
+                .. Encoding.ASCII.GetBytes(owner.ToString("N"))];
+            File.WriteAllBytes(Path.Combine(owned, "owner.lock"), marker);
+            return owned;
+        }
+    }
+
+    private static void VerifyNestedIncludes(NativePvfArchive source, string path)
+    {
+        const string root = "equipment/character/swordman/avatar/face/601570061.equ";
+        const string middle = "equipment/character/swordman.lay";
+        const string leaf = "equipment/character/fighter/weapon/boxglove/bglove_aprrentice.equ";
+        byte[] middlePath = Encoding.ASCII.GetBytes(middle.Replace('/', '\\'));
+        byte[] leafPath = Encoding.ASCII.GetBytes(leaf + "\0unused suffix");
+        string maximumText = new string('a', 1021) + "\u53F0";
+        byte[] longText = Encoding.GetEncoding(950).GetBytes(maximumText + "suffix");
+        using var table = new MemoryStream();
+        using (var writer = new BinaryWriter(table, Encoding.ASCII, leaveOpen: true))
+        {
+            const int shiftedOrigin = 4 * sizeof(int) + 7;
+            writer.Write(3);
+            writer.Write(shiftedOrigin);
+            writer.Write(shiftedOrigin + middlePath.Length);
+            writer.Write(shiftedOrigin + middlePath.Length + leafPath.Length);
+            writer.Write(shiftedOrigin + middlePath.Length + leafPath.Length + longText.Length);
+            writer.Write(middlePath);
+            writer.Write(leafPath);
+            writer.Write(longText);
+            writer.Write("PAD"u8);
+        }
+        byte[] stringTable = table.ToArray();
+        NativePvfFixture.Write(source, path, new Dictionary<string, byte[]>
+        {
+            ["stringtable.bin"] = stringTable,
+            [root] = Script(hasHeader: true, writer =>
+            {
+                Number(writer, 11);
+                Include(writer, 0);
+                Number(writer, 12);
+                Include(writer, 0);
+                Number(writer, 13);
+            }),
+            [middle] = Script(hasHeader: false, writer =>
+            {
+                Number(writer, 21);
+                Include(writer, 1);
+                Number(writer, 22);
+            }),
+            [leaf] = Script(hasHeader: true, writer => Number(writer, 31))
+        });
+
+        using var archive = new NativePvfArchive(path);
+        Check(archive.String(0) == middle.Replace('/', '\\') && archive.String(1) == leaf
+            && archive.StringBytes(0).SequenceEqual(middlePath) && archive.StringBytes(1).SequenceEqual(leafPath),
+            "text reads stop at the first NUL while raw reads preserve the full record after it");
+        Check(archive.String(2) == maximumText && archive.StringBytes(2).SequenceEqual(longText),
+            "compiled text limits source bytes before CP950 decoding and raw reads keep the complete entry");
+        Console.WriteLine("PASS compiled string text uses the native byte limit and first NUL without truncating raw reads");
+        (int Value, string? Resource, int Offset)[] expected =
+        [
+            (11, root, 2), (21, middle, 0), (31, leaf, 2), (22, middle, 11),
+            (12, root, 13), (21, middle, 0), (31, leaf, 2), (22, middle, 11), (13, root, 24)
+        ];
+        foreach (string resource in new[] { root.Replace('/', '\\'), root })
+            Check(archive.Tokens(resource).Select(token => (token.Integer, token.SourcePath, token.SourceOffset)).SequenceEqual(expected),
+                "nested and repeated includes keep token order and source offsets when read cold or from cache");
+        Console.WriteLine("PASS nested compiled includes preserve order, source offsets and cache reuse");
+
+        string incomplete = Path.ChangeExtension(path, ".truncated.pvf");
+        NativePvfFixture.Write(source, incomplete, new Dictionary<string, byte[]>
+        {
+            ["stringtable.bin"] = stringTable[..^5]
+        });
+        using (var truncated = new NativePvfArchive(incomplete))
+        {
+            bool rejected = false;
+            try { _ = truncated.String(0); }
+            catch (InvalidDataException error)
+            {
+                rejected = error.Message.Contains("stringtable.bin", StringComparison.Ordinal)
+                    && error.Message.Contains("索引 2", StringComparison.Ordinal);
+            }
+            Check(rejected, "the first read rejects a truncated later string and identifies its entry");
+        }
+        Console.WriteLine("PASS compiled string table handles a shifted offset origin and rejects truncated data");
+
+        static byte[] Script(bool hasHeader, Action<BinaryWriter> write)
+        {
+            using var bytes = new MemoryStream();
+            using var writer = new BinaryWriter(bytes);
+            if (hasHeader) { writer.Write((byte)0xB0); writer.Write((byte)0xD0); }
+            write(writer);
+            writer.Write((byte)0);
+            return bytes.ToArray();
+        }
+
+        static void Number(BinaryWriter writer, int value)
+        {
+            writer.Write((byte)2);
+            writer.Write(value);
+        }
+
+        static void Include(BinaryWriter writer, uint index)
+        {
+            writer.Write((byte)11);
+            writer.Write((byte)7);
+            writer.Write(index);
+        }
+    }
+
     private static void Check(bool value, string operation)
     { if (!value) throw new InvalidDataException("Live PVF selftest failed: " + operation); }
 }

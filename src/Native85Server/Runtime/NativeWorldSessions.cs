@@ -13,13 +13,14 @@ internal sealed class NativeWorldSessions
         ChannelWriter<NativeDungeonPublication> Queue);
     private readonly ConcurrentDictionary<int, Binding> _accounts = new();
     internal sealed class Selection(NativeWorldSessions owner, Guid session, int serverGroup, int channelId,
-        bool isPvp, ChannelWriter<NativeDungeonPublication> queue) : IDisposable
+        bool initialIsPvp, ChannelWriter<NativeDungeonPublication> queue) : IDisposable
     {
         private int _account; private Binding? _binding;
+        private bool _isPvp = initialIsPvp;
         internal bool TrySelect(int accountId, int characterId, int village, int area)
         {
             if (_binding != null || accountId <= 0 || characterId <= 0) return false;
-            var binding = new Binding(session, characterId, serverGroup, channelId, village, area, false, isPvp, false, queue);
+            var binding = new Binding(session, characterId, serverGroup, channelId, village, area, false, _isPvp, false, queue);
             if (!owner._accounts.TryAdd(accountId, binding)) return false;
             _account = accountId; _binding = binding; return true;
         }
@@ -27,6 +28,14 @@ internal sealed class NativeWorldSessions
         {
             if (_binding is not { } binding) return;
             var updated = binding with { Village = village, Area = area, InDungeon = inDungeon, GateArea = gateArea };
+            if (owner._accounts.TryUpdate(_account, updated, binding)) _binding = updated;
+        }
+        internal void UpdateChannelType(bool isPvp)
+        {
+            if (_isPvp == isPvp) return;
+            _isPvp = isPvp;
+            if (_binding is not { } binding) return;
+            var updated = binding with { IsPvp = isPvp };
             if (owner._accounts.TryUpdate(_account, updated, binding)) _binding = updated;
         }
         internal void Clear()
@@ -39,6 +48,12 @@ internal sealed class NativeWorldSessions
     }
     internal Selection ForConnection(Guid session, int serverGroup, int channelId, bool isPvp,
         ChannelWriter<NativeDungeonPublication> queue) => new(this, session, serverGroup, channelId, isPvp, queue);
+
+    internal void PublishMail(int accountId, int characterId)
+    {
+        if (_accounts.TryGetValue(accountId, out var binding) && binding.CharacterId == characterId)
+            binding.Queue.TryWrite(new NativeMailPublication(characterId));
+    }
 
     internal void PublishVisibleValues(int accountId, int characterId, byte[] body)
     {

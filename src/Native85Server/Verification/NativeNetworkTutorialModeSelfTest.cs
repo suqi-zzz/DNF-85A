@@ -14,7 +14,8 @@ internal static class NativeNetworkTutorialModeSelfTest
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         using var log = new StringWriter();
-        await using var host = new ServerHost(archive, directory, log);
+        await using var host = new ServerHost(archive, directory, log,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
 
         foreach (byte job in new byte[] { 9, 10 })
         {

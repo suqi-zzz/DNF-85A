@@ -13,6 +13,12 @@ internal static class NativeDungeonRecoverySelfTest
         IReadOnlyDictionary<byte, CharacterTemplate> Templates);
     private sealed class FixedTime(long value) : TimeProvider
     { public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeMilliseconds(value); }
+    private sealed record SeparateRun(TutorialRun Completed, Guid InstanceId) : INativeDungeonRun
+    {
+        public TutorialScene Scene => Completed.Scene;
+        public NativeDungeonClock Clock => Completed.Clock;
+        public bool ClearNotificationSent => Completed.ClearNotificationSent;
+    }
 
     internal static void Run(NativePvfArchive source, TutorialRun completed, string directory, CharacterTemplate template)
     {
@@ -38,12 +44,12 @@ internal static class NativeDungeonRecoverySelfTest
             return new(path, store, account, store.LoadCharacter(account.Id, character.Id, template, archive),
                 new Dictionary<byte, CharacterTemplate> { [template.Job] = template });
         }
-        NativeDungeonClearPrepared Prepare(Fixture fixture, NativePvfArchive archive, long at)
+        NativeDungeonClearPrepared Prepare(Fixture fixture, NativePvfArchive archive, long at, INativeDungeonRun? run = null)
         {
             uint[] components = new uint[21];
             NativeDungeonMemberPreparation?[] members = [new(fixture.Account.Id, fixture.Owner.Character.Id, new(0, 0, 0, components),
                 new(26, boots), null, new(7, potion), 0, 100, 1, new(false, false), false), null, null, null];
-            return fixture.Store.PrepareDungeonClear(completed, result, archive, fixture.Templates, members, at);
+            return fixture.Store.PrepareDungeonClear(run ?? completed, result, archive, fixture.Templates, members, at);
         }
         LoadedCharacter Reload(Fixture fixture, NativePvfArchive archive) => fixture.Store.LoadCharacter(fixture.Account.Id, fixture.Owner.Character.Id, template, archive);
         NativeDungeonCardCommit Advance(Fixture fixture, NativePvfArchive archive, NativeDungeonCardOperation operation, long at, NativeCardSelectRequest? selection = null) =>
@@ -79,8 +85,10 @@ internal static class NativeDungeonRecoverySelfTest
                     && report.RootElement.GetProperty("errors").GetArrayLength() == 0,
                     "a separate process catches up the original30/30/4-second timers and commits the pending ordinary reward");
                 string backup = report.RootElement.GetProperty("backup").GetString()!;
-                Check(File.Exists(backup) && Scalar(backup, "SELECT settled FROM native_dungeon_rounds") == 0,
-                    "the recovery command creates a consistent pre-write native database backup");
+                Check(File.Exists(backup) && Scalar(backup, "SELECT settled FROM native_dungeon_rounds") == 0
+                    && SqliteIntegrityOk(backup)
+                    && Directory.GetFiles(Path.GetDirectoryName(backup)!, "*.partial").Length == 0,
+                    "the recovery command publishes only a complete validated pre-write database backup without staging files");
             }
             var settled = new LocalStore(main.Path);
             Check(settled.PendingDungeonRounds(main.Account.Id, main.Owner.Character.Id).Count == 0
@@ -94,6 +102,95 @@ internal static class NativeDungeonRecoverySelfTest
                 && Reload(main, selected).State.Money == 1026,
                 "a second process invocation detects no pending work without another backup, schema initialization or payout");
         }
+
+        CheckBackupFailurePreservesFiles(Path.Combine(directory, "BackupFailure"));
+        CheckBackupIncludesWal(Path.Combine(directory, "BackupWal"));
+
+        var scoped = Create("BackupScope", source);
+        Prepare(scoped, source, old);
+        var firstBackup = LocalStore.BackupBeforeDungeonRecovery(scoped.Path);
+        var laterRun = new SeparateRun(completed, Guid.NewGuid());
+        var otherStore = new LocalStore(scoped.Path);
+        Prepare(scoped with { Store = otherStore }, source, old, laterRun);
+        string scopedRunId = completed.InstanceId.ToString("N");
+        byte[] binaryRunId = System.Text.Encoding.UTF8.GetBytes(scopedRunId);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = scoped.Path }.ToString()))
+        {
+            db.Open();
+            using var clone = db.CreateCommand();
+            clone.CommandText = """
+                INSERT INTO native_dungeon_rounds(run_id,dungeon_id,pvf_hash,preparation_hash,revision,format,document,settled,created_utc)
+                SELECT CAST(run_id AS BLOB),dungeon_id,pvf_hash,preparation_hash,revision,format,document,settled,created_utc
+                  FROM native_dungeon_rounds WHERE run_id=$run
+                """;
+            clone.Parameters.AddWithValue("$run", scopedRunId);
+            Check(clone.ExecuteNonQuery() == 1, "add the same identifier bytes with a distinct SQLite BLOB key after backup");
+        }
+        var scopedRecovery = new NativeDungeonRecovery(scoped.Store, new FixedTime(now));
+        var firstPass = scopedRecovery.RecoverDue(includedRoundVersions: firstBackup.PendingRoundVersions);
+        Check(firstBackup.Pending == 1 && firstPass.Failures.Count == 0
+            && firstPass.Rounds.Single() is { Settled: true } first && first.RunId == completed.InstanceId
+            && scoped.Store.PendingDungeonRounds().Single().RunId == laterRun.InstanceId
+            && Reload(scoped, source).State.Money == 1026,
+            "maintenance recovery leaves later unbacked records outside the scope, including an identical BLOB identity");
+        var laterBackup = LocalStore.BackupBeforeDungeonRecovery(scoped.Path);
+        var laterPass = scopedRecovery.RecoverDue(includedRoundVersions: laterBackup.PendingRoundVersions);
+        Check(laterBackup.Pending == 2 && laterPass.Failures.Single() is { RunId: var scopedFailedRun, Error: var scopedFailureText }
+            && scopedFailedRun == Guid.Empty && scopedFailureText.Contains($"BLOB:{Convert.ToHexString(binaryRunId)}", StringComparison.Ordinal)
+            && scopedFailureText.Contains("run_id", StringComparison.Ordinal)
+            && laterPass.Rounds.Single() is { Settled: true } later && later.RunId == laterRun.InstanceId
+            && Reload(scoped, source).State.Money == 1052
+            && Scalar(scoped.Path, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE settled=0 AND typeof(run_id)='blob'") == 1,
+            "the next backup includes both records so the valid sibling settles and the malformed key is preserved and reported");
+
+        var changed = Create("BackupChanged", source);
+        var changedRun = Prepare(changed, source, old);
+        var originalBackup = LocalStore.BackupBeforeDungeonRecovery(changed.Path);
+        var originalSnapshot = changed.Store.ScanPendingDungeonRounds(includedRoundVersions: originalBackup.PendingRoundVersions).Rounds.Single();
+        Check(originalSnapshot.BackupVersion != null && originalSnapshot.Revision == changedRun.Stored.Revision,
+            "the backup qualifies the initial isolated round for maintenance");
+        var competingStore = new LocalStore(changed.Path);
+        var newer = competingStore.AdvanceDungeonCards(completed.InstanceId, source, changed.Templates,
+            NativeDungeonCardOperation.Rights, changed.Account.Id, changed.Owner.Character.Id, old);
+        Check(newer.Stored.Revision == originalSnapshot.Revision + 1 && newer.Stored.Document.Cards.Phase == 4,
+            "another connection commits changes to the same backed-up ID");
+        var changedRecovery = new NativeDungeonRecovery(changed.Store, new FixedTime(now));
+        var rejectedRecovery = changedRecovery.RecoverDue(includedRoundVersions: originalBackup.PendingRoundVersions);
+        Check(rejectedRecovery.Rounds.Count == 0 && rejectedRecovery.Failures.Single().RunId == completed.InstanceId
+            && rejectedRecovery.Failures.Single().Error.Contains("备份后变更", StringComparison.Ordinal)
+            && InvalidRejected(() => changed.Store.AdvanceDungeonCards(completed.InstanceId, source, changed.Templates,
+                NativeDungeonCardOperation.Timeout, 0, 0, now, expectedVersion: originalSnapshot.BackupVersion))
+            && changed.Store.LoadDungeonRound(completed.InstanceId, source) is { Settled: false } retained
+            && retained.Revision == newer.Stored.Revision && retained.Document.Cards.Phase == 4
+            && Reload(changed, source).State.Money == 1000
+            && Scalar(changed.Path, "SELECT COUNT(*) FROM native_dungeon_reward_receipts") == 0,
+            "the original backup refuses the newer version in both the scan and the writer transaction without changing it");
+
+        var newerBackup = LocalStore.BackupBeforeDungeonRecovery(changed.Path);
+        var newerSnapshot = changed.Store.ScanPendingDungeonRounds(includedRoundVersions: newerBackup.PendingRoundVersions).Rounds.Single();
+        var transition = changed.Store.AdvanceDungeonCards(completed.InstanceId, source, changed.Templates,
+            NativeDungeonCardOperation.Timeout, 0, 0, now, expectedVersion: newerSnapshot.BackupVersion);
+        Check(transition.Stored.BackupVersion != null && transition.Stored.BackupVersion != newerSnapshot.BackupVersion
+            && transition.Stored.Document.Cards.Phase == 5 && transition.Stored.Revision == newer.Stored.Revision + 1,
+            "a maintenance writer returns the version created by its own committed transition");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = changed.Path }.ToString()))
+        {
+            db.Open();
+            using var update = db.CreateCommand();
+            update.CommandText = "UPDATE native_dungeon_rounds SET document=document || ' ' WHERE run_id=$run";
+            update.Parameters.AddWithValue("$run", scopedRunId);
+            Check(update.ExecuteNonQuery() == 1, "change the persisted document between maintenance writes without changing its revision");
+        }
+        Check(InvalidRejected(() => changed.Store.PayDungeonClear(completed.InstanceId, source, changed.Templates, transition.Stored.BackupVersion))
+            && Reload(changed, source).State.Money == 1000
+            && Scalar(changed.Path, "SELECT COUNT(*) FROM native_dungeon_reward_receipts") == 0,
+            "the payout transaction refuses a competing document version even when the revision is unchanged");
+        var retryBackup = LocalStore.BackupBeforeDungeonRecovery(changed.Path);
+        var retryRecovery = changedRecovery.RecoverDue(includedRoundVersions: retryBackup.PendingRoundVersions);
+        Check(retryRecovery.Failures.Count == 0 && retryRecovery.Rounds.Single() is { Settled: true, Transitions: 0 }
+            && Reload(changed, source).State.Money == 1026
+            && Scalar(changed.Path, "SELECT COUNT(*) FROM native_dungeon_reward_receipts") == 1,
+            "a fresh backup captures the latest version and the original round settles exactly once");
 
         var future = Create("Future", source); var waiting = Prepare(future, source, now + 86400000);
         var notDue = new NativeDungeonRecovery(new LocalStore(future.Path), new FixedTime(now)).RecoverDue();
@@ -109,6 +206,137 @@ internal static class NativeDungeonRecoverySelfTest
             && Reload(partial, source).State.Money == 933 && Reload(partial, source).State.Items.Single(item => item.ItemId == 8474).Count == 2,
             "recovery preserves a committed paid selection/debit, fills only the missing normal row and pays both original pairs once");
 
+        // A malformed pending document must remain intact and be reported by
+        // its durable run_id, while a valid sibling in the same scan still
+        // advances and settles. This guards the maintenance boundary where a
+        // single JsonException used to escape the row loop and block all work.
+        var mixed = Create("Mixed", source);
+        var mixedPrepared = Prepare(mixed, source, old);
+        string mixedRun = completed.InstanceId.ToString("N");
+        var corruptRun = Guid.NewGuid();
+        var missingDeadline = Guid.NewGuid();
+        var malformedStatusRun = Guid.NewGuid();
+        const string invalidRun = "invalid-run-id";
+        (Guid RunId, string Table, string Field, object Value)[] badNumbers =
+        [
+            (Guid.NewGuid(), "native_dungeon_rounds", "dungeon_id", "invalid dungeon"),
+            (Guid.NewGuid(), "native_dungeon_rounds", "revision", 0.5),
+            (Guid.NewGuid(), "native_dungeon_rounds", "revision", long.MaxValue),
+            (Guid.NewGuid(), "native_dungeon_round_members", "seat", 0.5),
+            (malformedStatusRun, "native_dungeon_rounds", "settled", 0.5)
+        ];
+        (Guid RunId, string Field)[] binaryFields =
+        [
+            (Guid.NewGuid(), "pvf_hash"),
+            (Guid.NewGuid(), "format"),
+            (Guid.NewGuid(), "document")
+        ];
+        var originalText = new Dictionary<Guid, string>();
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = mixed.Path }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = """
+                INSERT INTO native_dungeon_rounds(run_id,dungeon_id,pvf_hash,preparation_hash,revision,format,document,settled,created_utc)
+                SELECT $clone,dungeon_id,pvf_hash,preparation_hash,revision,format,$document,settled,created_utc-1
+                  FROM native_dungeon_rounds WHERE run_id=$source;
+                INSERT INTO native_dungeon_round_members(run_id,seat,character_id,account_id)
+                SELECT $clone,seat,character_id,account_id FROM native_dungeon_round_members WHERE run_id=$source;
+                """;
+            command.Parameters.AddWithValue("$source", mixedRun);
+            var clone = command.Parameters.Add("$clone", SqliteType.Text);
+            var document = command.Parameters.Add("$document", SqliteType.Text);
+            foreach (var (id, content) in new[] { (corruptRun.ToString("N"), "{"),
+                (missingDeadline.ToString("N"), """{"Cards":{"Phase":2,"StageDeadlineMilliseconds":null}}"""),
+                (invalidRun, "{}") })
+            {
+                clone.Value = id;
+                document.Value = content;
+                command.ExecuteNonQuery();
+            }
+            foreach (var bad in badNumbers)
+            {
+                clone.Value = bad.RunId.ToString("N");
+                document.Value = JsonSerializer.Serialize(mixedPrepared.Stored.Document with { RunId = bad.RunId });
+                command.ExecuteNonQuery();
+                using var damage = db.CreateCommand();
+                if (bad.Field == "settled")
+                {
+                    damage.CommandText = "PRAGMA ignore_check_constraints=ON";
+                    damage.ExecuteNonQuery();
+                }
+                damage.CommandText = $"UPDATE {bad.Table} SET {bad.Field}=$value WHERE run_id=$run";
+                damage.Parameters.AddWithValue("$value", bad.Value);
+                damage.Parameters.AddWithValue("$run", clone.Value);
+                Check(damage.ExecuteNonQuery() == 1, "set one damaged numeric field on the isolated settlement sibling");
+                if (bad.Field == "settled")
+                {
+                    damage.CommandText = "PRAGMA ignore_check_constraints=OFF";
+                    damage.ExecuteNonQuery();
+                }
+            }
+            foreach (var bad in binaryFields)
+            {
+                clone.Value = bad.RunId.ToString("N");
+                document.Value = JsonSerializer.Serialize(mixedPrepared.Stored.Document with { RunId = bad.RunId });
+                Check(command.ExecuteNonQuery() == 2, $"clone a valid round and membership for {bad.Field}");
+                using var damage = db.CreateCommand();
+                damage.Parameters.AddWithValue("$run", clone.Value);
+                damage.CommandText = $"SELECT {bad.Field} FROM native_dungeon_rounds WHERE run_id=$run";
+                originalText.Add(bad.RunId, (string)damage.ExecuteScalar()!);
+                damage.CommandText = $"UPDATE native_dungeon_rounds SET {bad.Field}=CAST({bad.Field} AS BLOB) WHERE run_id=$run";
+                Check(damage.ExecuteNonQuery() == 1, $"store {bad.Field} bytes using SQLite BLOB type");
+            }
+        }
+        foreach (var bad in badNumbers)
+            Check(InvalidRejected(() => mixed.Store.LoadDungeonRound(bad.RunId, source)),
+                $"direct settlement load rejects a damaged {bad.Field}");
+        foreach (var bad in binaryFields)
+            Check(InvalidRejected(() => mixed.Store.LoadDungeonRound(bad.RunId, source)),
+                $"direct settlement load rejects a BLOB {bad.Field}");
+        var mixedRecovery = new NativeDungeonRecovery(new LocalStore(mixed.Path), new FixedTime(now)).RecoverDue();
+        Check(mixedRecovery.Rounds.Count == 1 && mixedRecovery.Rounds[0].Settled,
+            $"the healthy round settles alongside invalid records (rounds: {JsonSerializer.Serialize(mixedRecovery.Rounds.Select(round => new { round.RunId, round.Phase, round.Settled, round.NextDeadlineMilliseconds }))}; "
+            + $"failures: {string.Join(" | ", mixedRecovery.Failures.Select(failure => $"{failure.RunId:N} {failure.Error}"))})");
+        Check(mixedRecovery.Failures.Count == 3 + badNumbers.Length + binaryFields.Length
+            && binaryFields.All(field => mixedRecovery.Failures.Any(failure =>
+                failure.RunId == field.RunId && failure.Error.Contains(field.Field, StringComparison.Ordinal)))
+            && mixedRecovery.Failures.Any(failure => failure.RunId == corruptRun)
+            && mixedRecovery.Failures.Any(failure => failure.RunId == missingDeadline
+                && failure.Error.Contains("StageDeadlineMilliseconds", StringComparison.Ordinal))
+            && mixedRecovery.Failures.Any(failure => failure.Error.Contains(invalidRun, StringComparison.Ordinal))
+            && badNumbers.All(bad => mixedRecovery.Failures.Any(failure => failure.RunId == bad.RunId
+                && failure.Error.Contains(bad.Field, StringComparison.Ordinal)))
+            && mixedRecovery.Rounds.Single() is { Settled: true } good && good.RunId == completed.InstanceId
+            && Reload(mixed, source).State.Money == 1026
+            && Scalar(mixed.Path, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE settled=0 AND revision=0") == 5 + binaryFields.Length
+            && Scalar(mixed.Path, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE settled=0 AND document='{'") == 1,
+            "malformed pending rows remain intact and identifiable while the valid sibling settles once");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = mixed.Path }.ToString()))
+        {
+            db.Open();
+            foreach (var bad in badNumbers)
+            {
+                using var check = db.CreateCommand();
+                check.CommandText = $"SELECT {bad.Field} FROM {bad.Table} WHERE run_id=$run";
+                check.Parameters.AddWithValue("$run", bad.RunId.ToString("N"));
+                Check(Equals(check.ExecuteScalar(), bad.Value), $"recovery preserves the raw damaged {bad.Field}");
+            }
+            foreach (var bad in binaryFields)
+            {
+                using var check = db.CreateCommand();
+                check.Parameters.AddWithValue("$run", bad.RunId.ToString("N"));
+                check.CommandText = $"SELECT {bad.Field} FROM native_dungeon_rounds WHERE run_id=$run";
+                string expected = originalText[bad.RunId];
+                Check(check.ExecuteScalar() is byte[] savedBytes && savedBytes.SequenceEqual(System.Text.Encoding.UTF8.GetBytes(expected)),
+                    $"recovery preserves every byte and the SQLite type of {bad.Field}");
+                check.CommandText = $"UPDATE native_dungeon_rounds SET {bad.Field}=$text WHERE run_id=$run";
+                check.Parameters.AddWithValue("$text", expected);
+                Check(check.ExecuteNonQuery() == 1
+                    && mixed.Store.LoadDungeonRound(bad.RunId, source) is { Revision: 0, Settled: false } restored
+                    && restored.Document.RunId == bad.RunId, $"restoring {bad.Field} as TEXT restores the original load");
+            }
+        }
+
         var finalPhase = Create("FinalPhase", source); Prepare(finalPhase, source, old);
         Advance(finalPhase, source, NativeDungeonCardOperation.Rights, old);
         Advance(finalPhase, source, NativeDungeonCardOperation.Select, old + 1, new(0, 0));
@@ -116,6 +344,30 @@ internal static class NativeDungeonRecoverySelfTest
         var payPending = new NativeDungeonRecovery(new LocalStore(finalPhase.Path), new FixedTime(now)).RecoverDue();
         Check(payPending.Rounds.Single() is { Phase: 5, Settled: true, Transitions: 0 } && Reload(finalPhase, source).State.Money == 933,
             "a stop between committed phase5 and payout resumes its receipt transaction without repeating selection or fees");
+        var statusRecovery = new NativeDungeonRecovery(new LocalStore(finalPhase.Path), new FixedTime(now));
+        var statusOnlyBackup = LocalStore.BackupBeforeDungeonRecovery(finalPhase.Path);
+        Check(statusOnlyBackup.Pending == 0 && statusOnlyBackup.Path == null && statusRecovery.RecoverDue().Rounds.Count == 0,
+            "the backup and scan both skip a finalized settlement status");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = finalPhase.Path }.ToString()))
+        {
+            db.Open();
+            using var damage = db.CreateCommand();
+            damage.CommandText = """
+                PRAGMA ignore_check_constraints=ON;
+                UPDATE native_dungeon_rounds SET settled=0.5;
+                PRAGMA ignore_check_constraints=OFF;
+                """;
+            damage.ExecuteNonQuery();
+        }
+        InvalidDataException? backupRefusal = null;
+        try { _ = LocalStore.BackupBeforeDungeonRecovery(finalPhase.Path); }
+        catch (InvalidDataException failure) { backupRefusal = failure; }
+        string backupDirectory = Path.Combine(Path.GetDirectoryName(finalPhase.Path)!, "Backups");
+        Check(backupRefusal?.Message.Contains(completed.InstanceId.ToString("N"), StringComparison.Ordinal) == true
+            && backupRefusal.Message.Contains("settled", StringComparison.Ordinal)
+            && Directory.Exists(backupDirectory) && Directory.GetFiles(backupDirectory).Length == 0
+            && Scalar(finalPhase.Path, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE typeof(settled)='real' AND settled=0.5") == 1,
+            "strict backup integrity reports a malformed settled status even when no valid pending rows exist");
 
         var missing = Create("Missing", source); Prepare(missing, source, old);
         string archived = Path.GetFullPath(Path.Combine(missing.Store.PvfHistoryDirectory, source.ContentHash + ".pvf"));
@@ -166,6 +418,72 @@ internal static class NativeDungeonRecoverySelfTest
     {
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadOnly }.ToString()); db.Open();
         using var command = db.CreateCommand(); command.CommandText = sql; return Convert.ToInt64(command.ExecuteScalar());
+    }
+    private static bool SqliteIntegrityOk(string path)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        db.Open(); using var command = db.CreateCommand(); command.CommandText = "PRAGMA integrity_check";
+        using var rows = command.ExecuteReader();
+        return rows.Read() && rows.GetString(0) == "ok" && !rows.Read();
+    }
+
+    private static void CheckBackupIncludesWal(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string database = Path.Combine(directory, "native85.db");
+        using var writer = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = database, Pooling = false }.ToString());
+        writer.Open();
+        using var command = writer.CreateCommand();
+        command.CommandText = "PRAGMA journal_mode=WAL";
+        Check(Equals(command.ExecuteScalar(), "wal"), "enable local WAL backup fixture");
+        command.CommandText = """
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE native_metadata(id INTEGER PRIMARY KEY,baseline TEXT NOT NULL);
+            INSERT INTO native_metadata VALUES(1,'native85-local-v1');
+            CREATE TABLE native_dungeon_rounds(run_id TEXT PRIMARY KEY,settled INTEGER NOT NULL);
+            """;
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+        command.ExecuteNonQuery();
+        command.CommandText = "INSERT INTO native_dungeon_rounds VALUES('committed-in-wal',0)";
+        command.ExecuteNonQuery();
+        Check(new FileInfo(database + "-wal").Length > 0, "keep committed fixture data in the WAL");
+
+        var backup = LocalStore.BackupBeforeDungeonRecovery(database);
+        Check(backup.Pending == 1 && backup.Path != null
+            && Scalar(backup.Path, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE run_id='committed-in-wal' AND settled=0") == 1
+            && SqliteIntegrityOk(backup.Path)
+            && Directory.GetFiles(Path.GetDirectoryName(backup.Path)!).SequenceEqual(new[] { backup.Path }),
+            "the published single-file backup includes committed WAL rows without staging or journal files");
+    }
+
+    private static void CheckBackupFailurePreservesFiles(string directory)
+    {
+        Directory.CreateDirectory(directory); string database = Path.Combine(directory, "native85.db");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = database, Pooling = false }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE native_metadata(id INTEGER PRIMARY KEY,baseline TEXT NOT NULL);
+                INSERT INTO native_metadata VALUES(1,'native85-local-v1');
+                CREATE TABLE native_dungeon_rounds(run_id TEXT PRIMARY KEY,settled INTEGER NOT NULL);
+                INSERT INTO native_dungeon_rounds VALUES('backup-failure-fixture',0);
+                """;
+            command.ExecuteNonQuery();
+        }
+        string blocker = Path.Combine(directory, "Backups"); byte[] blockerBytes = "owned-by-fixture"u8.ToArray();
+        File.WriteAllBytes(blocker, blockerBytes);
+        byte[] sourceBytes = File.ReadAllBytes(database); IOException? failure = null;
+        try { LocalStore.BackupBeforeDungeonRecovery(database); }
+        catch (IOException error) { failure = error; }
+        Check(failure != null && File.ReadAllBytes(blocker).AsSpan().SequenceEqual(blockerBytes)
+            && File.ReadAllBytes(database).AsSpan().SequenceEqual(sourceBytes)
+            && Scalar(database, "SELECT COUNT(*) FROM native_dungeon_rounds WHERE settled=0") == 1
+            && Directory.GetFiles(directory, "*.partial").Length == 0,
+            "a real backup directory failure preserves its original I/O error, the source and the pre-existing blocking file");
     }
     private static bool InvalidRejected(Action action) { try { action(); return false; } catch (InvalidDataException) { return true; } }
     private static void Check(bool value, string operation)

@@ -42,6 +42,7 @@ internal static class NativeSkillBuySelfTest
         Check(!catalog.Get(11, 19).Learning.CanLearn(50, 3, 0, 1)
             && catalog.Get(11, 19).Learning.CanLearn(50, 3, 1, 1),
             "the actual awakening skill uses its positive second-grow maximum instead of the zero base maximum");
+        VerifyCostRange();
         var beginner = Create("SkillTooYoung", 1);
         string untouched = JsonSerializer.Serialize(Reload(beginner).State);
         Check(Buy(beginner, new SkillBuyEntry(1, 0, 1)).Error == 18 && JsonSerializer.Serialize(Reload(beginner).State) == untouched,
@@ -115,6 +116,60 @@ internal static class NativeSkillBuySelfTest
         Check(zeroAmount.Entries.Single().Amount == 1, "native zero requested amount means one level");
         Check(store.BuySkills(account.Id, learner.Character.Id, template, archive, new(1, [new(1, 0, 1)])).Error == 19,
             "an unavailable independent tree never becomes a successful action on the current tree");
+        var regroupedRole = Create("SkillRegroup", 5);
+        var originalSkill = catalog.Get(11, 1);
+        var paid = Buy(regroupedRole, new SkillBuyEntry(originalSkill.Id, 0, 1));
+        Check(paid.Error == 0, "learn the first paid level before the PVF grouping changes");
+        var originalSlot = paid.Changes.Single().Slot;
+        byte storedSlot = checked((byte)Enumerable.Range(6, 192).First(slot =>
+            NativeSkillCatalog.SlotGroup(slot) == originalSkill.Group && paid.Loaded.State.Skills.All(skill => skill.Slot != slot)));
+        var stored = store.MoveSkillSlots(account.Id, regroupedRole.Character.Id, template, archive,
+            new(0, originalSlot, storedSlot));
+        Check(stored.Error == 0, "store the existing skill in its original group");
+        string reclassifiedPath = Path.Combine(directory, "skill-reclassified.pvf");
+        byte[] regroupedScript = NativePvfFixture.SetIntegerTags(archive, originalSkill.Resource,
+            new Dictionary<string, int> { ["[skill class]"] = originalSkill.Group == 2 ? 0 : 4 });
+        NativePvfFixture.Write(archive, reclassifiedPath, new Dictionary<string, byte[]>
+        {
+            [originalSkill.Resource] = NativePvfFixture.AppendNumericSetting(archive, originalSkill.Resource,
+                "[purchase cost]", 2, 23, regroupedScript)
+        });
+        using (var reclassified = new NativePvfArchive(reclassifiedPath))
+        {
+            var revisedTemplate = CharacterTemplates.Load(reclassified)[11];
+            var revisedSkill = NativeSkillCatalog.For(reclassified).Get(11, originalSkill.Id);
+            Check(revisedSkill.Group != originalSkill.Group && revisedSkill.Learning.Cost(2, 3, 0, 0) == 23,
+                "rebuild the skill catalog with its new group and replacement cost table");
+            var purchase = store.BuySkills(account.Id, regroupedRole.Character.Id, revisedTemplate, reclassified,
+                new(0, [new(originalSkill.Id, 0, 1)]));
+            var persisted = new LocalStore(database).LoadCharacter(account.Id, regroupedRole.Character.Id, revisedTemplate, reclassified);
+            Check(purchase.Error == 0 && purchase.Changes.Single() == new WorldSkill(storedSlot, originalSkill.Id, 3)
+                && persisted.State.Skills.Single(skill => skill.Id == originalSkill.Id) == purchase.Changes.Single()
+                && persisted.State.Sp == stored.Loaded.State.Sp - 23,
+                "a PVF group change retains the original stored skill and debits the next level once");
+        }
+        var legacy = Create("SkillOldSlot", 5);
+        const byte reservedSlot = 138;
+        var reserved = legacy.State with
+        {
+            Skills = legacy.State.Skills.Select(skill => skill.Id == originalSkill.Id ? skill with { Slot = reservedSlot } : skill).ToArray()
+        };
+        string reservedDocument = JsonSerializer.Serialize(reserved);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+            command.Parameters.AddWithValue("$document", reservedDocument);
+            command.Parameters.AddWithValue("$id", legacy.Character.Id);
+            Check(command.ExecuteNonQuery() == 1, "prepare a legacy ordinary skill in a reserved slot");
+        }
+        Check(Buy(legacy, new SkillBuyEntry(originalSkill.Id, 0, 1)).Error == 21
+            && JsonSerializer.Serialize(Reload(legacy).State) == reservedDocument,
+            "legacy reserved-slot storage rejects duplicate learning without changing skills or points");
+        var savedUpgrade = Buy(learner, new SkillBuyEntry(1, 0, 1));
+        var savedPrerequisite = Buy(expert, new SkillBuyEntry(1, 0, 9));
+        Check(savedUpgrade.Error == 0 && savedPrerequisite.Error == 0, "prepare existing paid skills under the original archive");
+        VerifyReplacedSkillRules(archive, directory, database, store, savedUpgrade.Loaded, savedPrerequisite.Loaded, template);
         for (byte job = 0; job < NativeJobIds.Count; job++)
         {
             var professionTemplate = templates[job];
@@ -159,6 +214,78 @@ internal static class NativeSkillBuySelfTest
         Console.WriteLine("PASS native skill costs, level/awakening/prerequisite gates, SP/SFP accounting, ordered batches and atomic persistence");
     }
 
+    private static void VerifyReplacedSkillRules(NativePvfArchive archive, string directory, string database, LocalStore store,
+        LoadedCharacter learner, LoadedCharacter expert, CharacterTemplate template)
+    {
+        byte job = template.Job;
+        var original = NativeSkillCatalog.For(archive);
+        var learned = original.Get(job, 1);
+        var enhancement = original.Get(job, 210);
+        string listPath = "skill/" + NativeCharacterInitialData.Index(archive, "skill/skilllist.lst")[job];
+        var indexed = NativeCharacterInitialData.Index(archive, listPath).Keys.Where(id => id is >= 1 and <= byte.MaxValue and not (>= 200 and <= 208))
+            .Order().Select(id => original.Get(job, (byte)id)).ToArray();
+        var referenced = indexed.SelectMany(skill => skill.Learning.Prerequisites).Select(entry => entry.Skill).ToHashSet();
+        var mandatory = NativeCharacterSkillGrants.For(archive).Mandatory(learner);
+        var withdrawn = indexed.First(skill => skill.Id != enhancement.Id && !referenced.Contains(skill.Id)
+            && !mandatory.ContainsKey(skill.Id) && learner.State.Skills.All(saved => saved.Id != skill.Id));
+        byte slot = checked((byte)Enumerable.Range(6, 192).First(at => NativeSkillCatalog.SlotGroup(at) == withdrawn.Group
+            && learner.State.Skills.All(saved => saved.Slot != at)));
+        var historical = new WorldSkill(slot, withdrawn.Id, 1);
+        learner = learner with { State = learner.State with { Skills = learner.State.Skills.Append(historical).OrderBy(skill => skill.Slot).ToArray() } };
+        PersistProgress(database, learner.Character.Id, learner);
+
+        var listTokens = archive.Tokens(listPath);
+        int row = Enumerable.Range(0, listTokens.Count / 2).Select(index => index * 2)
+            .Single(at => listTokens[at].Integer == withdrawn.Id);
+        int start = listTokens[row].SourceOffset, end = listTokens[row + 1].SourceOffset + 5;
+        Check(start >= 2 && string.Equals(listTokens[row].SourcePath, listPath, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(listTokens[row + 1].SourcePath, listPath, StringComparison.OrdinalIgnoreCase),
+            "the withdrawn skill is registered in the real list file");
+        var list = archive.Read(listPath);
+
+        var tag = archive.Tokens(enhancement.Resource).First(token => token.Type == 5 && token.Text == "[pre required skill]");
+        byte[] earlierTable = new byte[15];
+        earlierTable[0] = 5;
+        BinaryPrimitives.WriteUInt32LittleEndian(earlierTable.AsSpan(1), tag.Raw);
+        earlierTable[5] = 2;
+        BinaryPrimitives.WriteInt32LittleEndian(earlierTable.AsSpan(6), learned.Id);
+        earlierTable[10] = 2;
+        BinaryPrimitives.WriteInt32LittleEndian(earlierTable.AsSpan(11), 11);
+        var enhancementScript = archive.Read(enhancement.Resource);
+        string path = Path.Combine(directory, "skill-replaced-rules.pvf");
+        NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]>
+        {
+            [learned.Resource] = NativePvfFixture.AppendNumericSetting(archive, learned.Resource, "[required level]", 2, 99),
+            [enhancement.Resource] = [..enhancementScript[..2], ..earlierTable, ..enhancementScript[2..]],
+            [listPath] = [..list[..start], ..list[end..]]
+        });
+        using var changed = new NativePvfArchive(path);
+        var updated = NativeSkillCatalog.For(changed);
+        updated.ValidateJobs([job]);
+        var currentTemplate = CharacterTemplates.Load(changed)[job];
+        NativeSkillBuyResult Apply(LoadedCharacter owner, SkillBuyEntry entry) => store.BuySkills(owner.Character.AccountId,
+            owner.Character.Id, currentTemplate, changed, new(0, [entry]));
+        LoadedCharacter Reload(LoadedCharacter owner) => store.LoadCharacter(owner.Character.AccountId,
+            owner.Character.Id, currentTemplate, changed);
+        string before = JsonSerializer.Serialize(learner.State);
+        Check(updated.Get(job, learned.Id).Learning.RequiredLevel == 99
+            && Apply(learner, new(learned.Id, 0, 1)).Error == 18 && JsonSerializer.Serialize(Reload(learner).State) == before,
+            "a later required-level setting blocks only the next upgrade and preserves the existing skill, points and inventory");
+        Check(updated.Get(job, enhancement.Id).Learning.Prerequisites.SequenceEqual(enhancement.Learning.Prerequisites)
+            && Apply(expert, new(enhancement.Id, 0, 1)).Error == 0,
+            "the later prerequisite table replaces the earlier one rather than blocking a qualified purchase");
+
+        Check(updated.Find(job, withdrawn.Id) == null && Apply(learner, new(withdrawn.Id, 1, 1)).Error == 21
+            && JsonSerializer.Serialize(Reload(learner).State) == before,
+            "an explicit refund of a withdrawn definition leaves the saved record and balances intact");
+        var refunded = Apply(learner, new(learned.Id, 1, 1));
+        var saved = Reload(learner).State;
+        Check(refunded.Error == 0 && saved.Skills.Single(skill => skill.Id == withdrawn.Id) == historical
+            && saved.Skills.Single(skill => skill.Id == learned.Id) == refunded.Changes.Single()
+            && saved.Sp == learner.State.Sp + learned.Learning.Cost(1, 2, 0, 0) && saved.Sfp == learner.State.Sfp,
+            "a current skill can be refunded without modifying an unrelated learned skill removed from the PVF");
+    }
+
     private static void PersistProgress(string database, int characterId, LoadedCharacter loaded)
     {
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
@@ -176,6 +303,21 @@ internal static class NativeSkillBuySelfTest
         command.Parameters.AddWithValue("$id", characterId);
         if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("Could not persist isolated profession skill state.");
         transaction.Commit();
+    }
+
+    private static void VerifyCostRange()
+    {
+        static ScriptToken Int(uint value) => new(2, value, null);
+        var large = NativeSkillLearning.Parse(tag => tag switch
+        {
+            "[purchase cost]" => [Int(int.MaxValue), Int(int.MaxValue), Int(int.MaxValue)],
+            "[steel learning skill]" => [Int(1), Int(0), Int(int.MaxValue), Int(0)],
+            _ => []
+        }, [], false, "isolated skill expense fixture");
+        bool rangeRejected = false;
+        try { _ = large.Cost(0, 3, 0, 0); }
+        catch (InvalidDataException) { rangeRejected = true; }
+        Check(rangeRejected, "wide skill cost calculations route out-of-range PVF expense through the normal data error");
     }
 
     private static void Check(bool value, string operation)

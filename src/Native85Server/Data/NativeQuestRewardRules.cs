@@ -12,10 +12,11 @@ internal sealed class NativeQuestRewardRules
     { _weights = weights; _experience = experience; _gold = gold; _moneyLimits = moneyLimits; _green = green; _grey = grey; }
     internal static NativeQuestRewardRules Load(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("n_quest/questparameter.etc");
+        const string resource = "n_quest/questparameter.etc";
+        var tokens = archive.Tokens(resource);
         ScriptToken[] Row(string tag)
         {
-            int at = Enumerable.Range(0, tokens.Count).Single(i => tokens[i].Type == 5 && tokens[i].Text == tag);
+            int at = NativePvfSections.FindUnique(tokens, resource, tag);
             int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
             return tokens.Skip(at + 1).Take(end - at - 1).ToArray();
         }
@@ -27,7 +28,8 @@ internal sealed class NativeQuestRewardRules
         {
             if (difficulty[at].Type != 7 || difficulty[at + 1].Type != 2 || difficulty[at].Text?.Length != 1)
                 throw new InvalidDataException("任务难度权重类型错误。");
-            weights.Add(difficulty[at].Text!, difficulty[at + 1].Integer);
+            if (!weights.TryAdd(difficulty[at].Text!, difficulty[at + 1].Integer))
+                throw new InvalidDataException($"任务难度权重键重复：{resource} {difficulty[at].Text}");
         }
         var experience = Ints("[exp reward table]"); var gold = Ints("[gold reward table]");
         var green = Ints("[green level penalty]"); var grey = Ints("[grey level penalty]");
@@ -45,10 +47,12 @@ internal sealed class NativeQuestRewardRules
         if (expLevel < 0 || expLevel >= _experience.Length || goldLevel < 0 || goldLevel >= _gold.Length)
             throw new InvalidDataException("任务奖励等级超出原生表范围。");
         int weight = _weights.GetValueOrDefault(quest.Difficulty, 100); // native getRewardWeight fallback
-        int exp = quest.Grade == 4 ? 0 : checked((int)(penalty * (weight * (long)_experience[expLevel] / 100) / 100));
+        Int128 exp = quest.Grade == 4 ? 0 : penalty * ((Int128)weight * _experience[expLevel] / 100) / 100;
         bool hasMoney = quest.RewardItems.Any(item => item.ItemId == 0);
-        int gold = hasMoney ? checked((int)(quest.GoldMultiple * (penalty * (long)_gold[goldLevel] / 100) / 100)) : 0;
-        return (exp, gold);
+        Int128 gold = hasMoney ? quest.GoldMultiple * ((Int128)penalty * _gold[goldLevel] / 100) / 100 : 0;
+        if (exp < 0 || exp > int.MaxValue || gold < 0 || gold > int.MaxValue)
+            throw new InvalidDataException($"任务 {quest.Id} 的 PVF 奖励超出本地保存范围，经验 {exp}，金币 {gold}。");
+        return ((int)exp, (int)gold);
     }
     internal int MoneyLimit(int level) => _moneyLimits.AtLevel(level);
 }

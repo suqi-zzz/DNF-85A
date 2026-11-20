@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 
 namespace Native85Server.Data;
 
@@ -11,30 +12,41 @@ internal static class NativeCharacterInitialData
     private static readonly string[] Properties = ["slow", "freeze", "poison", "stun", "curse", "blind",
         "lightning", "stone", "sleep", "burn", "weapon break", "bleeding", "haste", "bless", "element", "confuse", "hold"];
 
-    internal static byte[] StatBytes(IReadOnlyDictionary<string, float> values, bool initial = true)
+    internal static byte[] StatBytes(IReadOnlyDictionary<string, float> values, bool initial = true, string? resource = null)
     {
         // character_script_runtime.cpp RoundTenths -> STRDCharacterStatus;
         // character_growth_tables.cpp CopyAdditionalInfo -> packed 0x52 ABI.
+        string source = resource ?? "角色属性文档";
         byte[] bytes = new byte[82];
         int Scaled(string key, bool required = false)
         {
             if (!values.TryGetValue(key, out float value))
             {
-                if (required) throw new InvalidDataException($"85A 初始属性缺失：{key}");
+                if (required) throw new InvalidDataException($"{source} 缺少初始属性 {key}。");
                 return 0; // native STRDCharacterStatus::clear, absent optional tag
             }
-            if (!float.IsFinite(value)) throw new InvalidDataException($"85A 初始属性不是有限数值：{key}");
-            return checked((int)MathF.Round(value * 10, MidpointRounding.AwayFromZero));
+            if (!float.IsFinite(value))
+                throw new InvalidDataException($"{source} 的 {key} 不是有限数值：{value.ToString("R", CultureInfo.InvariantCulture)}。");
+            // Keep the original float multiplication and rounding. Validate
+            // the rounded value before narrowing; int.MaxValue itself rounds
+            // to 2147483648 as a float, so compare through double.
+            float rounded = MathF.Round(value * 10, MidpointRounding.AwayFromZero);
+            if (!float.IsFinite(rounded) || (double)rounded < int.MinValue || (double)rounded > int.MaxValue)
+                throw new InvalidDataException($"{source} 的 {key} 原值 {value.ToString("R", CultureInfo.InvariantCulture)} 按十分位缩放后超出32位整数范围。");
+            return (int)rounded;
         }
         void U32(int at, string key)
         {
             int value = Scaled(key, initial);
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at), initial ? checked((uint)value) : unchecked((uint)value));
+            if (initial && value < 0)
+                throw new InvalidDataException($"{source} 的 {key} 原值 {values[key].ToString("R", CultureInfo.InvariantCulture)} 缩放后为负数，不能写入初始无符号属性。");
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at), unchecked((uint)value));
         }
         void U16(int at, string key, bool required = false)
         {
             int value = Scaled(key, required && initial);
-            if (value is < short.MinValue or > ushort.MaxValue) throw new InvalidDataException($"85A 属性超出 16 位范围：{key}");
+            if (value is < short.MinValue or > ushort.MaxValue)
+                throw new InvalidDataException($"{source} 的 {key} 原值 {values[key].ToString("R", CultureInfo.InvariantCulture)} 缩放后超出16位属性范围。");
             BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(at), unchecked((ushort)value));
         }
         U32(0, "[HP MAX]"); U32(4, "[MP MAX]");
@@ -61,8 +73,11 @@ internal static class NativeCharacterInitialData
         return entries;
     }
 
-    internal static IReadOnlyList<InitialSkill> Skills(NativePvfArchive archive, byte job, IReadOnlyList<ScriptToken> character)
+    internal static IReadOnlyList<InitialSkill> Skills(NativePvfArchive archive, byte job, IReadOnlyList<ScriptToken> character,
+        string? resource = null)
     {
+        string source = resource ?? character.FirstOrDefault(token => token.SourcePath != null)?.SourcePath
+            ?? $"character job {job}";
         var skills = NativeSkillCatalog.For(archive);
         int begin = -1, end = -1;
         for (int i = 0; i < character.Count; i++)
@@ -71,7 +86,7 @@ internal static class NativeCharacterInitialData
             if (character[i].Text == "[initial value]") begin = i + 1;
             if (begin >= 0 && character[i].Text?.StartsWith("[growtype ", StringComparison.Ordinal) == true) { end = i; break; }
         }
-        if (begin < 0 || end < 0) throw new InvalidDataException($"职业 {job} 缺少初始技能区域。");
+        if (begin < 0 || end < 0) throw new InvalidDataException($"{source} 的职业 {job} 缺少初始技能区域。");
         var result = new List<InitialSkill>();
         for (int i = begin; i < end; i++)
         {
@@ -80,16 +95,21 @@ internal static class NativeCharacterInitialData
             for (; i < end && character[i].Type == 2; i += 2)
             {
                 if (i + 1 >= end || character[i + 1].Type != 2)
-                    throw new InvalidDataException($"职业 {job} 的初始技能记录缺失或截断。");
-                byte id = checked((byte)character[i].Integer), level = checked((byte)character[i + 1].Integer);
+                    throw new InvalidDataException($"{source} 的 [skill] 初始技能记录缺失或截断（token {i}）。");
+                int rawId = character[i].Integer, rawLevel = character[i + 1].Integer;
+                if (rawId is <= 0 or > byte.MaxValue)
+                    throw new InvalidDataException($"{source} 的 [skill] 技能ID {rawId} 超出1..255范围（token {i}）。");
+                if (rawLevel is <= 0 or > byte.MaxValue)
+                    throw new InvalidDataException($"{source} 的 [skill] 技能 {rawId} 等级 {rawLevel} 超出1..255范围（token {i + 1}）。");
+                byte id = (byte)rawId, level = (byte)rawLevel;
+                if (result.Any(x => x.Id == id))
+                    throw new InvalidDataException($"{source} 的 [skill] 初始技能ID {rawId} 重复。");
                 var definition = skills.Get(job, id);
-                if (id == 0 || level == 0 || result.Any(x => x.Id == id))
-                    throw new InvalidDataException($"85A 初始技能定义无效：{definition.Resource}");
                 result.Add(new InitialSkill(id, level, definition.Active, definition.Group, definition.Resource));
             }
-            if (i >= end || character[i].Text != "[/skill]") throw new InvalidDataException($"职业 {job} 初始技能未闭合。");
+            if (i >= end || character[i].Text != "[/skill]") throw new InvalidDataException($"{source} 的 [skill] 初始技能未闭合。");
         }
-        if (result.Count == 0) throw new InvalidDataException($"职业 {job} 未读取到初始技能。");
+        if (result.Count == 0) throw new InvalidDataException($"{source} 的职业 {job} 未读取到初始技能。");
         return result;
     }
 
@@ -164,7 +184,7 @@ internal static class NativeCharacterInitialData
         // growth row once per level. For first/second grow type zero the
         // same growtype1 row is used before and after both level boundaries.
         // Add native integer fields, rather than rounding a float sum later.
-        byte[] result = template.StatBytes.ToArray(), delta = StatBytes(growth, false);
+        byte[] result = template.StatBytes.ToArray(), delta = StatBytes(growth, false, template.Resource + " [growtype 1]");
         for (int step = 1; step < level; step++)
         {
             foreach (int at in new[] { 0, 4, 58, 66, 78 })

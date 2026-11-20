@@ -11,12 +11,11 @@ internal sealed class NativeDungeonRankRules
     { _averages = averages; _bonuses = bonuses; _grades = grades; }
     internal static NativeDungeonRankRules Load(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/ranksysteminfo.etc");
+        const string resource = "etc/ranksysteminfo.etc";
+        var tokens = archive.Tokens(resource);
         int[] Row(string tag)
         {
-            int at = tokens.Select((token, index) => (token, index)).Where(pair => pair.token.Type == 5 && pair.token.Text == tag)
-                .Select(pair => pair.index).SingleOrDefault(-1);
-            if (at < 0) throw new InvalidDataException($"原生结算参数缺少 {tag}。");
+            int at = NativePvfSections.FindUnique(tokens, resource, tag);
             int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
             return tokens.Skip(at + 1).Take(end - at - 1).Select(token => token.Type == 2 ? token.Integer
                 : throw new InvalidDataException($"原生结算参数 {tag} 不是整数表。")).ToArray();

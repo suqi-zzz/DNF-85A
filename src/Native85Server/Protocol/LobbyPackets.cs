@@ -22,14 +22,14 @@ internal static class LobbyPackets
     // character, inventory and ETC signals have completed.  The 140828
     // client reads the complete 170-byte record in sub_55E2F0; sending only
     // [1] leaves its global packet cursor pointed at the next notification.
-    internal static byte[] SelectResult(LoadedCharacter loaded, int accountCreatedUtc, ushort uid)
+    internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid)
     {
         var state = loaded.State;
         using var writer = new PacketWriter();
         writer.Byte(1); // successful select
-        if (accountCreatedUtc <= 0) throw new InvalidDataException("账号注册时间无效。");
-        writer.I32(accountCreatedUtc); // Inter_LoadEtc::getRegTime()
-        writer.I32(checked((int)state.CreatedUtc));
+        // Inter_LoadEtc writes the low four bytes. Native registration_time_ is uint32_t.
+        writer.U32(CreationTimeField(accountCreatedUtc, "账号注册时间"));
+        writer.U32(CreationTimeField(state.CreatedUtc, "角色创建时间"));
         writer.U16(uid);
         writer.U16(state.Fatigue); // total consumed fatigue, distinct from the maximum
         writer.U16(state.MaximumFatigue); // total maximum fatigue
@@ -73,6 +73,13 @@ internal static class LobbyPackets
         return result;
     }
 
+    private static uint CreationTimeField(long utc, string field)
+    {
+        if (utc is <= 0 or > uint.MaxValue)
+            throw new InvalidDataException($"{field}超出选角应答的 32 位范围。");
+        return (uint)utc;
+    }
+
     internal static byte[] SelectError(byte error) => [0, error];
 
     // Inter_LoadEtc::SendResult immediately follows CMD4 with the native
@@ -80,15 +87,20 @@ internal static class LobbyPackets
     // embedded four-byte counter. Fresh local characters have zero coins.
     internal static byte[] AvatarCoinResult() => [1, 0, 0, 0, 0];
 
-    internal static byte[] Hello(ChannelDefinition channel)
+    internal static uint EquipmentSeed(DateTimeOffset utcNow)
+    {
+        var taiwan = utcNow.ToOffset(TimeSpan.FromHours(8));
+        return unchecked((uint)(30 * (taiwan.Month - 1) + 365 * (taiwan.Year - 1900) + taiwan.Day));
+    }
+
+    internal static byte[] Hello(ChannelDefinition channel, DateTimeOffset utcNow, uint equipmentSeed)
     {
         using var writer = new PacketWriter();
         writer.Bytes(GameWire.KeyMaterial); writer.Ascii($"ch.{channel.ChannelId}");
-        DateTime now = DateTime.UtcNow.AddHours(8);
-        writer.I32(30 * (now.Month - 1) + 365 * (now.Year - 1900) + now.Day);
+        writer.U32(equipmentSeed);
         writer.I32(RandomNumberGenerator.GetInt32(int.MaxValue));
         writer.Byte((byte)channel.ServerGroup); writer.Byte((byte)channel.ChannelId); writer.Byte(0);
-        writer.I32((int)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        writer.I32((int)utcNow.ToUnixTimeSeconds());
         writer.I32(0); // no external SK address list for the local endpoint
         writer.I32(0); writer.I32(0); // client reads both SK ports even with count 0
         writer.I32((int)CommandType.ENUM_CMDPACKET_END);

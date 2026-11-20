@@ -9,13 +9,20 @@ internal static class CharacterTemplates
 {
     internal static IReadOnlyDictionary<byte, CharacterTemplate> Load(NativePvfArchive archive)
     {
-        var list = archive.Tokens("character/character.lst");
+        const string listPath = "character/character.lst";
+        var list = archive.Tokens(listPath);
         var result = new Dictionary<byte, CharacterTemplate>();
         for (int at = 0; at < list.Count; at += 2)
         {
-            if (at + 1 >= list.Count || list[at].Type != 2 || list[at + 1].Type != 7)
-                throw new InvalidDataException("85A 职业列表记录无效。");
-            byte job = checked((byte)list[at].Integer);
+            if (at + 1 >= list.Count || list[at].Type != 2 || list[at + 1].Type != 7
+                || string.IsNullOrWhiteSpace(list[at + 1].Text))
+                throw new InvalidDataException($"{listPath} 的职业记录格式无效（token {at}）。");
+            int rawJob = list[at].Integer;
+            if (rawJob is < 0 or > byte.MaxValue)
+                throw new InvalidDataException($"{listPath} 的职业ID {rawJob} 超出0..255范围（token {at}）。");
+            byte job = (byte)rawJob;
+            if (result.ContainsKey(job))
+                throw new InvalidDataException($"{listPath} 的职业ID {rawJob} 重复（token {at}）。");
             string path = "character/" + list[at + 1].Text!;
             var tokens = archive.Tokens(path);
             var stats = new Dictionary<string, float>();
@@ -49,7 +56,7 @@ internal static class CharacterTemplates
             StartingItem[] items = [new("equipment", 13, coat), new("equipment", 15, pants), new("equipment", 11, weapon)];
             int startTown = town > 0 ? town : 1; // original create owner uses 1 when the .chr has no start town
             result.Add(job, new CharacterTemplate(job, path, startTown, stats, items,
-                NativeCharacterInitialData.StatBytes(stats), NativeCharacterInitialData.Skills(archive, job, tokens),
+                NativeCharacterInitialData.StatBytes(stats, resource: path), NativeCharacterInitialData.Skills(archive, job, tokens, path),
                 NativeCharacterInitialData.Town(archive, startTown), NativeCharacterInitialData.InitialSp(archive)));
         }
         return result;

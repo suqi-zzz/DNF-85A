@@ -9,12 +9,8 @@ internal static class QuestPackets
     internal static byte[] AcceptableList(LoadedCharacter loaded, NativeQuestCatalog catalog)
     {
         var quests = catalog.Available(loaded).ToList();
-        if (loaded.State.UrgentQuestIndex is int urgentQuestId)
-        {
-            if (catalog.Find(urgentQuestId) is not { Grade: 8 })
-                throw new InvalidDataException($"持久化 urgent quest {urgentQuestId} 不在当前 PVF grade8 目录。");
-            if (!quests.Any(quest => quest.Id == urgentQuestId)) quests.Add(catalog.Find(urgentQuestId)!);
-        }
+        var urgent = catalog.WaitingUrgentQuest(loaded.State);
+        if (urgent != null && !quests.Any(quest => quest.Id == urgent.Id)) quests.Add(urgent);
         if (quests.Count > ushort.MaxValue) throw new InvalidDataException("可接任务数量超出原生通知范围。");
         using var w = new PacketWriter();
         w.Byte(loaded.Character.Level);

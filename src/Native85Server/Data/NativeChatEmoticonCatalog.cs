@@ -39,18 +39,22 @@ internal sealed class NativeChatEmoticonCatalog
 
     internal static NativeChatEmoticonCatalog Load(NativePvfArchive archive)
     {
-        var list = archive.Tokens("chatemoticon/chatemoticon.lst");
+        const string listPath = "chatemoticon/chatemoticon.lst";
+        var list = archive.Tokens(listPath);
         if (list.Count == 0 || list.Count % 2 != 0)
-            throw new InvalidDataException("原生 ChatEmoticon.lst 为空或截断。");
+            throw new InvalidDataException($"{listPath} 为空或记录截断。");
 
         var entries = new List<NativeChatEmoticonDefinition>(list.Count / 2);
         var ids = new HashSet<ushort>();
         for (int at = 0; at < list.Count; at += 2)
         {
             if (list[at].Type != 2 || list[at + 1].Type != 7 || string.IsNullOrWhiteSpace(list[at + 1].Text))
-                throw new InvalidDataException("原生 ChatEmoticon.lst 记录格式无效。");
-            ushort id = checked((ushort)list[at].Integer);
-            if (id == 0 || !ids.Add(id)) throw new InvalidDataException($"原生表情索引重复或无效：{id}");
+                throw new InvalidDataException($"{listPath} 的表情记录格式无效（token {at}）。");
+            int rawId = list[at].Integer;
+            if (rawId is <= 0 or > ushort.MaxValue)
+                throw new InvalidDataException($"{listPath} 的表情ID {rawId} 超出1..65535范围（token {at}）。");
+            ushort id = (ushort)rawId;
+            if (!ids.Add(id)) throw new InvalidDataException($"{listPath} 的表情ID {rawId} 重复（token {at}）。");
             string resource = "chatemoticon/" + list[at + 1].Text!.Replace('\\', '/');
             var script = archive.Tokens(resource);
             NativeChatEmoticonKind? kind = null;
@@ -71,7 +75,7 @@ internal sealed class NativeChatEmoticonCatalog
                 index += 2;
             }
             if (kind == null || value < 0 || kind == NativeChatEmoticonKind.Level && value < 1)
-                throw new InvalidDataException($"原生表情缺少有效类型参数：{resource}");
+                throw new InvalidDataException($"{resource} 的 [type] 参数无效：类型={kind?.ToString() ?? "缺失"}，原值={value}。");
             entries.Add(new(id, kind.Value, value));
         }
         return new(entries.OrderBy(entry => entry.Id).ToArray());

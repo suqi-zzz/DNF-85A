@@ -13,11 +13,9 @@ internal sealed class NativeExpertJobCatalog
     {
         foreach (var (job, path) in NativeCharacterInitialData.Index(archive, "character/expertjob.lst"))
         {
-            var tokens = archive.Tokens("character/" + path);
-            int at = tokens.Select((token, index) => (token, index))
-                .Where(pair => pair.token.Type == 5 && pair.token.Text == "[expertness exp]")
-                .Select(pair => pair.index).SingleOrDefault(-1);
-            if (at < 0) throw new InvalidDataException($"专业职业 {job} 缺少经验表。");
+            string resource = "character/" + path;
+            var tokens = archive.Tokens(resource);
+            int at = NativePvfSections.FindUnique(tokens, resource, "[expertness exp]");
             var thresholds = new List<int>();
             for (at++; at < tokens.Count && tokens[at].Type != 5;)
             {
@@ -45,11 +43,9 @@ internal sealed class NativeExpertJobCatalog
             }
             _skills.Add(job, given);
         }
-        var limits = archive.Tokens("character/expertjob.etc");
-        int start = limits.Select((token, index) => (token, index))
-            .Where(pair => pair.token.Type == 5 && pair.token.Text == "[expertjob level limit]")
-            .Select(pair => pair.index).SingleOrDefault(-1);
-        if (start < 0) throw new InvalidDataException("专业职业缺少角色等级边界表。");
+        const string limitsResource = "character/expertjob.etc";
+        var limits = archive.Tokens(limitsResource);
+        int start = NativePvfSections.FindUnique(limits, limitsResource, "[expertjob level limit]");
         for (int at = start + 1; at < limits.Count && limits[at].Type != 5; at += 2)
         {
             if (at + 1 >= limits.Count || limits[at].Type != 2 || limits[at + 1].Type != 2

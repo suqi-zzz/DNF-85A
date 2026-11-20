@@ -17,7 +17,9 @@ internal static class NativeQuestClearRewards
 {
     private static NativeQuestClearSource[] Sources(WorldState state, NativeQuestCatalog quests, int dungeon, byte difficulty) =>
         state.ActiveQuests.Where(quest => quest.QuestId != 0 && quest.Trigger != 0
-            && quests.Find(quest.QuestId)?.HasClearReward(dungeon, difficulty) == true)
+            && quests.Find(quest.QuestId) is { } definition
+            && quest.AcceptedTrigger?.Matches(definition) != false
+            && definition.HasClearReward(dungeon, difficulty))
             .OrderBy(quest => quest.Slot).Select(quest => new NativeQuestClearSource(quest.Slot, quest.QuestId, quest.Trigger)).ToArray();
 
     internal static NativeQuestClearPlan Generate(LoadedCharacter owner, int dungeon, byte difficulty,

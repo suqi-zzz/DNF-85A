@@ -16,8 +16,10 @@ internal static class NativeProtocolSelfTest
     private sealed class ManualQuestTime : TimeProvider
     {
         private long _timestamp;
+        internal DateTimeOffset? FixedUtcNow { get; set; }
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => _timestamp;
+        public override DateTimeOffset GetUtcNow() => FixedUtcNow ?? base.GetUtcNow();
         internal void Advance(int milliseconds) => _timestamp += milliseconds * TimeSpan.TicksPerMillisecond;
     }
 
@@ -57,8 +59,10 @@ internal static class NativeProtocolSelfTest
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(townOnly ? 35 : 240));
         using var log = new StringWriter();
         string ReadLog() { lock (log) return log.ToString(); }
-        var questTime = new ManualQuestTime();
-        await using var host = new ServerHost(archive, directory, log, questTime);
+        var beforeTaiwanMidnight = new DateTimeOffset(2026, 11, 19, 15, 59, 59, TimeSpan.Zero);
+        var questTime = new ManualQuestTime { FixedUtcNow = townOnly ? beforeTaiwanMidnight : null };
+        await using var host = new ServerHost(archive, directory, log, questTime,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var client = new TcpClient { NoDelay = true };
@@ -76,7 +80,25 @@ internal static class NativeProtocolSelfTest
         string lastExpectedPacket = string.Empty;
         try
         {
-            await ReadUntil(0, 1); // actual native hello; keys are process-local test material
+            // ReadUntil leaves the greeting in its pre-session encoding.
+            byte[] helloBody = (await ReadUntil(0, 1)).Body;
+            for (int index = 0; index < helloBody.Length; index++)
+            {
+                byte encoded = helloBody[index];
+                helloBody[index] = (byte)(((byte)((encoded << 6) | (encoded >> 2))) ^ 0xB5);
+            }
+            var hello = new PacketReader(helloBody);
+            _ = hello.Bytes(GameWire.KeyMaterial.Length);
+            _ = hello.Dstr(16);
+            uint advertisedEquipmentSeed = hello.U32();
+            if (townOnly)
+            {
+                _ = hello.Bytes(7); // random value and three channel bytes
+                Check(advertisedEquipmentSeed == 30 * 10 + 365 * 126 + 19
+                    && hello.I32() == beforeTaiwanMidnight.ToUnixTimeSeconds(),
+                    "native hello publishes its date seed and timestamp from the same instant");
+                questTime.FixedUtcNow = beforeTaiwanMidnight.AddSeconds(1);
+            }
             using (var login = new PacketWriter())
             {
                 login.U32(0);
@@ -154,6 +176,50 @@ internal static class NativeProtocolSelfTest
                     update.Parameters.AddWithValue("$id", levelUpRole.Id);
                     Check(update.ExecuteNonQuery() == 1, "persist isolated Seria level-up state and active quest");
                     transaction.Commit();
+                }
+                var selectionFixtureDb = Path.Combine(directory, "native85.db");
+                void SaveSelectionFixture(WorldState state)
+                {
+                    using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = selectionFixtureDb }.ToString());
+                    db.Open(); using var fixture = db.CreateCommand();
+                    fixture.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+                    fixture.Parameters.AddWithValue("$id", levelUpRole.Id);
+                    fixture.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
+                    Check(fixture.ExecuteNonQuery() == 1, "persist the isolated selection fixture");
+                }
+                foreach (var unavailableState in new[]
+                {
+                    levelUpState with { CreatedUtc = (long)uint.MaxValue + 1 },
+                    levelUpState with { Village = byte.MaxValue }
+                })
+                {
+                    SaveSelectionFixture(unavailableState);
+                    int beforeRejectedSelection = receivedPackets.Count;
+                    await Send(4, Tail([2], 15));
+                    var refusedSelection = await ReadUntil(1, 4);
+                    await Send(439, []);
+                    Check(refusedSelection.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 21 })
+                        && (await ReadUntil(1, 439)).Body[0] == 1
+                        && !receivedPackets.Skip(beforeRejectedSelection).Any(packet => packet.Class == 0 && packet.Id is 13 or 124 or 172 or 452),
+                        "a bad stored creation time or location rejects selection before publishing world-entry state");
+                }
+                SaveSelectionFixture(levelUpState);
+                using (var optionDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = selectionFixtureDb }.ToString()))
+                {
+                    optionDb.Open(); using var option = optionDb.CreateCommand();
+                    option.CommandText = "INSERT INTO character_options(character_id,option) VALUES($character,$option)";
+                    option.Parameters.AddWithValue("$character", levelUpRole.Id);
+                    option.Parameters.AddWithValue("$option", new string('x', NativeCharacterOptionPackets.Capacity));
+                    Check(option.ExecuteNonQuery() == 1, "store an isolated options field with a wrong SQLite type and valid length");
+                    await Send(4, Tail([2], 15));
+                    var refusedSelection = await ReadUntil(1, 4);
+                    Check(refusedSelection.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 21 }),
+                        "selection handles a malformed option field as a data error");
+                    option.CommandText = "SELECT typeof(option) FROM character_options WHERE character_id=$character";
+                    option.Parameters.RemoveAt("$option");
+                    Check(Equals(option.ExecuteScalar(), "text"), "failed selection leaves the original option row intact");
+                    Check(store.SaveCharacterOption(account.Id, levelUpRole.Id, NativeCharacterOptionPackets.Defaults()),
+                        "an explicit full option replacement restores the required BLOB");
                 }
                 int beforeFirstSelection = receivedPackets.Count;
                 await SelectCharacter(2);
@@ -253,18 +319,39 @@ internal static class NativeProtocolSelfTest
                 return;
             }
             uint[] questNotifyIds = [4634, 4635, 1016, 4634, 4635, 0, 0, 0, 0, 0];
-            int beforeQuestNotify = receivedPackets.Count;
+            byte[] questNotifyRequest;
             using (var questNotify = new PacketWriter())
             {
                 questNotify.Byte(5);
                 foreach (uint questId in questNotifyIds.Take(5)) questNotify.U32(questId);
-                await Send(504, Tail(questNotify.ToArray(), 11));
+                questNotifyRequest = Tail(questNotify.ToArray(), 11);
             }
+            uint[] savedQuestNotify = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.QuestNotify;
+            Check(!savedQuestNotify.SequenceEqual(questNotifyIds), "the quest reminder request changes the saved slots");
+            SettingsFixtureSql(FormattableString.Invariant($"""
+                CREATE TRIGGER isolated_quest_notify_save_failure BEFORE UPDATE ON character_world_state
+                WHEN OLD.character_id = {character.Id}
+                BEGIN SELECT RAISE(ABORT,'isolated quest reminder save failure'); END
+                """));
+            try
+            {
+                int beforeFailedNotify = receivedPackets.Count;
+                await Send(504, questNotifyRequest);
+                await Send(439, []);
+                Check((await ReadUntil(1, 439)).Body[0] == 1
+                    && !receivedPackets.Skip(beforeFailedNotify).Any(packet => packet.Class == 1 && packet.Id == 504)
+                    && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.QuestNotify.SequenceEqual(savedQuestNotify),
+                    "a failed CMD504 write preserves the saved slots and keeps the same connection open without a reply");
+            }
+            finally { SettingsFixtureSql("DROP TRIGGER isolated_quest_notify_save_failure"); }
+
+            int beforeQuestNotify = receivedPackets.Count;
+            await Send(504, questNotifyRequest);
             await Send(439, []);
             Check((await ReadUntil(1, 439)).Body[0] == 1
                 && !receivedPackets.Skip(beforeQuestNotify).Any(packet => packet.Class == 1 && packet.Id == 504)
                 && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.QuestNotify.SequenceEqual(questNotifyIds),
-                "encrypted CMD504 silently saves the native quest-notify slots with an ordered session fence");
+                "the same CMD504 request silently saves the quest reminder slots after storage recovers");
             using (var invalidQuestNotify = new PacketWriter())
             {
                 invalidQuestNotify.Byte(1); invalidQuestNotify.U32(ushort.MaxValue);
@@ -303,6 +390,11 @@ internal static class NativeProtocolSelfTest
                 throw new InvalidDataException("CMD439 did not receive an ACK after NOTI411; session log=" + ReadLog(), e);
             }
             byte[] emoticonText = "hello"u8.ToArray();
+            byte[] otherEmoticonText = "else"u8.ToArray();
+            string settingsDatabase = Path.Combine(directory, "native85.db");
+            NativeChatEmoticonCatalog emoticonCatalog = NativeChatEmoticonCatalog.Load(archive);
+            var otherSettingsWriter = new LocalStore(settingsDatabase);
+            otherSettingsWriter.UpdateChatEmoticons(account.Id, emoticonCatalog, [new(19, otherEmoticonText)]);
             int beforeEmoticonSave = receivedPackets.Count;
             using (var emoticonSave = new PacketWriter())
             {
@@ -328,14 +420,18 @@ internal static class NativeProtocolSelfTest
             }
             var changedEmoticons = await ReadUntil(0, 411);
             var persistedEmoticons = store.LoadChatEmoticons(account.Id);
+            var persistedRows = NativeChatEmoticonPackets.ReadConfiguration(persistedEmoticons);
+            byte[] expectedEmoticonNotice = NativeChatEmoticonPackets.Notification(persistedEmoticons);
             Check(emoticonAck.Body[0] == 1 && !emoticonNoticeBeforeAck
                 && changedEmoticons.Body.Length == 208
                 && BinaryPrimitives.ReadUInt16LittleEndian(changedEmoticons.Body.AsSpan(148)) == 42
                 && BinaryPrimitives.ReadInt32LittleEndian(changedEmoticons.Body.AsSpan(150)) == emoticonText.Length
                 && changedEmoticons.Body.AsSpan(154, emoticonText.Length).SequenceEqual(emoticonText)
                 && persistedEmoticons.Length == 528
-                && new LocalStore(Path.Combine(directory, "native85.db")).LoadChatEmoticons(account.Id).SequenceEqual(persistedEmoticons),
-                "encrypted CMD470 commits the 528-byte account config, ACKs before NOTI411 and restores edited text");
+                && persistedRows[19].Text.AsSpan(0, otherEmoticonText.Length).SequenceEqual(otherEmoticonText)
+                && changedEmoticons.Body.AsSpan(0, expectedEmoticonNotice.Length).SequenceEqual(expectedEmoticonNotice)
+                && otherSettingsWriter.UpdateChatEmoticons(account.Id, emoticonCatalog).SequenceEqual(persistedEmoticons),
+                "encrypted CMD470 commits both settings writers' edits, ACKs before NOTI411 and refreshes the durable configuration");
             using (var invalidEmoticonSave = new PacketWriter())
             {
                 invalidEmoticonSave.U16(25);
@@ -344,15 +440,33 @@ internal static class NativeProtocolSelfTest
             await Send(439, []); await ReadUntil(1, 439);
             Check(store.LoadChatEmoticons(account.Id).SequenceEqual(persistedEmoticons),
                 "malformed CMD470 is rejected without changing saved config or closing the verified connection");
-            short[] changedGameOptions = store.LoadGameEtcOptions(account.Id); changedGameOptions[1] = 0;
-            int beforeGameOptionChange = receivedPackets.Count;
-            using (var gameOptions = new PacketWriter())
+            short[] oldGameOptions = store.LoadGameEtcOptions(account.Id);
+            short[] changedGameOptions = oldGameOptions.ToArray(); changedGameOptions[1] = 0;
+            async Task SendGameOptions()
             {
+                using var gameOptions = new PacketWriter();
                 gameOptions.I32(NativeGameOptionPackets.PayloadBytes);
                 foreach (short value in changedGameOptions) gameOptions.U16(unchecked((ushort)value));
                 await Send(197, gameOptions.ToArray());
+                await Send(439, []); await ReadUntil(1, 439);
             }
-            await Send(439, []); await ReadUntil(1, 439);
+            void SettingsFixtureSql(string sql)
+            {
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                db.Open(); using var command = db.CreateCommand(); command.CommandText = sql; command.ExecuteNonQuery();
+            }
+            int beforeFailedGameOptionChange = receivedPackets.Count;
+            SettingsFixtureSql("CREATE TRIGGER isolated_game_option_save_failure BEFORE INSERT ON account_game_etc_options BEGIN SELECT RAISE(ABORT,'isolated account option save failure'); END");
+            try
+            {
+                await SendGameOptions();
+                Check(store.LoadGameEtcOptions(account.Id).SequenceEqual(oldGameOptions)
+                    && !receivedPackets.Skip(beforeFailedGameOptionChange).Any(packet => packet.Class == 0 && packet.Id is 446 or 356),
+                    "failed account settings save leaves persistent/live visibility unchanged and publishes no success notification");
+            }
+            finally { SettingsFixtureSql("DROP TRIGGER isolated_game_option_save_failure"); }
+            int beforeGameOptionChange = receivedPackets.Count;
+            await SendGameOptions(); // Identical retry must not be suppressed by an uncommitted in-memory value.
             var gameOptionPackets = receivedPackets.Skip(beforeGameOptionChange).ToArray();
             var growVisibility = gameOptionPackets.FirstOrDefault(packet => packet.Class == 0 && packet.Id == 446);
             if (growVisibility == null)
@@ -392,7 +506,65 @@ internal static class NativeProtocolSelfTest
                 && !noOpFlush.Changed && new LocalStore(Path.Combine(directory, "native85.db"))
                     .SaveQuickChatOptions(account.Id, noOpFlush.Options) == false,
                 "a native final-fragment flush clears staged dirty state even when the committed pair matches the database");
-            byte[] hotkeyText = System.Text.Encoding.ASCII.GetBytes("I01\t42\n");
+            // Two logged-in connections can edit independent halves of one
+            // account document. The final writer must preserve the half that
+            // only the other connection changed after both loaded the pair.
+            await using (var concurrentSettings = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token))
+            {
+                await concurrentSettings.Login(account.Login);
+                await concurrentSettings.Send(439, []); await concurrentSettings.ReadUntil(1, 439);
+                using (var remoteOptions = new PacketWriter())
+                {
+                    remoteOptions.I32(NativeGameOptionPackets.PayloadBytes);
+                    foreach (short value in oldGameOptions) remoteOptions.U16(unchecked((ushort)value));
+                    await concurrentSettings.Send(197, remoteOptions.ToArray());
+                }
+                await concurrentSettings.Send(439, []); await concurrentSettings.ReadUntil(1, 439);
+                Check(store.LoadGameEtcOptions(account.Id).SequenceEqual(oldGameOptions),
+                    "a second connection persists its game options while the selected connection retains its view");
+                int beforeGameOptionResave = receivedPackets.Count;
+                await SendGameOptions();
+                Check(store.LoadGameEtcOptions(account.Id).SequenceEqual(changedGameOptions)
+                    && !receivedPackets.Skip(beforeGameOptionResave).Any(packet => packet.Class == 0 && packet.Id is 446 or 356),
+                    "a save matching the selected connection's view replaces the other connection's saved options without a redundant visibility refresh");
+                byte[] remoteFirst = Enumerable.Repeat((byte)0x3C, NativeGameOptionPackets.QuickChatBytes).ToArray();
+                byte[] localSecond = Enumerable.Repeat((byte)0xC3, NativeGameOptionPackets.QuickChatBytes).ToArray();
+                foreach (var part in new[] { (Type: (byte)0, Text: remoteFirst), (Type: (byte)1, Text: quickChat1) })
+                {
+                    using var fragment = new PacketWriter(); fragment.Byte(part.Type); fragment.I32(part.Text.Length); fragment.Bytes(part.Text);
+                    await concurrentSettings.Send(365, fragment.ToArray());
+                }
+                await concurrentSettings.Send(439, []); await concurrentSettings.ReadUntil(1, 439);
+                Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(remoteFirst.Concat(quickChat1)),
+                    "the other connection commits its first segment before the stale connection edits its second");
+                SettingsFixtureSql("CREATE TRIGGER isolated_quick_chat_save_failure BEFORE INSERT ON account_quick_chat_options BEGIN SELECT RAISE(ABORT,'isolated quick-chat save failure'); END");
+                try
+                {
+                    await SendQuickChat(1, localSecond);
+                    Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(remoteFirst.Concat(quickChat1)),
+                        "a failed quick-chat merge leaves both durable segments unchanged");
+                }
+                finally { SettingsFixtureSql("DROP TRIGGER isolated_quick_chat_save_failure"); }
+                SettingsFixtureSql("CREATE TRIGGER isolated_quick_chat_skip_save BEFORE INSERT ON account_quick_chat_options BEGIN SELECT RAISE(IGNORE); END");
+                try
+                {
+                    await SendQuickChat(1, localSecond);
+                    Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(remoteFirst.Concat(quickChat1)),
+                        "a skipped quick-chat write leaves both durable segments unchanged");
+                }
+                finally { SettingsFixtureSql("DROP TRIGGER isolated_quick_chat_skip_save"); }
+                await SendQuickChat(1, localSecond);
+                Check(new LocalStore(Path.Combine(directory, "native85.db")).LoadQuickChatOptions(account.Id)
+                        .SequenceEqual(remoteFirst.Concat(localSecond)),
+                    "same-value flush retry keeps its pending mask and preserves the other connection's independent segment");
+                await SendQuickChat(1, localSecond);
+                Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(remoteFirst.Concat(localSecond)),
+                    "a later no-op fragment cannot undo the merged document");
+            }
+            await VerifyMalformedGameOptions(directory, channel, host, timeout.Token);
+            await VerifyEmoticonRefreshRetry(archive, directory, templates[11], channel, host, timeout.Token);
+            const string originalHotkeyText = "I01\t42\n";
+            byte[] hotkeyText = System.Text.Encoding.ASCII.GetBytes(originalHotkeyText);
             using (var option = new PacketWriter())
             {
                 option.I32(hotkeyText.Length); option.Bytes(hotkeyText);
@@ -410,7 +582,57 @@ internal static class NativeProtocolSelfTest
             await Send(7, []);
             Check((await ReadUntil(1, 7)).Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 19 }),
                 "return releases the selected-character authority");
+            byte[] secondHotkeyText = "I01\t43\n"u8.ToArray();
+            await using (var otherHotkeyClient = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token))
+            {
+                await otherHotkeyClient.Login(account.Login);
+                SettingsFixtureSql($"UPDATE account_hotkey_options SET option=CAST(option AS TEXT) WHERE account_id={account.Id} AND key_type=0");
+                using var optionDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                optionDb.Open();
+                using var storedHotkey = optionDb.CreateCommand();
+                storedHotkey.CommandText = "SELECT option FROM account_hotkey_options WHERE account_id=$account AND key_type=0";
+                storedHotkey.Parameters.AddWithValue("$account", account.Id);
+                int beforeMalformedHotkeySelect = otherHotkeyClient.Seen.Count;
+                await otherHotkeyClient.Select();
+                Check(Equals(storedHotkey.ExecuteScalar(), originalHotkeyText)
+                    && !otherHotkeyClient.Seen.Skip(beforeMalformedHotkeySelect).Any(packet => packet.Class == 0 && packet.Id == 452),
+                    "selection succeeds without sending malformed saved hotkeys and retains the original SQLite TEXT");
+                using var option = new PacketWriter();
+                option.I32(secondHotkeyText.Length); option.Bytes(secondHotkeyText);
+                byte[] replacement = option.ToArray();
+                async Task SaveHotkeys()
+                {
+                    await otherHotkeyClient.Send(198, replacement);
+                    await otherHotkeyClient.Send(439, []);
+                    Check((await otherHotkeyClient.ReadUntil(1, 439)).Body[0] == 1, "the hotkey connection remains available");
+                }
+                SettingsFixtureSql("CREATE TRIGGER isolated_hotkey_skip_save BEFORE INSERT ON account_hotkey_options BEGIN SELECT RAISE(IGNORE); END");
+                try
+                {
+                    int beforeSaveLog = ReadLog().Length;
+                    await SaveHotkeys();
+                    string saveLog = ReadLog()[beforeSaveLog..];
+                    Check(Equals(storedHotkey.ExecuteScalar(), originalHotkeyText)
+                        && saveLog.Contains("HOTKEY_SAVE unavailable", StringComparison.Ordinal)
+                        && !saveLog.Contains("HOTKEY_SAVE committed", StringComparison.Ordinal),
+                        "a zero-row hotkey write keeps the original value and reports a save failure");
+                }
+                finally { SettingsFixtureSql("DROP TRIGGER isolated_hotkey_skip_save"); }
+                await SaveHotkeys();
+                Check(store.LoadHotkeyOption(account.Id, 0).SequenceEqual(secondHotkeyText),
+                    "retrying the validated full replacement repairs the stored type and persists the new bytes");
+                await otherHotkeyClient.Send(7, []);
+                Check((await otherHotkeyClient.ReadUntil(1, 7)).Body[0] == 1,
+                    "the other hotkey connection releases its selection before the first selects again");
+            }
+            int beforeHotkeyReselect = receivedPackets.Count;
             Check(await SelectCharacter() == worldUid, "world UID remains owned by this connection");
+            byte[] expectedHotkeyNotice = NativeHotkeyOptionPackets.Notification(0, secondHotkeyText);
+            var reselectionPackets = receivedPackets.Skip(beforeHotkeyReselect)
+                .TakeWhile(packet => packet.Class != 1 || packet.Id != 4).ToArray();
+            var refreshedHotkey = reselectionPackets.SingleOrDefault(packet => packet.Class == 0 && packet.Id == 452);
+            Check(refreshedHotkey != null && refreshedHotkey.Body.AsSpan().StartsWith(expectedHotkeyNotice),
+                "reselecting the same character type publishes the other connection's saved hotkeys before selection ACK");
             var questNotifyOnReselect = receivedPackets.Last(packet => packet.Class == 1 && packet.Id == 4);
             byte[] expectedQuestNotifyPrefix = new byte[20];
             for (int index = 0; index < 5; index++)
@@ -425,19 +647,19 @@ internal static class NativeProtocolSelfTest
             Check(store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Items
                 .Any(item => item.Location == "equipment" && item.Slot == 11 && item.ItemId == weaponId), "wire re-equip is committed");
             byte quickSkill = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Skills.Single(skill => skill.Slot == 0).Id;
+            int beforeSkillMove = receivedPackets.Count;
             await Send(28, Tail([0, 0, 198], 13));
             var movedSkillAck = await ReadUntil(1, 28);
-            var movedSkillNotice = await ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO);
             Check(movedSkillAck.Body.AsSpan(0, 4).SequenceEqual(new byte[] { 1, 255, 0, 198 })
-                && ReadSkillSlot(movedSkillNotice.Body, quickSkill) == 198
                 && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Skills.Single(skill => skill.Id == quickSkill).Slot == 198,
-                "actual encrypted CMD28 immediately publishes its new quickbar slot to the client and persistence");
+                "encrypted CMD28 acknowledges and persists the new quickbar slot");
             await Send(28, Tail([0, 198, 0], 13));
             var restoredSkillAck = await ReadUntil(1, 28);
-            var restoredSkillNotice = await ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO);
+            await Send(439, []); await ReadUntil(1, 439);
             Check(restoredSkillAck.Body.AsSpan(0, 4).SequenceEqual(new byte[] { 1, 255, 198, 0 })
-                && ReadSkillSlot(restoredSkillNotice.Body, quickSkill) == 0,
-                "the native skill notification restores the original slot before the tutorial begins");
+                && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Skills.Single(skill => skill.Id == quickSkill).Slot == 0
+                && !receivedPackets.Skip(beforeSkillMove).Any(packet => packet.Class == 0 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO),
+                "moving back restores the original slot without a full skill refresh");
             if (townOnly)
             {
             var acceptableOnEntry = ReadAcceptableQuestIds(receivedPackets.Last(packet =>
@@ -536,6 +758,31 @@ internal static class NativeProtocolSelfTest
                 .Any(item => item.Location == "main" && item.Slot == boughtSlot && item.ItemId == shopGood.ItemId),
                 "CMD22 sale persists the inventory removal and gold balance");
 
+            var beforeEquipmentBuy = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State;
+            var equipmentGood = FirstOrdinaryShopGood(archive, stackable: false, maximumPrice: beforeEquipmentBuy.Money);
+            var equipment = NativeItemCatalog.For(archive).Get(equipmentGood.ItemId);
+            async Task<NativePacket> BuyEquipment(uint seed)
+            {
+                using var request = new PacketWriter();
+                request.U32(checked((uint)equipment.Id)); request.U32(seed); request.U32(checked((uint)equipmentGood.ShopId));
+                await Send(21, Tail(request.ToArray(), 4));
+                return await ReadUntil(1, 21);
+            }
+            var nextDaySeed = await BuyEquipment(advertisedEquipmentSeed + 1);
+            var refusedEquipment = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State;
+            Check(nextDaySeed.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 1 })
+                && refusedEquipment.Money == beforeEquipmentBuy.Money && refusedEquipment.Items.SequenceEqual(beforeEquipmentBuy.Items),
+                "NPC equipment purchase after midnight rejects the new date seed on the existing connection");
+            var equipmentAck = await BuyEquipment(advertisedEquipmentSeed);
+            Check(equipmentAck.Body[0] == 1, "NPC equipment purchase accepts the connection's original advertised date seed");
+            await ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST);
+            ushort equipmentSlot = BinaryPrimitives.ReadUInt16LittleEndian(equipmentAck.Body.AsSpan(17));
+            var equipmentAfter = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State;
+            Check(equipmentAfter.Money == beforeEquipmentBuy.Money - equipment.Price
+                && equipmentAfter.Items.Any(item => item.Location == "main" && item.Slot == equipmentSlot
+                    && item.ItemId == equipment.Id && item.AdditionalInfo == advertisedEquipmentSeed),
+                "NPC equipment purchase persists the original date seed and the configured charge");
+
             Check(store.UseEquipment(account.Id, character.Id, templates[11], archive, 11).Error == 0,
                 "town repair fixture consumes one real equipped durability point");
             using (var repair = new PacketWriter())
@@ -567,6 +814,37 @@ internal static class NativeProtocolSelfTest
                 && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Money
                     == BinaryPrimitives.ReadInt32LittleEndian(repairAck.Body.AsSpan(1)),
                 $"encrypted CERA purchase returns a billing-unavailable failure without charging: len={ceraAck.Body.Length} body={Convert.ToHexString(ceraAck.Body)} money={store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Money}/{BinaryPrimitives.ReadInt32LittleEndian(repairAck.Body.AsSpan(1))}");
+
+            var offer = NativeCeraCatalog.For(archive).Goods[10012];
+            var beforeCheckout = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State;
+            var walletBeforeCheckout = store.GetCeraWallet(account.Id);
+            Check(offer.Gold > 0 && beforeCheckout.Money >= offer.Gold,
+                "isolated checkout failure fixture has enough gold for the configured product");
+            using var failingCheckout = new PacketWriter();
+            failingCheckout.U16(0); failingCheckout.Byte(0); failingCheckout.Byte(1);
+            failingCheckout.Byte(0); failingCheckout.Byte(0); failingCheckout.U32(offer.GoodsNo);
+            failingCheckout.Byte(0); failingCheckout.Byte(0);
+            SettingsFixtureSql("CREATE TRIGGER isolated_checkout_receipt_failure BEFORE INSERT ON native_cera_receipts BEGIN SELECT RAISE(ABORT,'isolated checkout failure'); END");
+            try
+            {
+                await Send(64, failingCheckout.ToArray());
+                var unavailable = await ReadUntil(1, 64);
+                Check(unavailable.Body.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 0, 19, 0 })
+                    && JsonSerializer.Serialize(store.LoadCharacter(account.Id, character.Id, templates[11], archive).State)
+                        == JsonSerializer.Serialize(beforeCheckout)
+                    && store.GetCeraWallet(account.Id) == walletBeforeCheckout,
+                    "checkout receipt failure rolls back delivery and returns a normal cart failure on the live loopback");
+                await Send(439, []);
+                Check((await ReadUntil(1, 439)).Body[0] == 1, "the session remains available after checkout rollback");
+            }
+            finally { SettingsFixtureSql("DROP TRIGGER isolated_checkout_receipt_failure"); }
+            await Send(64, failingCheckout.ToArray());
+            var recoveredCheckout = await ReadUntil(1, 64);
+            var afterCheckout = store.LoadCharacter(account.Id, character.Id, templates[11], archive).State;
+            Check(recoveredCheckout.Body[0] == 1 && afterCheckout.Money == beforeCheckout.Money - offer.Gold
+                && afterCheckout.Items.Where(item => item.ItemId == offer.ItemId).Sum(item => item.Count)
+                    == beforeCheckout.Items.Where(item => item.ItemId == offer.ItemId).Sum(item => item.Count) + offer.Count,
+                "the next checkout succeeds and grants exactly one purchase after storage recovers");
 
             using (var upgrade = new PacketWriter())
             {
@@ -695,7 +973,6 @@ internal static class NativeProtocolSelfTest
             await Send(48, Tail([11], 15));
             Check((await ReadUntil(1, 48)).Body.AsSpan(0, 2).SequenceEqual(new byte[] { 1, 11 }),
                 "CMD48 consumes the real equipped weapon durability");
-            await ReadUntil(0, 2);
             await Send(587, Tail([7, 0], 14));
             using (var statistics = new PacketWriter())
             {
@@ -814,7 +1091,7 @@ internal static class NativeProtocolSelfTest
             await ReadUntil(0, 27); // proves level-two entry and previous dungeon state reset
             await Send(16, Tail([0x13, 0x27, 0, 0, 0], 11));
             room = await ReadUntil(0, 29);
-            ushort bossUid = 0; int bossId = 0;
+            ushort bossUid = 0;
             int[] maps = [61022, 61023, 61024, 61025, 61026, 61029, 61027, 61028];
             for (int cell = 0; cell < maps.Length; cell++)
             {
@@ -826,7 +1103,7 @@ internal static class NativeProtocolSelfTest
                     var monster = tutorialScene.Monsters[maps[cell]][BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset + 2))];
                     if (monster.Team != 100) continue;
                     ushort monsterUid = BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(offset + 6));
-                    if (monster.Kind == 3) { bossUid = monsterUid; bossId = monster.Id; }
+                    if (monster.Kind == 3) bossUid = monsterUid;
                     await Send(39, DieMonster(monsterUid)); await ReadUntil(0, 38);
                 }
                 if (cell == maps.Length - 1) break;
@@ -840,13 +1117,22 @@ internal static class NativeProtocolSelfTest
             Check((await ReadUntil(0, 31)).Body.Length == 0, "final enemy death enables native tutorial completion");
             using (var boss = new PacketWriter())
             {
-                boss.U16((ushort)bossId); boss.U16(bossUid); boss.U32(0x12345678);
-                await Send(117, Tail(boss.ToArray(), 8));
+                boss.U16(1); boss.U16(bossUid); boss.U32(0x12345678);
+                // Match the observed client body's 32 bytes, including a
+                // nonzero suffix the native eight-byte reader does not own.
+                await Send(117, Tail(boss.ToArray(), 24));
             }
             var bossAck = await ReadUntil(0, 115);
             Check(bossAck.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 1, 1 })
                 && BinaryPrimitives.ReadUInt16LittleEndian(bossAck.Body.AsSpan(2)) == bossUid,
                 "CMD117 acknowledges only the actual dead boss UID");
+            using (var bossReplay = new PacketWriter())
+            {
+                bossReplay.U16(1); bossReplay.U16(bossUid); bossReplay.U32(0x12345678);
+                await Send(117, Tail(bossReplay.ToArray(), 24));
+            }
+            Check((await ReadUntil(0, 115)).Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 21 }),
+                "CMD117 cannot acknowledge the same boss UID twice after consuming its native pending order");
             int beforeEplp = receivedPackets.Count;
             await Send(72, Tail([1, 1], 13));
             await Send(439, []); await ReadUntil(1, 439);
@@ -868,13 +1154,15 @@ internal static class NativeProtocolSelfTest
                 "completion and flag31 return are emitted once");
             await Send(7, []); await ReadUntil(1, 7);
             await SelectCharacter();
-            int afterCompletedCharacterEntry = receivedPackets.Count;
             await Send(15, []);
-            await Send(16, Tail([0xB2, 0x0D, 0, 0, 0], 11)); // native GlobalTutorial dungeon 3506
+            await ReadUntil(0, 27);
+            int afterCompletedDungeonSelection = receivedPackets.Count;
+            await Send(16, Tail([0xFF, 0xFF, 0, 0, 0], 11)); // deliberately nonexistent native dungeon
             var completedIntroductionAck = await ReadUntil(1, 16);
             Check(completedIntroductionAck.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 21 })
-                && !receivedPackets.Skip(afterCompletedCharacterEntry).Any(packet => packet.Class == 0 && packet.Id == 27),
-                "completed introduction does not reopen the ordinary tutorial selector and rejects GlobalTutorial 3506");
+                && !receivedPackets.Skip(afterCompletedDungeonSelection).Any(packet => packet.Class == 0 && packet.Id == 24),
+                "completed introduction enters the general selector and an unknown dungeon does not send town packets before CMD132");
+            await Send(132, []);
             await ReadUntil(0, 24);
             var restoredTownState = await ReadUntil(0, 3);
             var restoredFatigue = await ReadUntil(0, 36);
@@ -884,8 +1172,8 @@ internal static class NativeProtocolSelfTest
                 && BinaryPrimitives.ReadUInt16LittleEndian(restoredTownState.Body.AsSpan(1)) == worldUid;
             bool fatigueRestored = restoredFatigue.Body.AsSpan(0, 8).SequenceEqual(new byte[] { 0, 0, 156, 0, 0, 0, 0, 0 });
             Check(townStateRestored && fatigueRestored && restoredFatigueAcceleration.Body.AsSpan(0, 3).SequenceEqual(new byte[] { 0, 0, 0 })
-                && restoredCharacterInfo.Body.Length > 0 && ReadLog().Contains("reason=unsupported-dungeon"),
-                $"unsupported post-introduction dungeon request restores town USER_STATE0, fatigue, acceleration and USERINFO; state={Convert.ToHexString(restoredTownState.Body)} fatigue={Convert.ToHexString(restoredFatigue.Body)}");
+                && restoredCharacterInfo.Body.Length > 0 && ReadLog().Contains("reason=back2-village132"),
+                $"post-introduction CMD132 restores town USER_STATE0, fatigue, acceleration and USERINFO after selection failure; state={Convert.ToHexString(restoredTownState.Body)} fatigue={Convert.ToHexString(restoredFatigue.Body)}");
             await Send(439, []);
             await ReadUntil(1, 439);
             await Send(7, []); await ReadUntil(1, 7);
@@ -1181,6 +1469,34 @@ internal static class NativeProtocolSelfTest
                 && !receivedPackets.Skip(silentQuestPacketsStart)
                     .Any(packet => packet.Class == 1 && packet.Id is 31 or 32 or 33 or 34),
                 "unknown and grade-7 CMD31-CMD34 actions remain silent like the native dispatcher without closing the session");
+
+            var currentQuests = NativeQuestCatalog.Load(archive);
+            ushort removedQuestId = checked((ushort)Enumerable.Range(1, 29999).Reverse().First(id => currentQuests.Find(id) == null));
+            await Send(7, []);
+            Check((await ReadUntil(1, 7)).Body[0] == 1, "return to the lobby before restoring an isolated orphan quest fixture");
+            using (var fixtureDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+            {
+                fixtureDb.Open(); using var fixture = fixtureDb.CreateCommand();
+                fixture.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+                fixture.Parameters.AddWithValue("$id", collectionRole.Id);
+                fixture.Parameters.AddWithValue("$document", JsonSerializer.Serialize(collectionComplete.State with
+                {
+                    ActiveQuests = [new WorldQuest(0, removedQuestId, 1)]
+                }));
+                Check(fixture.ExecuteNonQuery() == 1, "restore only the isolated orphan quest fixture");
+            }
+            await SelectCharacter(checked((byte)collectionRole.Slot));
+            using (var abandonOrphan = new PacketWriter())
+            {
+                abandonOrphan.U16(32); abandonOrphan.U16(removedQuestId);
+                await Send(32, abandonOrphan.ToArray());
+            }
+            var orphanAck = await ReadUntil(1, 32);
+            var afterOrphan = store.LoadCharacter(account.Id, collectionRole.Id, templates[0], archive).State;
+            Check(orphanAck.Body[0] == 1 && BinaryPrimitives.ReadUInt16LittleEndian(orphanAck.Body.AsSpan(1)) == removedQuestId
+                && afterOrphan.ActiveQuests.Length == 0 && afterOrphan.ClearedQuests[removedQuestId] == 0
+                && afterOrphan.Items.SequenceEqual(collectionComplete.State.Items) && afterOrphan.Money == collectionComplete.State.Money,
+                "an active legacy quest missing from PVF can be abandoned over the existing connection without inventing a reward or removal");
             await Send(3, []);
             Check((await ReadUntil(1, 3)).Body[0] == 1, "native exit");
             await serving;
@@ -1274,6 +1590,7 @@ internal static class NativeProtocolSelfTest
             using var move = new PacketWriter();
             move.Byte(sourceSpace); move.U16(sourceSlot); move.U32((uint)itemId); move.I32(0);
             move.Byte(destinationSpace); move.U16(destinationSlot); move.U32(0); move.I32(0); move.Byte(0); move.Byte(0);
+            int beforeMove = receivedPackets.Count;
             await Send(19, Tail(move.ToArray(), 8));
             var ack = await ReadUntil(1, 19);
             Check(ack.Body[0] == 1 && ack.Body[1] == sourceSpace
@@ -1281,7 +1598,8 @@ internal static class NativeProtocolSelfTest
                 && ack.Body[8] == destinationSpace
                 && BinaryPrimitives.ReadUInt16LittleEndian(ack.Body.AsSpan(9)) == destinationSlot,
                 "native CMD19 ACK shape");
-            await ReadUntil(0, 13); await ReadUntil(0, 2);
+            Check(receivedPackets.Skip(beforeMove).Any(packet => packet.Class == 0 && packet.Id == 2 && packet.Body[0] == 0),
+                "town equipment appearance arrives before the movement ACK");
         }
     }
 
@@ -1298,26 +1616,8 @@ internal static class NativeProtocolSelfTest
         return ids;
     }
 
-    private static int ReadSkillSlot(byte[] body, byte skillId)
-    {
-        var reader = new PacketReader(body);
-        int slot = -1;
-        for (int tree = 0; tree < 2; tree++)
-        {
-            _ = reader.U16();
-            int count = reader.Byte();
-            for (int index = 0; index < count; index++)
-            {
-                byte currentSlot = reader.Byte(); byte currentId = reader.Byte();
-                _ = reader.Byte(); _ = reader.Byte();
-                if (currentId == skillId) slot = currentSlot;
-            }
-        }
-        _ = reader.U16(); _ = reader.U16(); reader.EndWithCipherTail();
-        return slot;
-    }
-
-    private static (int ShopId, int ItemId) FirstOrdinaryShopGood(NativePvfArchive archive)
+    private static (int ShopId, int ItemId) FirstOrdinaryShopGood(NativePvfArchive archive,
+        bool stackable = true, int maximumPrice = int.MaxValue)
     {
         var shops = NativeNpcShopCatalog.For(archive);
         var items = NativeItemCatalog.For(archive);
@@ -1327,8 +1627,10 @@ internal static class NativeProtocolSelfTest
             try
             {
                 var item = items.Get(itemId);
-                if (!item.Stackable || item.InventoryCategory != 2 || item.Price < 0 || item.CashPrice != 0
+                if (item.Stackable != stackable || item.InventoryCategory != (stackable ? 2 : 1)
+                    || item.Price < 0 || item.Price > maximumPrice || item.CashPrice != 0
                     || item.WinPointPrice != 0 || item.FinishPointPrice != 0 || item.NeedMaterialId != -1
+                    || item.GuildPowerPrice != 0 || item.UserPowerPrice != 0
                     || item.RandomOption || shop.OneADay || shop.OnlyBuy) continue;
                 return (shop.Id, itemId);
             }
@@ -1343,6 +1645,177 @@ internal static class NativeProtocolSelfTest
         || (village == 3 && area == 2) || (village == 4 && area == 1)
         || (village == 5 && area == 1) || (village == 6 && area == 4)
         || (village == 9 && area == 2) || (village == 11 && area == 3);
+    private static async Task VerifyMalformedGameOptions(string directory,
+        ChannelDefinition channel, ServerHost host, CancellationToken token)
+    {
+        string database = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(database);
+        var account = store.Login("settings-malformed", 20, 1);
+        string etcText = new('E', NativeGameOptionPackets.PayloadBytes);
+        string quickChatText = new('Q', NativeGameOptionPackets.QuickChatBytes * 2);
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+        db.Open();
+        using (var seed = db.CreateCommand())
+        {
+            seed.CommandText = """
+                INSERT INTO account_game_etc_options(account_id,option) VALUES($account,$etc);
+                INSERT INTO account_quick_chat_options(account_id,option) VALUES($account,$quickChat);
+                """;
+            seed.Parameters.AddWithValue("$account", account.Id);
+            seed.Parameters.AddWithValue("$etc", etcText);
+            seed.Parameters.AddWithValue("$quickChat", quickChatText);
+            Check(seed.ExecuteNonQuery() == 2, "seed same-size SQLite TEXT in both preference rows");
+        }
+        object? ReadRawOption(string table)
+        {
+            using var query = db.CreateCommand();
+            query.CommandText = $"SELECT option FROM {table} WHERE account_id=$account";
+            query.Parameters.AddWithValue("$account", account.Id);
+            return query.ExecuteScalar();
+        }
+        static async Task Barrier(NativeNetworkRecoverySelfTest.Client client)
+        {
+            await client.Send(439, []);
+            Check((await client.ReadUntil(1, 439)).Body[0] == 1, "the malformed-settings connection remains available");
+        }
+        static async Task SendQuickChat(NativeNetworkRecoverySelfTest.Client client, byte type, byte[] text)
+        {
+            using var fragment = new PacketWriter();
+            fragment.Byte(type); fragment.I32(text.Length); fragment.Bytes(text);
+            await client.Send(365, fragment.ToArray());
+        }
+
+        await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
+        await client.Login(account.Login);
+        var login = await client.ReadUntil(0, 173);
+        short[] defaults = NativeGameOptionPackets.Defaults();
+        Check(login.Body.AsSpan().StartsWith(NativeGameOptionPackets.LoginNotification(defaults))
+            && Equals(ReadRawOption("account_game_etc_options"), etcText)
+            && Equals(ReadRawOption("account_quick_chat_options"), quickChatText),
+            "login sends existing defaults and retains both malformed preference rows as their original TEXT");
+        using (var replacement = new PacketWriter())
+        {
+            replacement.I32(NativeGameOptionPackets.PayloadBytes);
+            foreach (short value in defaults) replacement.U16(unchecked((ushort)value));
+            await client.Send(197, replacement.ToArray());
+        }
+        await Barrier(client);
+        Check(store.LoadGameEtcOptions(account.Id).SequenceEqual(defaults)
+            && ReadRawOption("account_game_etc_options") is byte[],
+            "an explicit full ETC save can replace the corrupt row even when it matches the fallback");
+
+        byte[] pendingSecond = Enumerable.Repeat((byte)0x72, NativeGameOptionPackets.QuickChatBytes).ToArray();
+        await SendQuickChat(client, 1, pendingSecond);
+        await Barrier(client);
+        Check(Equals(ReadRawOption("account_quick_chat_options"), quickChatText),
+            "a one-segment flush cannot replace unreadable bytes for the other segment");
+
+        byte[] repairedFirst = Enumerable.Repeat((byte)0x18, NativeGameOptionPackets.QuickChatBytes).ToArray();
+        byte[] repairedSecond = Enumerable.Repeat((byte)0x91, NativeGameOptionPackets.QuickChatBytes).ToArray();
+        await using (var repair = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token))
+        {
+            await repair.Login(account.Login);
+            await SendQuickChat(repair, 0, repairedFirst);
+            await SendQuickChat(repair, 1, repairedSecond);
+            await Barrier(repair);
+            Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(repairedFirst.Concat(repairedSecond)),
+                "a second connection can repair the row by editing both segments");
+        }
+        await SendQuickChat(client, 1, pendingSecond);
+        await Barrier(client);
+        Check(store.LoadQuickChatOptions(account.Id).SequenceEqual(repairedFirst.Concat(pendingSecond)),
+            "the same partial flush retries after repair and preserves the other connection's committed first segment");
+    }
+
+    private static async Task VerifyEmoticonRefreshRetry(NativePvfArchive archive, string directory,
+        CharacterTemplate template, ChannelDefinition channel, ServerHost host, CancellationToken token)
+    {
+        string database = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(database); var account = store.Login("settings-retry", 20, 1);
+        Check(store.Create(account, "SettingsRetry"u8.ToArray(), template) == 0,
+            "create isolated automatic settings-refresh owner");
+        void FixtureSql(string sql)
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+            db.Open(); using var command = db.CreateCommand(); command.CommandText = sql; command.ExecuteNonQuery();
+        }
+        await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
+        await client.Login(account.Login); await Barrier();
+        int first = client.Seen.Count;
+        FixtureSql("CREATE TRIGGER isolated_emoticon_refresh_failure BEFORE INSERT ON account_chat_emoticons WHEN NEW.account_id="
+            + account.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + " BEGIN SELECT RAISE(ABORT,'isolated automatic settings refresh failure'); END");
+        try
+        {
+            await client.Select(); await Barrier();
+            Check(store.LoadChatEmoticons(account.Id).All(value => value == 0)
+                && !client.Seen.Skip(first).Any(packet => packet.Class == 0 && packet.Id == 411),
+                "failed automatic emoticon normalization retains its old session value and publishes no uncommitted configuration");
+        }
+        finally { FixtureSql("DROP TRIGGER isolated_emoticon_refresh_failure"); }
+        await client.Send(7, []); Check((await client.ReadUntil(1, 7)).Body[0] == 1,
+            "refresh-retry owner returns to selection");
+        first = client.Seen.Count;
+        await client.Select(); await Barrier();
+        var catalog = NativeChatEmoticonCatalog.Load(archive);
+        byte[] expected = catalog
+            .Recalculate(new byte[NativeChatEmoticonPackets.ConfigurationBytes]).Configuration;
+        Check(client.Seen.Skip(first).Any(packet => packet.Class == 0 && packet.Id == 411)
+            && new LocalStore(database).LoadChatEmoticons(account.Id).SequenceEqual(expected),
+            "the same session retries automatic normalization on its next refresh and persists it before publication");
+
+        byte[] otherSlotText = "keep"u8.ToArray();
+        byte[] restored = store.UpdateChatEmoticons(account.Id, catalog, [new(19, otherSlotText)]);
+        string malformed = new('x', NativeChatEmoticonPackets.ConfigurationBytes);
+        using var optionDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+        optionDb.Open();
+        using var replace = optionDb.CreateCommand();
+        replace.CommandText = "UPDATE account_chat_emoticons SET option=$option WHERE account_id=$account";
+        replace.Parameters.AddWithValue("$account", account.Id);
+        var option = replace.Parameters.AddWithValue("$option", malformed);
+        using var read = optionDb.CreateCommand();
+        read.CommandText = "SELECT option FROM account_chat_emoticons WHERE account_id=$account";
+        read.Parameters.AddWithValue("$account", account.Id);
+        Check(replace.ExecuteNonQuery() == 1, "seed same-size SQLite TEXT in the saved emoticon configuration");
+
+        await client.Send(7, []);
+        Check((await client.ReadUntil(1, 7)).Body[0] == 1, "the emoticon owner returns to selection");
+        first = client.Seen.Count;
+        await client.Select(); await Barrier();
+        Check(!client.Seen.Skip(first).Any(packet => packet.Class == 0 && packet.Id == 411)
+            && Equals(read.ExecuteScalar(), malformed),
+            "selection succeeds with the malformed saved emoticons and retains the original TEXT without publishing the configuration");
+
+        byte[] changedSlotText = "edit"u8.ToArray();
+        using var edit = new PacketWriter();
+        edit.U16(1); edit.U16(18); edit.I32(changedSlotText.Length); edit.Bytes(changedSlotText);
+        byte[] request = edit.ToArray();
+        first = client.Seen.Count;
+        await client.Send(470, request);
+        var refused = await client.ReadUntil(1, 470);
+        await Barrier();
+        Check(refused.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 1 })
+            && !client.Seen.Skip(first).Any(packet => packet.Class == 0 && packet.Id == 411)
+            && Equals(read.ExecuteScalar(), malformed),
+            "a partial emoticon edit against malformed storage rejects without replacing the original row");
+
+        option.SqliteType = SqliteType.Blob;
+        option.Value = restored;
+        Check(replace.ExecuteNonQuery() == 1, "restore a valid configuration containing the other slot");
+        await client.Send(470, request);
+        Check((await client.ReadUntil(1, 470)).Body[0] == 1, "the same connection can retry the partial edit after restoration");
+        var notice = await client.ReadUntil(0, 411);
+        byte[] committed = store.LoadChatEmoticons(account.Id);
+        var rows = NativeChatEmoticonPackets.ReadConfiguration(committed);
+        Check(rows[18].Text.AsSpan().StartsWith(changedSlotText)
+            && rows[19].Text.AsSpan().StartsWith(otherSlotText)
+            && notice.Body.AsSpan().StartsWith(NativeChatEmoticonPackets.Notification(committed)),
+            "the retried edit updates its own slot and preserves the other slot in storage and notification");
+
+        async Task Barrier()
+        { await client.Send(439, []); Check((await client.ReadUntil(1, 439)).Body[0] == 1, "settings-refresh ordered barrier"); }
+    }
+
     private static void VerifyVisibilityRouting()
     {
         Check(Enumerable.Range(14, 3).All(type => new ChannelDefinition(3, 11, "test", type, "[none]", 0, [])
@@ -1392,6 +1865,14 @@ internal static class NativeProtocolSelfTest
             && pvpPublication is NativeWorldVisibilityPublication pvpVisible
             && pvpVisible.Body.AsSpan().SequenceEqual(body),
             "native PvP visibility updates broadcast across the channel rather than town areas");
+        pvpSource.UpdateChannelType(false);
+        pvpSessions.PublishVisibleValues(11, 111, body);
+        Check(!pvpOtherArea.Reader.TryRead(out _),
+            "players on different channel types during a resource reload do not exchange visibility updates");
+        pvpPeer.UpdateChannelType(false);
+        pvpSessions.PublishVisibleValues(11, 111, body);
+        Check(!pvpOtherArea.Reader.TryRead(out _),
+            "the updated town channel type restores the town-area broadcast boundary");
     }
     private static byte[] Tail(byte[] fields, int count) => fields.Concat(Enumerable.Repeat((byte)0xA5, count)).ToArray();
     private static byte[] DieMonster(ushort uid)

@@ -153,6 +153,125 @@ internal static class NativeQuestDependSelfTest
         Check(store.FinishQuest(account.Id, choiceFull.Character.Id, template, archive, catalog, rules, new(34, 28, SelectedReward: 0)).Error == 4
             && JsonSerializer.Serialize(Reload(choiceFull).State) == beforeFullChoice,
             "full chosen-reward page returns native error4 and rolls back consumed materials, EXP, gold and quest progress together");
+
+        var dependencyQuest = catalog.Find(201)!;
+        var noDependencyQuest = catalog.Find(28)!;
+        byte[] revisedDependencyQuest = NativePvfFixture.ChangeAfter(archive, dependencyQuest.Resource,
+            "[depend give item]", 1, (uint)filler.Id);
+        string variantPath = Path.Combine(directory, "quest-dependencies-reloaded.pvf");
+        NativePvfFixture.Write(archive, variantPath, new Dictionary<string, byte[]>
+        {
+            [dependencyQuest.Resource] = NativePvfFixture.ChangeAfter(archive, dependencyQuest.Resource,
+                "[int data]", 1, (uint)filler.Id, revisedDependencyQuest),
+            [noDependencyQuest.Resource] = NativePvfFixture.PrependIntegerList(archive, noDependencyQuest.Resource,
+                "[depend give item]", [filler.Id, 1])
+        });
+        using var variant = new NativePvfArchive(variantPath);
+        var revisedCatalog = NativeQuestCatalog.Load(variant);
+        var reopened = new LocalStore(database);
+        Check(revisedCatalog.Find(201)!.GivenItems.SequenceEqual(new[] { filler.Id, 1 })
+            && revisedCatalog.Find(28)!.GivenItems.SequenceEqual(new[] { filler.Id, 1 }),
+            "the replacement adds or changes the dependency lists in both existing quests");
+
+        LoadedCharacter StockFiller(LoadedCharacter owner)
+        {
+            var stockedOwner = owner with { State = LocalStore.InsertNativeItems(owner.State, [(filler.Id, 2)], items).State };
+            PersistFixture(stockedOwner);
+            return stockedOwner;
+        }
+        QuestActionResult DropRevised(LoadedCharacter owner, ushort id) =>
+            reopened.ChangeQuest(account.Id, owner.Character.Id, template, variant, revisedCatalog, new(32, id));
+
+        var oldDependency = StockFiller(Create("OldDependency"));
+        Check(Act(oldDependency, 31).Error == 0, "accept quest201 under the original PVF");
+        var oldSnapshot = reopened.LoadCharacter(account.Id, oldDependency.Character.Id, template, variant).State.ActiveQuests.Single();
+        Check(oldSnapshot.AcceptedDependencies?.SequenceEqual(new[] { new WorldQuestDependency(3080, 1, material.InventoryCategory) }) == true,
+            "reopening with an updated PVF retains the original dependency list and category");
+        var revisedQuest = revisedCatalog.Find(201)!;
+        Check(oldSnapshot.AcceptedTrigger?.Matches(dependencyQuest) == true
+            && revisedQuest.TriggerType == dependencyQuest.TriggerType && revisedQuest.Conditions.SequenceEqual(new[] { filler.Id, 1 }),
+            "the saved trigger description distinguishes a condition edit within the same trigger type");
+        string beforeDrift = JsonSerializer.Serialize(Reload(oldDependency).State);
+        Check(reopened.UpdateQuestTrigger(account.Id, oldDependency.Character.Id, template, variant, revisedCatalog, new(33, 201)).Error == 22
+            && JsonSerializer.Serialize(Reload(oldDependency).State) == beforeDrift,
+            "the changed conditions cannot advance the trigger recorded under the old conditions");
+        Check(store.UpdateQuestTrigger(account.Id, oldDependency.Character.Id, template, archive, catalog, new(33, 201)).Trigger == 0,
+            "the original conditions still accept progress when that archive is in use");
+        string beforeFinishDrift = JsonSerializer.Serialize(Reload(oldDependency).State);
+        Check(reopened.FinishQuest(account.Id, oldDependency.Character.Id, template, variant, revisedCatalog,
+                NativeQuestRewardRules.Load(variant), new(34, 201)).Error == 22
+            && JsonSerializer.Serialize(Reload(oldDependency).State) == beforeFinishDrift,
+            "a completed old trigger neither consumes the new dependency nor pays the changed quest");
+        var droppedOriginal = DropRevised(oldDependency, 201);
+        Check(droppedOriginal.Error == 0 && droppedOriginal.Removed.Count == 1
+            && !droppedOriginal.Loaded.State.Items.Any(item => item.ItemId == 3080)
+            && droppedOriginal.Loaded.State.Items.Single(item => item.ItemId == filler.Id).Count == 2,
+            "abandoning the task after a PVF change reclaims the old dependency and preserves the newly listed item");
+        Check(reopened.ChangeQuest(account.Id, oldDependency.Character.Id, template, variant, revisedCatalog, new(31, 201))
+                .Loaded.State.ActiveQuests.Single().AcceptedTrigger?.Matches(revisedQuest) == true
+            && reopened.UpdateQuestTrigger(account.Id, oldDependency.Character.Id, template, variant, revisedCatalog, new(33, 201))
+                is { Error: 0, Trigger: 0 },
+            "abandoning and reaccepting records the new conditions and permits progress again");
+
+        var emptyDependency = StockFiller(Create("EmptyDependency", 33, [27]));
+        Check(Act(emptyDependency, 31, 28).Error == 0, "accept quest28 with an explicitly empty dependency list");
+        var emptySnapshot = reopened.LoadCharacter(account.Id, emptyDependency.Character.Id, template, variant).State.ActiveQuests.Single();
+        var droppedEmpty = DropRevised(emptyDependency, 28);
+        Check(emptySnapshot.AcceptedDependencies is { Length: 0 } && droppedEmpty.Error == 0 && droppedEmpty.Removed.Count == 0
+            && droppedEmpty.Loaded.State.Items.Single(item => item.ItemId == filler.Id).Count == 2,
+            "a persisted empty snapshot prevents reclaiming a dependency introduced after acceptance");
+
+        var legacy = StockFiller(Create("LegacyDependency"));
+        PersistFixture(legacy with { State = legacy.State with { ActiveQuests = [new WorldQuest(0, 201, 1)] } });
+        var droppedLegacy = DropRevised(legacy, 201);
+        Check(droppedLegacy.Error == 0 && droppedLegacy.Removed.Count == 1
+            && droppedLegacy.Loaded.State.Items.Single(item => item.ItemId == filler.Id).Count == 1,
+            "older saves without a dependency snapshot retain their existing current-PVF fallback");
+
+        var mismatch = StockFiller(Create("DependencyDrift"));
+        var mismatchedState = mismatch.State with
+        {
+            ActiveQuests = [new WorldQuest(0, 201, 1) { AcceptedDependencies = [new(filler.Id, 1, 1)] }]
+        };
+        PersistFixture(mismatch with { State = mismatchedState });
+        string beforeMismatch = JsonSerializer.Serialize(Reload(mismatch).State);
+        bool rejected = false;
+        try { _ = DropRevised(mismatch, 201); }
+        catch (InvalidDataException) { rejected = true; }
+        Check(rejected && JsonSerializer.Serialize(Reload(mismatch).State) == beforeMismatch,
+            "abandonment cannot remove anything if a dependency's saved category conflicts with its current definition");
+
+        const string questIndexPath = "n_quest/quest.lst";
+        var questIndex = archive.Tokens(questIndexPath);
+        int orphanIndex = Enumerable.Range(0, questIndex.Count / 2).Select(row => row * 2)
+            .Single(at => questIndex[at].Integer == 201);
+        int indexStart = questIndex[orphanIndex].SourceOffset, indexEnd = questIndex[orphanIndex + 1].SourceOffset + 5;
+        byte[] indexBytes = archive.Read(questIndexPath);
+        string orphanPath = Path.Combine(directory, "quest-removed.pvf");
+        NativePvfFixture.Write(archive, orphanPath, new Dictionary<string, byte[]>
+        {
+            [questIndexPath] = indexBytes.Take(indexStart).Concat(indexBytes.Skip(indexEnd)).ToArray()
+        });
+        using var orphanArchive = new NativePvfArchive(orphanPath);
+        var orphanCatalog = NativeQuestCatalog.Load(orphanArchive);
+        var orphan = StockFiller(Create("RemovedQuest"));
+        Check(orphanCatalog.Find(201) == null && Act(orphan, 31).Error == 0,
+            "accept before removing the quest from an isolated archive index");
+        var orphanLoaded = reopened.LoadCharacter(account.Id, orphan.Character.Id, template, orphanArchive);
+        Check(orphanLoaded.State.ActiveQuests.Single().QuestId == 201,
+            "reading a character during a temporary definition omission preserves the saved task");
+        var droppedOrphan = reopened.ChangeQuest(account.Id, orphan.Character.Id, template, orphanArchive, orphanCatalog, new(32, 201));
+        Check(droppedOrphan.Error == 0 && droppedOrphan.Removed.Count == 1
+            && droppedOrphan.Loaded.State.ActiveQuests.Length == 0 && droppedOrphan.Loaded.State.ClearedQuests[201] == 0
+            && !droppedOrphan.Loaded.State.Items.Any(item => item.ItemId == 3080)
+            && droppedOrphan.Loaded.State.Items.Single(item => item.ItemId == filler.Id).Count == 2,
+            "explicit orphan abandonment reclaims only snapshotted dependencies and does not complete the task");
+        var legacyOrphan = StockFiller(Create("LegacyRemoved"));
+        PersistFixture(legacyOrphan with { State = legacyOrphan.State with { ActiveQuests = [new WorldQuest(0, 201, 1)] } });
+        var droppedLegacyOrphan = reopened.ChangeQuest(account.Id, legacyOrphan.Character.Id, template, orphanArchive, orphanCatalog, new(32, 201));
+        Check(droppedLegacyOrphan.Error == 0 && droppedLegacyOrphan.Removed.Count == 0
+            && droppedLegacyOrphan.Loaded.State.ActiveQuests.Length == 0 && Reload(legacyOrphan).State.Items.SequenceEqual(legacyOrphan.State.Items),
+            "an old orphan with no recorded dependencies clears only its active slot");
         Console.WriteLine("PASS real quest dependencies, collection spend, job-filtered reward choices, native error codes and atomic rollback");
     }
     private static void Check(bool value, string operation)

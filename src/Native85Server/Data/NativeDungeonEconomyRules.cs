@@ -18,12 +18,11 @@ internal sealed class NativeDungeonEconomyRules
     { PartyExperience = party; DifficultyExperience = difficulty; RankExperience = rank; MonsterExperience = monster; ClearExperience = clear; }
     internal static NativeDungeonEconomyRules Load(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/serverparameter.etc");
+        const string resource = "etc/serverparameter.etc";
+        var tokens = archive.Tokens(resource);
         float[] Row(string tag, int count)
         {
-            int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5 && pair.token.Text == tag)
-                .Select(pair => pair.at).SingleOrDefault(-1);
-            if (start < 0) throw new InvalidDataException($"原生副本经验参数缺少 {tag}。");
+            int start = NativePvfSections.FindUnique(tokens, resource, tag);
             int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
             var values = tokens.Skip(start + 1).Take(end - start - 1).Select(token => token.Type switch
             { 2 => (float)token.Integer, 4 => token.Float, _ => throw new InvalidDataException($"经验参数类型无效：{tag}") }).ToArray();

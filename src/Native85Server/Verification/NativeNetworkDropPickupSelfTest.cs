@@ -24,7 +24,8 @@ internal static class NativeNetworkDropPickupSelfTest
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         using var log = new StringWriter();
         await using var host = new ServerHost(archive, directory, log,
-            tutorialDropGenerator: currentArchive => NativeTutorialMonsterDropGenerator.CreateForTest(currentArchive, seed));
+            tutorialDropGenerator: currentArchive => NativeTutorialMonsterDropGenerator.CreateForTest(currentArchive, seed),
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
         await client.Login("wire-drop-pickup");
         await client.Select();

@@ -3,6 +3,8 @@ using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
+internal readonly record struct TutorialBossCheckResult(bool Accepted, bool Depleted);
+
 internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
     int initialDropUniqueId,
     Dictionary<ushort, TutorialMonster> monsters)
@@ -29,6 +31,9 @@ internal sealed class TutorialRun : INativeDungeonRun
     private readonly Dictionary<(int X, int Y), TutorialRoom> _rooms = [];
     private int _nextUid;
     private readonly Dictionary<ushort, TutorialMonster> _deadBosses = [];
+    // CBattle_Field::map_order_ contains the boss UIDs assigned while rooms
+    // are assembled. A successful CMD117 consumes its actual UID once.
+    private readonly HashSet<ushort> _pendingBossChecks = [];
     private readonly int _startMap;
     private readonly NativeTutorialMonsterDropGenerator? _monsterDrops;
     internal bool ClearNotificationSent { get; private set; }
@@ -66,7 +71,12 @@ internal sealed class TutorialRun : INativeDungeonRun
             throw new InvalidDataException("Tutorial monster UIDs exceed the native 16-bit range.");
         var monsters = new Dictionary<ushort, TutorialMonster>();
         foreach (var template in templates)
-            monsters.Add(checked((ushort)_nextUid++), template);
+        {
+            ushort uid = checked((ushort)_nextUid++);
+            monsters.Add(uid, template);
+            if (NativeDungeonKillStatistics.MonsterRole(template.Kind) == 3)
+                _pendingBossChecks.Add(uid);
+        }
         var room = new TutorialRoom(x, y, mapId, Random.Shared.Next(1, int.MaxValue),
             NativeLibcRandom.Shared.GetRandInt(60000), monsters);
         bool hasObjectItemActions = _scene.SpecialPassiveItemDrops.TryGetValue(mapId, out var actions)
@@ -161,9 +171,19 @@ internal sealed class TutorialRun : INativeDungeonRun
         return true;
     }
 
-    internal bool CheckBossDeath(TutorialBossCheckRequest request) =>
-        ClearNotificationSent && _deadBosses.TryGetValue(request.MonsterUid, out var monster)
-            && monster.Id == request.MonsterId;
+    internal TutorialBossCheckResult CheckBossDeath(TutorialBossCheckRequest request)
+    {
+        // Dispatcher_BossDieCheck::process matches only map_order_'s UID.
+        // Its first u16 is merely client-reported: 0xffff is a hack-audit
+        // signal, not a comparison with the PVF monster template or a reason
+        // to deny an otherwise valid UID. Retain actual death authority here
+        // and consume the pending UID so a replay cannot succeed twice.
+        // A boss can die before the room's remaining ordinary enemies; no
+        // dungeon-clear notification is required for this acknowledgment.
+        if (!_deadBosses.ContainsKey(request.MonsterUid)
+            || !_pendingBossChecks.Remove(request.MonsterUid)) return new(false, false);
+        return new(true, _pendingBossChecks.Count == 0);
+    }
 
     internal void RecordSkillUse() => SkillsUsed = checked(SkillsUsed + 1);
 

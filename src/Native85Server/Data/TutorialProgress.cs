@@ -10,8 +10,9 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
-            if (scene.NoFatigue) return loaded;
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            if (scene.NoFatigue) { transaction.Commit(); return loaded; }
             // Native fatigue_acceleration::ConsumeFatigue's ordinary charge
             // is one without an active personal acceleration benefit.
             var updated = loaded.State with
@@ -20,7 +21,6 @@ internal sealed partial class LocalStore
                 UsedFatigue = unchecked((ushort)(loaded.State.UsedFatigue + 1))
             };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return loaded with { State = updated };
         }
@@ -51,12 +51,9 @@ internal sealed partial class LocalStore
             WorldState state;
             using (var row = command.ExecuteReader())
             {
-                if (!row.Read() || row.GetString(0) != "native85-world-v1")
-                    throw new InvalidDataException("教程升级缺少合法世界状态。");
-                state = JsonSerializer.Deserialize<WorldState>(row.GetString(1))
-                    ?? throw new InvalidDataException("教程升级世界状态损坏。");
+                if (!row.Read()) throw new InvalidDataException("教程升级缺少合法世界状态。");
+                state = ReadWorldState(row, characterId, accountId);
             }
-            ValidateWorldState(character, state);
             int targetExp = NativeCharacterInitialData.LevelExperience(archive, 2);
             int spGain = NativeCharacterInitialData.SpAtLevelUp(archive, 2);
             if (targetExp <= 0 || spGain < 0 || state.Experience >= targetExp)

@@ -18,7 +18,7 @@ internal sealed partial class LocalStore
             if (definition.InventoryCategory is 5 or 6 or 7 or 8)
                 throw new InvalidDataException("成品物品须由独立时装或宠物背包处理。");
             if (reward.Stackable != definition.Stackable || !reward.Stackable && reward.Count != 1
-                || items.Any(item => item.ItemId == reward.ItemId && item.Stackable != definition.Stackable))
+                || HasConflictingItemKind(items, definition))
                 throw new InvalidDataException("成品物品的类别与原生 PVF 冲突。");
             if (reward.Count > definition.StackLimit) return false;
 
@@ -27,13 +27,11 @@ internal sealed partial class LocalStore
             int slot = -1, existingIndex = -1;
             if (definition.Stackable)
             {
-                // Native stack owners inspect only the first matching stack
-                // in each space. A stack-limit failure is terminal, even if
-                // another stack/empty slot could hold the incoming quantity.
+                // A capacity failure on the first compatible stack is terminal.
                 foreach (int[] space in new[] { quick, corresponding })
                 {
                     existingIndex = space.Select(candidate => items.FindIndex(item => item.Location == "main"
-                        && item.Slot == candidate && item.ItemId == reward.ItemId)).FirstOrDefault(index => index >= 0, -1);
+                        && item.Slot == candidate && item.CanStackWith(reward))).FirstOrDefault(index => index >= 0, -1);
                     if (existingIndex < 0) continue;
                     var existing = items[existingIndex];
                     if (int.MaxValue - reward.Count <= existing.Count) { existingIndex = -1; continue; }

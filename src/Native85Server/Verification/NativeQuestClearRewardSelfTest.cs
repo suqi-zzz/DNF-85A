@@ -31,8 +31,14 @@ internal static class NativeQuestClearRewardSelfTest
         var account = store.Login("isolated-quest-clear", 20, 1);
         Check(store.Create(account, "QuestClear"u8.ToArray(), template) == 0, "create actual isolated quest owner");
         var character = store.Characters(account.Id).Single(); var owner = store.LoadCharacter(account.Id, character.Id, template, archive);
-        owner = owner with { State = owner.State with { Money = 1000, ActiveQuests = [new(0, 201, 1)] } };
-        var factory = new NativeItemFactory(17, 1);
+        var definition = quests.Find(201)!;
+        var accepted = new WorldQuest(0, definition.Id, 1)
+        {
+            AcceptedTrigger = new(definition.TriggerType, definition.TriggerSubtype, definition.Conditions.ToArray())
+        };
+        owner = owner with { State = owner.State with { Money = 1000, ActiveQuests = [accepted] } };
+        var itemTime = new FixedItemTime();
+        var factory = new NativeItemFactory(17, 1, itemTime);
         var plan = NativeQuestClearRewards.Generate(owner, 1, 0, archive, factory);
         Check(plan.Items.Length == 3 && plan.Items[0].Item is { ItemId: 8474, Count: 2 }
             && plan.Items[1].Item is { ItemId: 1055, Count: 2 }
@@ -54,6 +60,34 @@ internal static class NativeQuestClearRewardSelfTest
             "a zero trigger suppresses clear items and a retained plan cannot replace a changed actual quest slot");
         var wildcard = NativeQuestClearRewards.Generate(owner, 2, 4, archive, new(17, 1));
         Check(wildcard.Items.Single().Item is { ItemId: 8474, Count: 5 }, "the native minus-one difficulty sentinel remains a wildcard");
+
+        string driftedPath = Path.Combine(directory, "quest-clear-trigger.pvf");
+        NativePvfFixture.Write(archive, driftedPath, new Dictionary<string, byte[]>
+        {
+            [definition.Resource] = NativePvfFixture.ChangeAfter(archive, definition.Resource, "[int data]", 1, 8474)
+        });
+        using var drifted = new NativePvfArchive(driftedPath);
+        var driftedDefinition = NativeQuestCatalog.Load(drifted).Find(definition.Id)!;
+        var driftedFactory = new NativeItemFactory(17, 1, itemTime);
+        var stalePlan = NativeQuestClearRewards.Generate(owner, 1, 0, drifted, driftedFactory);
+        var skipped = NativeQuestClearRewards.Apply(stalePlan, owner, 1, 0, drifted);
+        Check(!accepted.AcceptedTrigger!.Matches(driftedDefinition) && definition.ClearRewards.SequenceEqual(driftedDefinition.ClearRewards)
+            && stalePlan.Sources.Length == 0 && stalePlan.Items.Length == 0 && skipped.Receipts.Count == 0
+            && ReferenceEquals(owner.State, skipped.State) && driftedFactory.Random.NextInt31() == 1804289383,
+            "a PVF trigger edit excludes the old acceptance without changing progress, inventory, luck, or the random stream");
+        var refreshedQuest = accepted with
+        {
+            AcceptedTrigger = new(driftedDefinition.TriggerType, driftedDefinition.TriggerSubtype, driftedDefinition.Conditions.ToArray())
+        };
+        var refreshedOwner = owner with { State = owner.State with { ActiveQuests = [refreshedQuest] } };
+        var refreshedPlan = NativeQuestClearRewards.Generate(refreshedOwner, 1, 0, drifted, new(17, 1, itemTime));
+        Check(refreshedPlan.Items.SequenceEqual(plan.Items)
+            && NativeQuestClearRewards.Apply(refreshedPlan, refreshedOwner, 1, 0, drifted).Receipts.Count == plan.Items.Length
+            && InvalidRejected(() => NativeQuestClearRewards.Apply(refreshedPlan, owner, 1, 0, drifted)),
+            "a plan under the new condition applies only when the saved trigger belongs to that condition");
+        var legacyOwner = owner with { State = owner.State with { ActiveQuests = [accepted with { AcceptedTrigger = null }] } };
+        Check(NativeQuestClearRewards.Generate(legacyOwner, 1, 0, drifted, new(17, 1, itemTime)).Items.SequenceEqual(plan.Items),
+            "legacy saves without an acceptance snapshot still use the selected archive");
 
         var oldPotion = NativeItemFactory.Standalone.CreateDefault(catalog.Get(8474), 998, 3);
         owner = owner with { State = owner.State with { Items = [..owner.State.Items, oldPotion] } };
@@ -153,6 +187,11 @@ internal static class NativeQuestClearRewardSelfTest
             && rareStore.LoadCharacter(rareAccount.Id, rareCharacter.Id, rareTemplate, updated).State.LuckPoint == expectedPoint,
             "a known original luck value, post-EXP level, quest gear and receipt commit together and survive reloading without a second deduction");
         Console.WriteLine("PASS 原生任务通关六列PVF/随机顺序、成品入包、幸运点副作用、真实准备事务及重放/版本隔离；未部署");
+    }
+
+    private sealed class FixedItemTime : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(2026, 11, 19, 0, 0, 0, TimeSpan.Zero);
     }
 
     private static TutorialRun CompletedLorien(NativePvfArchive archive, byte job)

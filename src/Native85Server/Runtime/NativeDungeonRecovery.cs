@@ -21,7 +21,8 @@ internal sealed record NativeDungeonRecoveryResult(IReadOnlyList<NativeRecovered
 internal sealed class NativeDungeonRecovery(LocalStore store, TimeProvider? time = null)
 {
     private readonly TimeProvider _time = time ?? TimeProvider.System;
-    internal NativeDungeonRecoveryResult RecoverDue(int? accountId = null, int? characterId = null)
+    internal NativeDungeonRecoveryResult RecoverDue(int? accountId = null, int? characterId = null,
+        IReadOnlyDictionary<string, string>? includedRoundVersions = null)
     {
         long now = _time.GetUtcNow().ToUnixTimeMilliseconds();
         var recovered = new List<NativeRecoveredDungeonRound>(); var failures = new List<NativeDungeonRecoveryFailure>();
@@ -29,7 +30,10 @@ internal sealed class NativeDungeonRecovery(LocalStore store, TimeProvider? time
         var archives = new Dictionary<string, (NativePvfArchive Archive, IReadOnlyDictionary<byte, CharacterTemplate> Templates)>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (var pending in store.PendingDungeonRounds(accountId, characterId))
+            var scan = store.ScanPendingDungeonRounds(accountId, characterId, includedRoundVersions);
+            foreach (var failure in scan.Failures)
+                failures.Add(new(failure.RunId ?? Guid.Empty, $"run_id={failure.RawRunId}: {failure.Error}"));
+            foreach (var pending in scan.Rounds)
             {
                 try
                 {
@@ -45,7 +49,7 @@ internal sealed class NativeDungeonRecovery(LocalStore store, TimeProvider? time
                         catch { archive.Dispose(); throw; }
                         archives.Add(pending.ArchiveHash, resources);
                     }
-                    var stored = store.LoadDungeonRound(pending.RunId, resources.Archive); int transitions = 0;
+                    var stored = store.LoadDungeonRound(pending.RunId, resources.Archive, pending.BackupVersion); int transitions = 0;
                     for (int step = 0; !stored.Settled && stored.Document.Cards.Phase != 5 && step < 3; step++)
                     {
                         var cards = stored.Document.Cards;
@@ -55,13 +59,13 @@ internal sealed class NativeDungeonRecovery(LocalStore store, TimeProvider? time
                         // Catch up at the original due boundary. A long stop
                         // must not grant a fresh30+30+4-second wait on restart.
                         var change = store.AdvanceDungeonCards(pending.RunId, resources.Archive, resources.Templates,
-                            NativeDungeonCardOperation.Timeout, 0, 0, due);
+                            NativeDungeonCardOperation.Timeout, 0, 0, due, expectedVersion: stored.BackupVersion);
                         if (change.Stored.Revision == stored.Revision) { stored = change.Stored; break; }
                         transitions++; stored = change.Stored; cardCommits.Add(change);
                     }
                     NativeDungeonClearPaid? payout = null;
                     if (!stored.Settled && stored.Document.Cards.Phase == 5)
-                    { payout = store.PayDungeonClear(pending.RunId, resources.Archive, resources.Templates); stored = payout.Stored; }
+                    { payout = store.PayDungeonClear(pending.RunId, resources.Archive, resources.Templates, stored.BackupVersion); stored = payout.Stored; }
                     recovered.Add(new(pending.RunId, stored.Document.Cards.Phase, stored.Settled, transitions, payout)
                     {
                         NextDeadlineMilliseconds = stored.Settled ? null : stored.Document.Cards.Phase == 4

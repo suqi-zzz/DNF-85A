@@ -44,8 +44,9 @@ internal static class NativePreparedInventorySelfTest
 
         var existingSeed = potion with { Slot = 65, Count = 3, Attributes = 160, Durability = 4321 };
         Check(LocalStore.TryInsertPreparedItems(empty with { Items = [existingSeed] }, [potion], catalog, out var merged)
-            && merged.State.Items.Single() == existingSeed with { Count = 5 },
-            "stacking changes quantity without replacing the existing item's persisted instance fields");
+            && merged.State.Items.Contains(existingSeed)
+            && merged.State.Items.Contains(potion with { Slot = 3 }),
+            "prepared rewards preserve both stacks when their attributes and expiration differ");
         foreach (ushort capacity in new ushort[] { 0, 8, 16 })
         {
             var filled = empty with { InventoryCapacity = capacity, Items = catalog.Get(boots.ItemId).StorageSlots(capacity)

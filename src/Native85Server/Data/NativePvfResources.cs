@@ -1,6 +1,6 @@
 namespace Native85Server.Data;
 
-/// <summary>All related readers are built from one immutable archive generation.</summary>
+/// <summary>Resource readers use one immutable archive generation.</summary>
 internal sealed class NativePvfResources : IDisposable
 {
     internal NativePvfArchive Archive { get; }
@@ -14,12 +14,14 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeInitialQuestCatalog InitialQuests { get; }
     internal NativeQuestRewardRules QuestRewards { get; }
     internal NativeTownCatalog Towns { get; }
+    internal NativeTownTravelCatalog TownTravel { get; }
     internal NativeExpertJobCatalog ExpertJobs { get; }
     internal NativeSkillCatalog Skills { get; }
     internal NativeDungeonRankRules Ranks { get; }
     internal NativeWorldMapCatalog WorldMaps { get; }
-    internal NativeMapCatalog Maps => NativeMapCatalog.Load(Archive);
+    internal NativeMapCatalog Maps => NativeMapCatalog.For(Archive);
     internal NativeDungeonCatalog Dungeons { get; }
+    internal NativeGlobalTutorialCatalog GlobalTutorials { get; }
     internal NativeClearRewardRules ClearRewards { get; }
     internal NativeMonsterDropRules MonsterDrops { get; }
     internal NativeItemFarmingRules ItemFarming { get; }
@@ -44,7 +46,8 @@ internal sealed class NativePvfResources : IDisposable
             Channels = ChannelCatalog.Enabled(Archive);
             if (Channels.Count == 0) throw new InvalidDataException("PVF 没有当前希罗克大区的频道。");
             Templates = CharacterTemplates.Load(Archive);
-            Tutorial = NativeTutorial.Load(Archive, 11, NativeMapCatalog.Load(Archive));
+            NativeCharacterSkillGrants.For(Archive).ValidateJobs(Templates.Keys);
+            Tutorial = NativeTutorial.Load(Archive, 11, Maps);
             TutorialInfo = NativeTutorialInfo.Load(Archive, Tutorial.Job);
             TutorialRewards = NativeTutorialRewards.Load(Archive);
             QuestDialogs = NativeQuestDialogCatalog.Load(Archive);
@@ -52,11 +55,17 @@ internal sealed class NativePvfResources : IDisposable
             InitialQuests = NativeInitialQuestCatalog.For(Quests);
             QuestRewards = NativeQuestRewardRules.Load(Archive);
             Towns = NativeTownCatalog.For(Archive);
+            TownTravel = NativeTownTravelCatalog.For(Archive);
+            _ = NativeNpcShopCatalog.For(Archive);
+            _ = NativeTownEconomyRules.For(Archive);
+            _ = NativeCeraCatalog.For(Archive);
             ExpertJobs = NativeExpertJobCatalog.For(Archive);
             Skills = NativeSkillCatalog.For(Archive);
+            Skills.ValidateJobs(Templates.Keys);
             Ranks = NativeDungeonRankRules.Load(Archive);
             WorldMaps = NativeWorldMapCatalog.For(Archive);
             Dungeons = NativeDungeonCatalog.For(Archive);
+            GlobalTutorials = NativeGlobalTutorialCatalog.For(Archive);
             ClearRewards = NativeClearRewardRules.Load(Archive);
             MonsterDrops = NativeMonsterDropRules.For(Archive, ClearRewards);
             ItemFarming = NativeItemFarmingRules.For(Archive);
@@ -64,6 +73,13 @@ internal sealed class NativePvfResources : IDisposable
             ChatEmoticons = NativeChatEmoticonCatalog.Load(Archive);
             Economy = NativeDungeonEconomyRules.Load(Archive);
             ChannelScript = global::Native85Server.Data.ChannelScript.Export(Archive, ChannelCatalog.ActiveServerGroup);
+        }
+        catch (FileNotFoundException error)
+        {
+            Archive.Dispose();
+            // The archive is already open. Catalog reads at this stage only
+            // access its entries, so a missing resource belongs to its bytes.
+            throw new InvalidDataException(error.Message, error);
         }
         catch { Archive.Dispose(); throw; }
     }

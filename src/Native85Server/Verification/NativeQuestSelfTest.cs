@@ -49,7 +49,8 @@ internal static class NativeQuestSelfTest
         Check(Change(31, 4635).Error == 1 && Change(31, 65535).Error == 1,
             "missing prerequisites and unknown quest IDs cannot grant progress");
         var accepted = Change(31, 4634);
-        Check(accepted.Error == 0 && accepted.Trigger == 1 && accepted.Loaded.State.ActiveQuests.Single() == new WorldQuest(0, 4634, 1)
+        Check(accepted.Error == 0 && accepted.Trigger == 1 && accepted.Loaded.State.ActiveQuests.Single()
+                is { Slot: 0, QuestId: 4634, Trigger: 1, AcceptedDependencies.Length: 0 }
             && accepted.Loaded.State.Items.SequenceEqual(initial.State.Items), "accept real first quest without unrelated inventory changes");
         using (var meetNpcRequest = new PacketWriter())
         {
@@ -132,6 +133,7 @@ internal static class NativeQuestSelfTest
             "equipping actual quest-created equipment preserves its persisted seed and identity through the native swap owner");
         Check(Change(31, 4635).Error == 0, "first completion actually unlocks the PVF prerequisite of the next quest");
         store.UpdateQuestTrigger(account.Id, role.Id, templates[11], archive, catalog, new(33, 4635));
+        VerifyRewardRange(archive, directory, store, account, role, templates[11], catalog.Find(4635)!);
         var nextFinished = store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4635));
         Check(nextFinished.Error == 0 && nextFinished.Loaded.Character.Level == 2 && nextFinished.Loaded.State.Experience == 1092
             && nextFinished.Loaded.State.Money == 10 && nextFinished.Loaded.State.QuestPoints == 10
@@ -518,6 +520,8 @@ internal static class NativeQuestSelfTest
             Check(urgentAccepted.Error == 0 && urgentAccepted.Trigger == catalog.Find(selectedUrgentId)!.InitialTrigger()
                 && urgentAccepted.Loaded.State.UrgentQuestIndex == urgent.QuestId,
                 $"profession-{job} CMD31 accepts the selected urgent quest while retaining its urgent-list identity");
+            if (job == 0)
+                VerifyInvalidUrgentMarker(archive, directory, path, store, template, urgentAccepted.Loaded, catalog.Find(selectedUrgentId)!);
         }
         Console.WriteLine($"PASS PVF CMD451 urgent selection, epic blocker, persistence, NOTI21 and CMD31 acceptance for all 12 professions; first eligible level={firstUrgentLevel}");
         Console.WriteLine("PASS actual PVF opening-quest accept/trigger/reward transaction for all 12 professions");
@@ -526,6 +530,56 @@ internal static class NativeQuestSelfTest
             && boosted.State.Sp == initial.State.Sp + Enumerable.Range(2, 49).Sum(level => NativeCharacterInitialData.SpAtLevelUp(archive, level)),
             "experience crossing multiple levels uses all actual SP rows and the native level50 SFP boundary");
         Console.WriteLine("PASS native quest ownership, prerequisites, accept/give-up transactions and persisted CMD4 slots");
+    }
+
+    private static void VerifyInvalidUrgentMarker(NativePvfArchive source, string directory, string database,
+        LocalStore store, CharacterTemplate template, LoadedCharacter original, NativeQuestDefinition waiting)
+    {
+        const string questIndexPath = "n_quest/quest.lst";
+        var index = source.Tokens(questIndexPath);
+        int row = Enumerable.Range(0, index.Count / 2).Select(entry => entry * 2).Single(at => index[at].Integer == waiting.Id);
+        byte[] indexBytes = source.Read(questIndexPath);
+        byte[] indexWithoutWaiting = [.. indexBytes.AsSpan(0, index[row].SourceOffset), .. indexBytes.AsSpan(index[row + 1].SourceOffset + 5)];
+        byte[] regraded = NativePvfFixture.ChangeStringAfter(source, waiting.Resource, "[grade]", 1, "[common unique]");
+        var variants = new[]
+        {
+            (Name: "urgent-removed.pvf", Entry: questIndexPath, Bytes: indexWithoutWaiting),
+            (Name: "urgent-regraded.pvf", Entry: waiting.Resource, Bytes: regraded)
+        };
+        int accountId = original.Character.AccountId;
+        int characterId = original.Character.Id;
+        string active = JsonSerializer.Serialize(original.State.ActiveQuests);
+        foreach (var (name, entry, bytes) in variants)
+        {
+            string archivePath = Path.Combine(directory, name);
+            NativePvfFixture.Write(source, archivePath, new Dictionary<string, byte[]> { [entry] = bytes });
+            using var variant = new NativePvfArchive(archivePath);
+            var updatedCatalog = NativeQuestCatalog.Load(variant);
+            PersistUrgentProgress(database, characterId, original);
+            var loaded = store.LoadCharacter(accountId, characterId, template, variant);
+            var withoutWaiting = loaded with { State = loaded.State with { UrgentQuestIndex = null } };
+            Check(updatedCatalog.WaitingUrgentQuest(loaded.State) == null
+                && ReadAcceptable(QuestPackets.AcceptableList(loaded, updatedCatalog))
+                    .SetEquals(ReadAcceptable(QuestPackets.AcceptableList(withoutWaiting, updatedCatalog)))
+                && JsonSerializer.Serialize(updatedCatalog.ResetUrgentQuestWaitingList(loaded).State)
+                    == JsonSerializer.Serialize(withoutWaiting.State),
+                "an invalid waiting marker is omitted from the projection and the level-up reset clears only that marker");
+
+            var blocked = loaded with { Character = loaded.Character with { Level = 26 } };
+            PersistUrgentProgress(database, characterId, blocked);
+            var refused = store.RequestUrgentQuest(accountId, characterId, template, variant, updatedCatalog);
+            Check(refused is { Error: 1, QuestId: null }
+                && store.LoadCharacter(accountId, characterId, template, variant).State.UrgentQuestIndex == waiting.Id,
+                "a request without a replacement preserves the saved marker");
+
+            PersistUrgentProgress(database, characterId, original);
+            var replaced = store.RequestUrgentQuest(accountId, characterId, template, variant, updatedCatalog);
+            var reopened = new LocalStore(database).LoadCharacter(accountId, characterId, template, variant);
+            Check(replaced.Error == 0 && replaced.QuestId != waiting.Id && replaced.QuestId == reopened.State.UrgentQuestIndex
+                && updatedCatalog.WaitingUrgentQuest(reopened.State)?.Id == replaced.QuestId
+                && JsonSerializer.Serialize(reopened.State.ActiveQuests) == active,
+                "a successful selection replaces the waiting marker and preserves all saved active quests");
+        }
     }
 
     private static LoadedCharacter WithUrgentPrerequisites(LoadedCharacter loaded, int[] prerequisiteIds)
@@ -556,6 +610,42 @@ internal static class NativeQuestSelfTest
         command.Parameters.AddWithValue("$id", characterId);
         if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("Could not persist isolated urgent-test character progress.");
         transaction.Commit();
+    }
+
+    private static void VerifyRewardRange(NativePvfArchive archive, string directory, LocalStore store,
+        LocalAccount account, LocalCharacter role, CharacterTemplate template, NativeQuestDefinition quest)
+    {
+        const string resource = "n_quest/questparameter.etc";
+        var tokens = archive.Tokens(resource);
+        int difficulty = NativePvfSections.FindUnique(tokens, resource, "[difficulty]");
+        int weightAt = Enumerable.Range(difficulty + 1, tokens.Count - difficulty - 1)
+            .TakeWhile(index => tokens[index].Type != 5)
+            .Single(index => tokens[index].Type == 7 && tokens[index].Text == quest.Difficulty) + 1;
+        int expAt = NativePvfSections.FindUnique(tokens, resource, "[exp reward table]") + 1 + quest.MinimumLevel;
+        var bytes = NativePvfFixture.ChangeToken(archive, resource, tokens[weightAt], int.MaxValue);
+        bytes = NativePvfFixture.ChangeToken(archive, resource, tokens[expAt], int.MaxValue, bytes);
+        string path = Path.Combine(directory, "quest-reward-range.pvf");
+        NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]> { [resource] = bytes });
+        using var variant = new NativePvfArchive(path);
+        var before = store.LoadCharacter(account.Id, role.Id, template, archive);
+        bool rejected = false;
+        try
+        {
+            _ = store.FinishQuest(account.Id, role.Id, template, variant, NativeQuestCatalog.Load(variant),
+                NativeQuestRewardRules.Load(variant), new(34, checked((ushort)quest.Id)));
+        }
+        catch (InvalidDataException error)
+        {
+            rejected = error.Message.Contains(quest.Id.ToString(), StringComparison.Ordinal);
+        }
+        var after = store.LoadCharacter(account.Id, role.Id, template, archive);
+        Check(rejected && JsonSerializer.Serialize(after) == JsonSerializer.Serialize(before),
+            "an out-of-range PVF reward leaves the active quest, balance and inventory intact");
+
+        var nearLimit = before with { State = before.State with { Experience = int.MaxValue - 1 } };
+        var capped = NativeExperience.Add(nearLimit, 2, template, archive);
+        Check(capped.Character.Level == 85 && capped.State.Experience == NativeCharacterInitialData.LevelExperience(archive, 85),
+            "the intermediate experience sum can exceed Int32 when the final value is capped by the PVF");
     }
 
     private static void Check(bool value, string operation)

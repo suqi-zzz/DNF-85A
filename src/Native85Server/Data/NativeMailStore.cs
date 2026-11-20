@@ -1,0 +1,447 @@
+using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Native85Server.Protocol;
+
+namespace Native85Server.Data;
+
+internal sealed record NativeMailRecipient(LocalCharacter Character, byte Sex);
+internal sealed record NativeMailIssue(int PostalId, int ReceiverId, string Code, string Message);
+internal sealed record NativeMailRow(int Id, int ReceiverId, int SenderId, byte[] SenderName, byte[] Text,
+    int Money, WorldItem? Item, int CreatedUtc, long ExpiresUtc, bool Claimed, ushort LetterState)
+{
+    internal NativeMailIssue? AttachmentIssue { get; init; }
+    internal NativeMailIssue? DisplayIssue { get; init; }
+}
+internal sealed record NativeMailPage(IReadOnlyList<NativeMailRow> Rows, int Pending, bool Incremental)
+{
+    internal IReadOnlyList<NativeMailRow> SavedLetters { get; init; } = [];
+    internal IReadOnlyList<NativeMailIssue> Issues { get; init; } = [];
+}
+internal sealed class NativeMailCursor
+{
+    internal int LastId { get; set; }
+}
+internal sealed record NativeMailSendResult(LoadedCharacter Loaded, byte Error, NativeMailRecipient? Receiver = null,
+    int PostalId = 0, bool Replayed = false)
+{
+    internal NativeMailIssue? AttachmentIssue { get; init; }
+}
+internal sealed record NativeMailClaimResult(LoadedCharacter Loaded, byte Error, IReadOnlyList<int> Slots)
+{
+    internal NativeMailIssue? AttachmentIssue { get; init; }
+}
+
+internal sealed partial class LocalStore
+{
+    private static void CreateMailSchema(SqliteConnection db, SqliteTransaction migration)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = migration;
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS native_mail(id INTEGER PRIMARY KEY AUTOINCREMENT,
+              receiver_id INTEGER NOT NULL REFERENCES characters(id), sender_id INTEGER NOT NULL,
+              sender_name BLOB NOT NULL, text BLOB NOT NULL, money INTEGER NOT NULL CHECK(money>=0),
+              item TEXT, created_utc INTEGER NOT NULL, expires_utc INTEGER NOT NULL,
+              claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0,1)),
+              letter_state INTEGER NOT NULL DEFAULT 1 CHECK(letter_state IN (0,1,2,3)));
+            CREATE INDEX IF NOT EXISTS native_mail_receiver ON native_mail(receiver_id,id);
+            CREATE TABLE IF NOT EXISTS native_mail_send_receipts(sender_id INTEGER NOT NULL REFERENCES characters(id),
+              reference TEXT NOT NULL, request_hash TEXT NOT NULL, postal_id INTEGER NOT NULL REFERENCES native_mail(id),
+              PRIMARY KEY(sender_id,reference));
+            """; cmd.ExecuteNonQuery();
+    }
+    internal NativeMailRecipient? FindMailRecipient(byte[] name)
+    {
+        using var db = Open(); return FindMailRecipient(db, null, name);
+    }
+    private static NativeMailRecipient? FindMailRecipient(SqliteConnection db, SqliteTransaction? tx, byte[] name)
+    {
+        using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = "SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,a.sex FROM characters c JOIN accounts a ON a.id=c.account_id WHERE c.name=$name AND c.slot>=0";
+        cmd.Parameters.AddWithValue("$name", name); using var r = cmd.ExecuteReader();
+        return r.Read() ? new(new(r.GetInt32(0), r.GetInt32(1), r.GetInt32(2), (byte[])r[3], r.GetByte(4), r.GetByte(5), r.GetByte(6)), r.GetByte(7)) : null;
+    }
+    private const string ValidMailExpiry = "typeof(expires_utc)='integer' AND expires_utc>=0";
+    private const string UnexpiredMail = $"({ValidMailExpiry}) AND (expires_utc=0 OR expires_utc>$now)";
+    private const string ValidMailClaimStatus = "typeof(claimed)='integer' AND claimed IN (0,1)";
+    private const string HasMailAttachment = "(item IS NOT NULL OR money>0)";
+    private const string UnclaimedMailAttachment = $"({ValidMailClaimStatus}) AND claimed=0 AND {HasMailAttachment}";
+    private const string AvailableMailAttachment = $"{UnclaimedMailAttachment} AND {UnexpiredMail}";
+    private const string SavedMailLetter = "typeof(letter_state)='integer' AND letter_state=3";
+    private const string VisibleMail = $"""
+        (letter_state=3 OR (letter_state<>0 AND (({UnexpiredMail}) OR NOT ({ValidMailExpiry}))) OR ({AvailableMailAttachment}))
+        """;
+    private const string VisibleMailDelivery = $"({VisibleMail}) AND (NOT ({SavedMailLetter}) OR ({AvailableMailAttachment}))";
+    private const string InspectableMailAttachment = $"""
+        {HasMailAttachment} AND (NOT ({ValidMailClaimStatus})
+          OR (claimed=0 AND (({UnexpiredMail}) OR NOT ({ValidMailExpiry}))))
+        """;
+    private const string MailProjection = $"""
+        id,receiver_id,sender_id,
+        CASE WHEN typeof(sender_name)='blob' AND length(sender_name)<=29 THEN sender_name END,
+        CASE WHEN typeof(text)='blob' AND length(text)<=511 THEN text END,money,
+        CASE WHEN {AvailableMailAttachment} THEN item END,created_utc,expires_utc,claimed,letter_state
+        """;
+
+    private static NativeMailRow ReadMailRow(SqliteDataReader row)
+    {
+        int postalId = row.GetInt32(0), receiverId = row.GetInt32(1), money = 0;
+        WorldItem? item = null;
+        NativeMailIssue? issue = null;
+        object claimStatus = row.GetValue(9);
+        if (claimStatus is not (long and (0 or 1)))
+            issue = new(postalId, receiverId, "attachment-claimed", "邮件领取状态无效。");
+        long expiry = -1;
+        if (row.GetValue(8) is long savedExpiry and >= 0)
+            expiry = savedExpiry;
+        else
+            issue ??= new(postalId, receiverId, "attachment-expiry", "邮件到期时间无效。");
+        // SQLite integer affinity can retain REAL or TEXT in older rows.
+        // A typed conversion would silently round or coerce those values.
+        if (issue == null)
+        {
+            if (row.GetValue(5) is long amount and >= 0 and <= int.MaxValue)
+                money = (int)amount;
+            else
+                issue = new(postalId, receiverId, "attachment-money", "附件金额无效或超出保存范围。");
+        }
+        if (issue == null && !row.IsDBNull(6))
+        {
+            try
+            {
+                item = JsonSerializer.Deserialize<WorldItem>(row.GetString(6));
+                if (item == null || item.ItemId <= 0 || item.Count <= 0 || item.StackLimit <= 0 || item.Count > item.StackLimit
+                    || !item.Stackable && item.Count != 1 || item.Durability is < 0 or > ushort.MaxValue
+                    || item.Slot < 0 || item.Location is not ("mail" or "main" or "equipment")
+                    || item.Identity is { Sequence: > 0xEA5F })
+                    throw new InvalidDataException("附件物品字段不完整或无效。");
+            }
+            catch (Exception error) when (error is JsonException or InvalidDataException)
+            {
+                // Keep the original row untouched for diagnosis and recovery.
+                // A malformed item blocks the complete package, including its
+                // money; otherwise a null replacement would become gold-only.
+                issue = new(postalId, receiverId, error is JsonException ? "attachment-json" : "attachment-data", error.Message);
+                item = null; money = 0;
+            }
+        }
+        bool validSender = row.GetValue(2) is long and >= 0 and <= int.MaxValue;
+        byte[]? senderName = row.GetValue(3) as byte[];
+        byte[]? text = row.GetValue(4) as byte[];
+        bool validCreated = row.GetValue(7) is long and >= 0 and <= int.MaxValue;
+        bool validLetterState = row.GetValue(10) is long and >= 0 and <= 3;
+        NativeMailIssue? displayIssue = validSender && senderName != null && text != null && validCreated && validLetterState
+            ? null : new(postalId, receiverId, "mail-display", "邮件显示字段无效或超出保存范围。");
+        return new(postalId, receiverId, validSender ? row.GetInt32(2) : 0, senderName ?? [], text ?? [], money,
+            item, validCreated ? row.GetInt32(7) : 0, expiry, claimStatus is long and 1, validLetterState ? (ushort)row.GetInt32(10) : (ushort)0)
+            { AttachmentIssue = issue, DisplayIssue = displayIssue };
+    }
+
+    private static void CheckMailOwner(SqliteConnection db, SqliteTransaction tx, int accountId, int characterId)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT 1 FROM characters WHERE id=$id AND account_id=$account AND slot>=0";
+        cmd.Parameters.AddWithValue("$id", characterId);
+        cmd.Parameters.AddWithValue("$account", accountId);
+        if (cmd.ExecuteScalar() == null) throw new InvalidDataException("邮件收件人归属不符。");
+    }
+
+    internal NativeMailPage MailPage(int accountId, int characterId, long now, NativeMailCursor cursor, bool incremental)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction(deferred: true);
+            CheckMailOwner(db, tx, accountId, characterId);
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            int after = incremental ? cursor.LastId : 0;
+            cmd.CommandText = $"SELECT {MailProjection} FROM native_mail WHERE receiver_id=$id AND id>$after AND {VisibleMailDelivery} ORDER BY id LIMIT 20";
+            cmd.Parameters.AddWithValue("$id", characterId);
+            cmd.Parameters.AddWithValue("$after", after);
+            cmd.Parameters.AddWithValue("$now", now);
+            var page = ReadMailPageRows(cmd);
+            cmd.CommandText = $"SELECT {MailProjection} FROM native_mail WHERE receiver_id=$id AND {SavedMailLetter} ORDER BY id LIMIT 10";
+            cmd.Parameters.RemoveAt("$after");
+            var saved = ReadMailPageRows(cmd);
+            var issues = new List<NativeMailIssue>();
+            foreach (var mail in page.Concat(saved).DistinctBy(mail => mail.Id))
+            {
+                if (mail.AttachmentIssue != null) issues.Add(mail.AttachmentIssue);
+                if (mail.DisplayIssue != null) issues.Add(mail.DisplayIssue);
+            }
+            int lastId = page.Count == 0 ? after : page[^1].Id;
+            int pending = CountPendingMail(db, tx, characterId, now, lastId);
+            tx.Commit();
+            cursor.LastId = lastId;
+            return new(page, pending, incremental) { SavedLetters = saved, Issues = issues };
+        }
+    }
+
+    private static List<NativeMailRow> ReadMailPageRows(SqliteCommand command)
+    {
+        using var reader = command.ExecuteReader();
+        var rows = new List<NativeMailRow>();
+        while (reader.Read()) rows.Add(ReadMailRow(reader));
+        return rows;
+    }
+
+    internal static bool MailAttachmentAvailable(NativeMailRow row, long now) =>
+        row.AttachmentIssue == null && !row.Claimed && (row.Item != null || row.Money != 0)
+        && (row.ExpiresUtc == 0 || row.ExpiresUtc > now);
+
+    internal int MailPending(int accountId, int characterId, long now, NativeMailCursor? cursor = null)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        CheckMailOwner(db, tx, accountId, characterId);
+        int count = CountPendingMail(db, tx, characterId, now, cursor?.LastId ?? 0);
+        tx.Commit();
+        return count;
+    }
+
+    private static int CountPendingMail(SqliteConnection db, SqliteTransaction tx, int characterId, long now, int after)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT COUNT(*) FROM native_mail WHERE receiver_id=$id AND id>$after AND {VisibleMailDelivery}";
+        cmd.Parameters.AddWithValue("$id", characterId);
+        cmd.Parameters.AddWithValue("$after", after);
+        cmd.Parameters.AddWithValue("$now", now);
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+    internal NativeMailSendResult SendMail(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeMailSendRequest request, DateTimeOffset now, string? reference = null)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var loaded = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            NativeMailSendResult Reject(byte error) => new(loaded, error);
+            string? fingerprint = null;
+            if (reference != null)
+            {
+                if (string.IsNullOrWhiteSpace(reference) || reference.Length > 160) return Reject(19);
+                fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request)));
+                using var receipt = db.CreateCommand(); receipt.Transaction = tx;
+                receipt.CommandText = """
+                    SELECT receipt.request_hash,receipt.postal_id,mail.sender_id
+                    FROM native_mail_send_receipts receipt
+                    LEFT JOIN native_mail mail ON mail.id=receipt.postal_id
+                    WHERE receipt.sender_id=$sender AND receipt.reference=$ref
+                    """;
+                receipt.Parameters.AddWithValue("$sender", characterId); receipt.Parameters.AddWithValue("$ref", reference);
+                using var row = receipt.ExecuteReader();
+                if (row.Read())
+                {
+                    if (row.GetValue(0) is not string savedHash || savedHash != fingerprint) return Reject(19);
+                    if (row.GetValue(1) is not long savedId || savedId is <= 0 or > int.MaxValue
+                        || row.GetValue(2) is not long savedSender || savedSender != characterId)
+                        return Reject(19) with { AttachmentIssue = new(0, 0, "send-receipt", "寄送回执引用的邮件缺失或寄件人不符。") };
+                    return new(loaded, 0, PostalId: (int)savedId, Replayed: true);
+                }
+            }
+            if (request.Name.Length is 0 or > 29 || request.Name.Contains((byte)0)
+                || request.Text.Length > 511 || request.Text.Contains((byte)0)) return Reject(19);
+            if (request.Guild != 0) return Reject(34); // requires the real guild owner
+            if (request.Money > int.MaxValue || request.AddInfo < 0) return Reject(17);
+            if (request.ItemId == 0 && request.Money == 0 && request.Text.Length == 0) return Reject(22);
+            var receiver = FindMailRecipient(db, tx, request.Name);
+            if (receiver == null) return Reject(3);
+            if (receiver.Character.Id == characterId) return Reject(7);
+            WorldItem? attachment = null;
+            var items = loaded.State.Items.ToList();
+            if (request.ItemId != 0)
+            {
+                if (request.Space != 0) return Reject(23);
+                var source = items.SingleOrDefault(item => item.Location == "main" && item.Slot == request.Slot);
+                if (source == null || source.ItemId != request.ItemId) return Reject(21);
+                var definition = ResolveMailAttachmentDefinition(archive, source.ItemId, 0, receiver.Character.Id, out var issue);
+                if (definition == null) return Reject(23) with { AttachmentIssue = issue };
+                if (definition.AttachType == "[account]" && receiver.Character.AccountId != accountId) return Reject(216);
+                if (!definition.Packagable || definition.PeriodDays != 0 || definition.ExpirationDate != 0
+                    || definition.AttachType is "[trade delete]" or "[trade]" or "[trade limit]"
+                    || definition.AttachType == "[sealing]" && source.SealState != 1
+                    || source.Attributes == 4) return Reject(23);
+                int count = source.Stackable ? request.AddInfo : 1;
+                if (count <= 0 || count > source.Count || source.Identity != null && count != source.Count)
+                    return Reject(17);
+                attachment = source with { Count = count, Location = "mail", Slot = 0 };
+                if (ResolveMailAttachmentStorage(attachment, definition, loaded.State.InventoryCapacity, out var reason) == null)
+                    return Reject(23) with { AttachmentIssue = new(0, receiver.Character.Id, "attachment-storage", reason) };
+                items.Remove(source); if (source.Count > count) items.Add(source with { Count = source.Count - count });
+            }
+            int postage = Math.Min(attachment == null ? 10100 : 11000,
+                checked((attachment == null ? 100 : 1000) + (int)(request.Money * 5L / 100)));
+            long debit = request.Money + (long)postage;
+            if (debit > loaded.State.Money) return Reject(10);
+            if (request.Money > NativeGoldLimits.Load(archive).AtLevel(receiver.Character.Level)) return Reject(14);
+            var updated = loaded.State with { Money = checked((int)(loaded.State.Money - debit)), Items = items.ToArray() };
+            ValidateWorldState(loaded.Character, updated); SaveWorldAndItems(db, tx, characterId, updated);
+            // Native DB stores next-hour occurrence plus fifteen days (1296000 seconds).
+            var local = now.ToOffset(TimeSpan.FromHours(8));
+            var hour = new DateTimeOffset(local.Year, local.Month, local.Day, local.Hour, 0, 0, local.Offset).AddHours(1);
+            int postalId = InsertMail(db, tx, receiver.Character.Id, characterId, loaded.Character.Name,
+                request.Text, checked((int)request.Money), attachment, now.ToUnixTimeSeconds(), hour.AddDays(15).ToUnixTimeSeconds());
+            if (reference != null)
+            {
+                using var receipt = db.CreateCommand(); receipt.Transaction = tx;
+                receipt.CommandText = "INSERT INTO native_mail_send_receipts(sender_id,reference,request_hash,postal_id) VALUES($sender,$ref,$hash,$postal)";
+                receipt.Parameters.AddWithValue("$sender", characterId); receipt.Parameters.AddWithValue("$ref", reference);
+                receipt.Parameters.AddWithValue("$hash", fingerprint!); receipt.Parameters.AddWithValue("$postal", postalId);
+                if (receipt.ExecuteNonQuery() != 1) throw new InvalidDataException("寄信回执写入失败。");
+            }
+            tx.Commit(); return new(loaded with { State = updated }, 0, receiver, postalId);
+        }
+    }
+    internal static int InsertMail(SqliteConnection db, SqliteTransaction tx, int receiver, int sender,
+        byte[] name, byte[] text, int money, WorldItem? item, long created, long expiry)
+    {
+        using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO native_mail(receiver_id,sender_id,sender_name,text,money,item,created_utc,expires_utc)
+            VALUES($r,$s,$n,$t,$m,$i,$c,$e) RETURNING id
+            """;
+        cmd.Parameters.AddWithValue("$r", receiver); cmd.Parameters.AddWithValue("$s", sender); cmd.Parameters.AddWithValue("$n", name);
+        cmd.Parameters.AddWithValue("$t", text); cmd.Parameters.AddWithValue("$m", money);
+        cmd.Parameters.AddWithValue("$i", item == null ? DBNull.Value : JsonSerializer.Serialize(item));
+        cmd.Parameters.AddWithValue("$c", created); cmd.Parameters.AddWithValue("$e", expiry);
+        if (cmd.ExecuteScalar() is not long id || id is <= 0 or > int.MaxValue)
+            throw new InvalidDataException("邮件写入未返回有效邮件编号。");
+        return (int)id;
+    }
+    internal NativeMailClaimResult ClaimMail(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, uint id, long now)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var loaded = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            NativeMailClaimResult Reject(byte error) => new(loaded, error, []);
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = $"SELECT {MailProjection} FROM native_mail WHERE receiver_id=$r AND id=$id AND {InspectableMailAttachment}";
+            cmd.Parameters.AddWithValue("$r", characterId);
+            cmd.Parameters.AddWithValue("$id", (long)id);
+            cmd.Parameters.AddWithValue("$now", now);
+            NativeMailRow row;
+            using (var reader = cmd.ExecuteReader())
+            {
+                if (!reader.Read()) return Reject(21);
+                row = ReadMailRow(reader);
+            }
+            if (row.AttachmentIssue != null) return Reject(21) with { AttachmentIssue = row.AttachmentIssue };
+            if (row.Money != 0 && row.Money > NativeGoldLimits.Load(archive).AtLevel(loaded.Character.Level) - loaded.State.Money) return Reject(10);
+            var updated = loaded.State with { Money = checked(loaded.State.Money + row.Money) }; var slots = new List<int>();
+            if (row.Item is { } attachment)
+            {
+                var definition = ResolveMailAttachmentDefinition(archive, attachment.ItemId, row.Id, characterId, out var issue);
+                if (definition == null) return Reject(21) with { AttachmentIssue = issue };
+                var storage = ResolveMailAttachmentStorage(attachment, definition, updated.InventoryCapacity, out var reason);
+                if (storage == null) return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage", reason) };
+                if (HasConflictingItemKind(updated.Items, definition))
+                    return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage",
+                        $"背包中已存物品 {attachment.ItemId} 的堆叠类型与当前 PVF 冲突。") };
+                if (!TryInsertMailAttachment(updated, attachment, definition, storage.ToArray(), out updated, slots)) return Reject(4);
+            }
+            ValidateWorldState(loaded.Character, updated); SaveWorldAndItems(db, tx, characterId, updated);
+            cmd.CommandText = "UPDATE native_mail SET claimed=1 WHERE id=$id AND receiver_id=$r AND claimed=0";
+            cmd.Parameters.RemoveAt("$now");
+            if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("邮件领取事务发生并发冲突。");
+            tx.Commit(); if (row.Money != 0) slots.Insert(0, 0);
+            return new(loaded with { State = updated }, 0, slots);
+        }
+    }
+    private static NativeItemDefinition? ResolveMailAttachmentDefinition(NativePvfArchive archive, int itemId,
+        int postalId, int receiverId, out NativeMailIssue? issue)
+    {
+        try
+        {
+            issue = null;
+            return NativeItemCatalog.For(archive).Get(itemId);
+        }
+        catch (Exception error) when (error is InvalidDataException or FileNotFoundException)
+        {
+            issue = new(postalId, receiverId, "attachment-definition", $"物品 {itemId}：{error.Message}");
+            return null;
+        }
+    }
+    private static IEnumerable<int>? ResolveMailAttachmentStorage(WorldItem attachment, NativeItemDefinition definition,
+        ushort inventoryCapacity, out string reason)
+    {
+        if (attachment.Stackable != definition.Stackable || definition.RandomOption
+            || attachment.Identity != null && attachment.Count > definition.StackLimit)
+        {
+            reason = $"物品 {attachment.ItemId} 的附件类型或实例数量与当前 PVF 冲突。";
+            return null;
+        }
+        try
+        {
+            reason = "";
+            return definition.StorageSlots(inventoryCapacity);
+        }
+        catch (InvalidDataException error)
+        {
+            reason = error.Message;
+            return null;
+        }
+    }
+    private static bool TryInsertMailAttachment(WorldState state, WorldItem attachment, NativeItemDefinition definition,
+        int[] slots, out WorldState updated, List<int> changed)
+    {
+        updated = state;
+        var items = state.Items.ToList();
+        int remaining = attachment.Count;
+        while (remaining > 0)
+        {
+            int at = definition.Stackable ? items.FindIndex(item => item.Location == "main" && slots.Contains(item.Slot)
+                && item.CanStackWith(attachment) && item.Count < definition.StackLimit) : -1;
+            if (at >= 0)
+            {
+                int take = Math.Min(remaining, definition.StackLimit - items[at].Count);
+                items[at] = items[at] with { Count = items[at].Count + take, StackLimit = definition.StackLimit };
+                remaining -= take; changed.Add(items[at].Slot);
+            }
+            else
+            {
+                int empty = slots.FirstOrDefault(slot => !items.Any(item => item.Location == "main" && item.Slot == slot), -1);
+                if (empty < 0) return false;
+                int take = Math.Min(remaining, definition.StackLimit);
+                items.Add(attachment with { Location = "main", Slot = empty, Count = take, StackLimit = definition.StackLimit });
+                remaining -= take; changed.Add(empty);
+            }
+        }
+        updated = state with { Items = items.ToArray() }; return true;
+    }
+    internal byte ChangeMailLetter(int accountId, int characterId, uint id, ushort stat, long now)
+    {
+        if (stat is not (0 or 2 or 3)) return 19;
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            CheckMailOwner(db, tx, accountId, characterId);
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = $"SELECT letter_state FROM native_mail WHERE id=$id AND receiver_id=$r AND letter_state<>0 AND {VisibleMail}";
+            cmd.Parameters.AddWithValue("$id", (long)id);
+            cmd.Parameters.AddWithValue("$r", characterId);
+            cmd.Parameters.AddWithValue("$now", now);
+            if (cmd.ExecuteScalar() is not long current || current is < 1 or > 3) return 21;
+            cmd.Parameters.RemoveAt("$now");
+            if (stat == 3 && current != 3)
+            {
+                cmd.CommandText = "SELECT COUNT(*) FROM native_mail WHERE receiver_id=$r AND letter_state=3";
+                cmd.Parameters.RemoveAt("$id");
+                if (Convert.ToInt32(cmd.ExecuteScalar()) >= 10) return 22;
+                cmd.Parameters.AddWithValue("$id", (long)id);
+            }
+            cmd.CommandText = "UPDATE native_mail SET letter_state=$s WHERE id=$id AND receiver_id=$r";
+            cmd.Parameters.AddWithValue("$s", stat);
+            if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("邮件信件状态写入失败。");
+            tx.Commit(); return 0;
+        }
+    }
+}

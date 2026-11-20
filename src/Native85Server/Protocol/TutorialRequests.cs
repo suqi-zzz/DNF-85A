@@ -6,7 +6,7 @@ internal readonly record struct TutorialFinishLoadingRequest(uint InventoryCheck
 internal readonly record struct TutorialStoryPauseRequest(byte PauseState, byte StoryType);
 internal readonly record struct TutorialSkillRequest(byte Kind, byte Slot, ushort SkillId, ushort Value);
 internal readonly record struct TutorialLevelUpRequest;
-internal readonly record struct TutorialBossCheckRequest(ushort MonsterId, ushort MonsterUid, uint SkillChecksum);
+internal readonly record struct TutorialBossCheckRequest(ushort ClientReportedMonsterId, ushort MonsterUid, uint SkillChecksum);
 internal readonly record struct TutorialEplpRequest(byte Request, byte Command);
 
 /// <summary>Field readers shared by live dispatch and native protocol regression fixtures.</summary>
@@ -14,9 +14,13 @@ internal static class TutorialRequests
 {
     internal static TutorialBossCheckRequest ReadBossCheck(byte[] body)
     {
+        // Native Dispatcher_BossDieCheck::read (0x81CD642) consumes these
+        // eight bytes without requiring PacketBuf exhaustion. The current
+        // client sent a 32-byte decrypted body at tutorial completion; its
+        // remaining bytes are not yet identified as application fields or
+        // cipher padding. Do not reject that bounded frame as a cipher tail.
         var r = new PacketReader(body);
-        var request = new TutorialBossCheckRequest(r.U16(), r.U16(), r.U32());
-        r.EndWithCipherTail(); return request;
+        return new TutorialBossCheckRequest(r.U16(), r.U16(), r.U32());
     }
     internal static TutorialEplpRequest ReadEplp(byte[] body)
     {

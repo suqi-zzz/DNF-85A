@@ -13,10 +13,10 @@ internal sealed partial class LocalStore
             using var db = Open(); using var command = db.CreateCommand();
             command.CommandText = "SELECT option FROM account_quick_chat_options WHERE account_id=$account";
             command.Parameters.AddWithValue("$account", accountId);
-            byte[]? value = (byte[]?)command.ExecuteScalar();
-            if (value == null) return new byte[NativeGameOptionPackets.QuickChatBytes * 2];
-            if (value.Length != NativeGameOptionPackets.QuickChatBytes * 2)
-                throw new InvalidDataException("持久化快捷聊天长度损坏。");
+            object? saved = command.ExecuteScalar();
+            if (saved == null) return new byte[NativeGameOptionPackets.QuickChatBytes * 2];
+            if (saved is not byte[] value || value.Length != NativeGameOptionPackets.QuickChatBytes * 2)
+                throw new InvalidDataException("持久化快捷聊天类型或长度无效。");
             return value;
         }
     }
@@ -31,13 +31,48 @@ internal sealed partial class LocalStore
             command.Transaction = transaction;
             command.CommandText = "SELECT option FROM account_quick_chat_options WHERE account_id=$account";
             command.Parameters.AddWithValue("$account", accountId);
-            byte[]? old = (byte[]?)command.ExecuteScalar();
-            if (old != null && old.AsSpan().SequenceEqual(value)) { transaction.Commit(); return false; }
+            if (command.ExecuteScalar() is byte[] old && old.AsSpan().SequenceEqual(value))
+            { transaction.Commit(); return false; }
             command.Parameters.Clear();
             command.CommandText = "INSERT INTO account_quick_chat_options(account_id,option) VALUES($account,$option) "
                 + "ON CONFLICT(account_id) DO UPDATE SET option=excluded.option";
             command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$option", value);
-            command.ExecuteNonQuery(); transaction.Commit(); return true;
+            if (command.ExecuteNonQuery() != 1) throw new IOException("快捷聊天写入失败。");
+            transaction.Commit();
+            return true;
+        }
+    }
+
+    internal byte[] SaveQuickChatSegments(int accountId, byte[] stagedOptions, byte dirtySegments)
+    {
+        if (accountId <= 0 || stagedOptions.Length != NativeGameOptionPackets.QuickChatBytes * 2
+            || dirtySegments == 0 || (dirtySegments & ~3) != 0)
+            throw new InvalidDataException("快捷聊天账号、长度或待保存分段掩码无效。");
+        byte[] staged = stagedOptions.ToArray();
+        lock (_gate)
+        {
+            using var db = Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT option FROM account_quick_chat_options WHERE account_id=$account";
+            command.Parameters.AddWithValue("$account", accountId);
+            object? saved = command.ExecuteScalar();
+            byte[]? previous = saved is byte[] blob && blob.Length == staged.Length ? blob : null;
+            if (saved != null && previous == null && dirtySegments != 3)
+                throw new InvalidDataException("持久化快捷聊天类型或长度无效，无法合并单个分段。");
+            byte[] merged = previous?.ToArray() ?? new byte[staged.Length];
+            for (int segment = 0; segment < 2; segment++)
+                if ((dirtySegments & (1 << segment)) != 0)
+                    staged.AsSpan(segment * NativeGameOptionPackets.QuickChatBytes, NativeGameOptionPackets.QuickChatBytes)
+                        .CopyTo(merged.AsSpan(segment * NativeGameOptionPackets.QuickChatBytes));
+            if (previous == null || !previous.AsSpan().SequenceEqual(merged))
+            {
+                command.Parameters.Clear();
+                command.CommandText = "INSERT INTO account_quick_chat_options(account_id,option) VALUES($account,$option) "
+                    + "ON CONFLICT(account_id) DO UPDATE SET option=excluded.option";
+                command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$option", merged);
+                if (command.ExecuteNonQuery() != 1) throw new IOException("快捷聊天分段写入失败。");
+            }
+            transaction.Commit(); return merged;
         }
     }
 
@@ -49,10 +84,10 @@ internal sealed partial class LocalStore
             using var db = Open(); using var command = db.CreateCommand();
             command.CommandText = "SELECT option FROM account_game_etc_options WHERE account_id=$account";
             command.Parameters.AddWithValue("$account", accountId);
-            byte[]? blob = (byte[]?)command.ExecuteScalar();
-            if (blob == null) return NativeGameOptionPackets.Defaults();
-            if (blob.Length != NativeGameOptionPackets.PayloadBytes)
-                throw new InvalidDataException("持久化账号游戏设置长度损坏。");
+            object? saved = command.ExecuteScalar();
+            if (saved == null) return NativeGameOptionPackets.Defaults();
+            if (saved is not byte[] blob || blob.Length != NativeGameOptionPackets.PayloadBytes)
+                throw new InvalidDataException("持久化账号游戏设置类型或长度无效。");
             var values = new short[NativeGameOptionPackets.Count];
             for (int index = 0; index < values.Length; index++)
                 values[index] = BinaryPrimitives.ReadInt16LittleEndian(blob.AsSpan(index * 2));
@@ -60,7 +95,7 @@ internal sealed partial class LocalStore
         }
     }
 
-    internal void SaveGameEtcOptions(int accountId, short[] values)
+    internal bool SaveGameEtcOptions(int accountId, short[] values)
     {
         if (accountId <= 0 || values.Length != NativeGameOptionPackets.Count)
             throw new InvalidDataException("账号游戏设置归属或数量无效。");
@@ -71,10 +106,21 @@ internal sealed partial class LocalStore
         {
             using var db = Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand();
             command.Transaction = transaction;
+            command.CommandText = "SELECT option FROM account_game_etc_options WHERE account_id=$account";
+            command.Parameters.AddWithValue("$account", accountId);
+            object? saved = command.ExecuteScalar();
+            if (saved is byte[] previous && previous.AsSpan().SequenceEqual(blob)
+                || saved == null && values.AsSpan().SequenceEqual(NativeGameOptionPackets.Defaults()))
+            {
+                transaction.Commit();
+                return false;
+            }
             command.CommandText = "INSERT INTO account_game_etc_options(account_id,option) VALUES($account,$option) "
                 + "ON CONFLICT(account_id) DO UPDATE SET option=excluded.option";
-            command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$option", blob);
-            command.ExecuteNonQuery(); transaction.Commit();
+            command.Parameters.AddWithValue("$option", blob);
+            if (command.ExecuteNonQuery() != 1) throw new IOException("账号游戏设置写入失败。");
+            transaction.Commit();
+            return true;
         }
     }
 }

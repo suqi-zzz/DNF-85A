@@ -10,6 +10,7 @@ internal sealed record NativeDungeonUpgradeMultiplier(int DungeonLevel, float Mu
 /// <summary>PVF inputs for GenerateRandomUpgrade; caller supplies its separate CMTRand draw.</summary>
 internal sealed class NativeItemFarmingRules
 {
+    private const string Resource = "etc/serverparameter.etc";
     private static readonly int[] EquipmentGradeItems = [23207, 4006, 27171, 24048, 29296];
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeItemFarmingRules> Catalogs = new();
     internal IReadOnlyDictionary<int, NativeUpgradeRarityTable> RarityTables { get; }
@@ -20,7 +21,7 @@ internal sealed class NativeItemFarmingRules
 
     private NativeItemFarmingRules(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/serverparameter.etc");
+        var tokens = archive.Tokens(Resource);
         RarityTables = ReadRarityTables(tokens);
         DungeonMultipliers = ReadDungeonMultipliers(tokens);
         DamagedEquipmentRatio = ReadDamagedEquipmentRatio(tokens);
@@ -97,9 +98,7 @@ internal sealed class NativeItemFarmingRules
 
     private static IReadOnlyDictionary<int, NativeUpgradeRarityTable> ReadRarityTables(IReadOnlyList<ScriptToken> tokens)
     {
-        int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5
-                && pair.token.Text == "[drop upgrade rarity]")
-            .Select(pair => pair.at).SingleOrDefault(-1);
+        int start = NativePvfSections.FindUnique(tokens, Resource, "[drop upgrade rarity]", required: false);
         if (start < 0) return new Dictionary<int, NativeUpgradeRarityTable>();
         var rows = new Dictionary<int, NativeUpgradeRarityTable>();
         int at = start + 1;
@@ -120,7 +119,10 @@ internal sealed class NativeItemFarmingRules
                     throw new InvalidDataException("PVF drop-upgrade pair is truncated.");
                 int item = ScanInt(tokens[at++]), weight = ScanInt(tokens[at++]);
                 if (item < 0 || weight < 0) throw new InvalidDataException("PVF drop-upgrade item/weight is invalid.");
-                total = checked(total + weight); items.Add(new(item, weight));
+                if (weight > int.MaxValue - total)
+                    throw new InvalidDataException($"PVF 掉落权重总和超出范围：{Resource} {rarityTag} item={item}");
+                total += weight;
+                items.Add(new(item, weight));
             }
             rows.TryAdd(rarity, new(rarity, total, items.ToArray())); // native std::map::insert keeps the first key
         }
@@ -130,9 +132,7 @@ internal sealed class NativeItemFarmingRules
 
     private static NativeDungeonUpgradeMultiplier[] ReadDungeonMultipliers(IReadOnlyList<ScriptToken> tokens)
     {
-        int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5
-                && pair.token.Text == "[drop bonus of dungeon level increase]")
-            .Select(pair => pair.at).SingleOrDefault(-1);
+        int start = NativePvfSections.FindUnique(tokens, Resource, "[drop bonus of dungeon level increase]", required: false);
         if (start < 0) return [];
         var rows = new List<NativeDungeonUpgradeMultiplier>();
         for (int at = start + 1; at < tokens.Count && tokens[at].Type != 5;)

@@ -12,6 +12,7 @@ internal static class NativeInventorySelfTest
     internal static void Run(NativePvfArchive archive, string directory, CharacterTemplate template)
     {
         Directory.CreateDirectory(directory);
+        VerifySkippedCharacterWrites(Path.Combine(directory, "character-writes.db"), template);
         string path = Path.Combine(directory, "native85.db");
         var store = new LocalStore(path);
         var account = store.Login("inventory-regression", 20, 1);
@@ -43,6 +44,36 @@ internal static class NativeInventorySelfTest
                 groundPotion with { ItemId = int.MaxValue }).Error == 23
             && JsonSerializer.Serialize(Reload(pickupRole).State) == beforeUnsupportedPickup,
             "invalid ground item identity is rejected without mutating the durable inventory");
+        var timedPotion = groundPotion with { Durability = 8000 };
+        var pickedTimed = store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive, timedPotion);
+        Check(pickedTimed.Error == 0 && pickedTimed.DestinationSlot != picked.DestinationSlot
+            && Reload(pickupRole).State.Items.Single(item => item.Slot == pickedTimed.DestinationSlot && item.Location == "main")
+                == timedPotion with { Slot = pickedTimed.DestinationSlot }
+            && Reload(pickupRole).State.Items.Single(item => item.Slot == picked.DestinationSlot && item.Location == "main").Count == 3,
+            "pickup preserves a separate expiration encoding instead of overwriting it with the existing stack");
+        var pickupConflict = Create("PickupOldType");
+        var boots = definitions.Get(100260012);
+        var groundBoots = new NativeItemFactory(1, 5490).CreateMonsterEquipment(boots, rarity: 0,
+            gradeAddInfo: 23207, upgrade: 0, damagedEquipmentRatio: NativeItemFarmingRules.For(archive).DamagedEquipmentRatio);
+        var oldKinds = pickupConflict.State with
+        {
+            Items = [.. pickupConflict.State.Items,
+                groundPotion with { Location = "main", Slot = 9, Stackable = false, StackLimit = 1 },
+                groundBoots with { Location = "main", Slot = 65, Stackable = true, Identity = null }]
+        };
+        string oldKindsDocument = JsonSerializer.Serialize(oldKinds);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+            command.Parameters.AddWithValue("$document", oldKindsDocument);
+            command.Parameters.AddWithValue("$id", pickupConflict.Character.Id);
+            Check(command.ExecuteNonQuery() == 1, "seed records from before an item kind changed");
+        }
+        Check(store.PickupMonsterStackable(account.Id, pickupConflict.Character.Id, template, archive, groundPotion).Error == 19
+            && store.PickupMonsterEquipment(account.Id, pickupConflict.Character.Id, template, archive, groundBoots).Error == 19
+            && JsonSerializer.Serialize(Reload(pickupConflict).State) == oldKindsDocument,
+            "both pickup paths preserve old item records when current definitions conflict with their stackability");
         var goldRole = Create("PickupGold");
         var goldPickup = store.PickupMonsterGold(account.Id, goldRole.Character.Id, template, archive, 1234);
         int expectedGold = Math.Min(1234, NativeGoldLimits.Load(archive).AtLevel(goldRole.Character.Level));
@@ -63,6 +94,13 @@ internal static class NativeInventorySelfTest
         Check(removed.Error == 0 && Reload(role).State.Items.Single(item => item.ItemId == weapon.ItemId).Slot == 9
             && !Reload(role).State.Items.Any(item => item.Location == "equipment" && item.Slot == 11),
             "manual unequip survives reload without forced re-equipping");
+        var roster = new LocalStore(path).Characters(account.Id);
+        Check(roster.Select(character => character.Slot).SequenceEqual(roster.Select(character => character.Slot).Distinct().Order())
+            && roster.Single(character => character.Id == role.Character.Id).EquipmentView.All(item => item.Slot != 11)
+            && roster.Single(character => character.Id == pickupRole.Character.Id).EquipmentView
+                .SequenceEqual(pickupRole.State.Items.Where(item => item.Location == "equipment" && item.Slot <= 12)
+                    .OrderBy(item => item.Slot).Select(item => new StartingItem(item.Location, item.Slot, item.ItemId))),
+            "roster includes unequipped characters and associates sorted visible equipment with the correct role");
         string beforeLockedMove = JsonSerializer.Serialize(Reload(role).State);
         Check(store.MoveInventory(account.Id, role.Character.Id, template, archive,
             new(0, 9, (uint)weapon.ItemId, 0, 0, 49, 0, 0, 0, 0)).Error != 0
@@ -121,6 +159,13 @@ internal static class NativeInventorySelfTest
         Check(mergedReward.State.Items.Single(item => item.ItemId == 8474).Count == 8
             && mergedReward.Changed.Single() == new ItemGrant(3, 8474, 1),
             "native grant ACK reports the added quantity separately from the resulting stack total");
+        var previousStock = timedPotion with { Slot = 3, Count = 7 };
+        var separated = LocalStore.InsertNativeItems(role.State with { Items = [..role.State.Items, previousStock] },
+            [(8474, 1)], itemCatalog);
+        Check(separated.State.Items.Contains(previousStock)
+            && separated.State.Items.Single(item => item.ItemId == 8474 && item.Slot != 3).Durability == groundPotion.Durability
+            && separated.Changed.Single().Slot != 3,
+            "new grants preserve the stored expiration of earlier stock and report the newly used slot");
         var realQuestItems = LocalStore.InsertNativeItems(role.State, [(1055, 3), (1004, 3), (100260012, 1)], itemCatalog);
         var questBoots = realQuestItems.State.Items.Single(item => item.ItemId == 100260012);
         Check(realQuestItems.State.Items.Single(item => item.ItemId == 1055).Count == 3
@@ -161,17 +206,16 @@ internal static class NativeInventorySelfTest
             "native CMD19 swaps both complete stacks even when their item IDs match");
         var missed = Create("MissedReward");
         store.SetTutorialFlag(account.Id, missed.Character.Id, 38);
-        Check(store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems?.Count == 1
-            && store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems == null,
-            "confirmed historical reward is recovered exactly once");
+        VerifySkippedTutorialRewardReceipt(path, store, missed, rewards);
+        Check(store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems == null,
+            "replaying successful recovery does not issue the reward twice");
         var consume = new InventoryConsumeRequest(0, [new(0, 3, 8474, 1)], 0);
         Check(store.ConsumeItems(account.Id, missed.Character.Id, template, archive,
                 consume with { Items = [new(0, 3, 8474, 2)] }) == null
             && Reload(missed).State.Items.Single(item => item.ItemId == 8474).Count == 1,
             "over-consumption leaves the owned potion intact");
-        Check(store.ConsumeItems(account.Id, missed.Character.Id, template, archive, consume) != null
-            && !Reload(missed).State.Items.Any(item => item.ItemId == 8474)
-            && store.ConsumeItems(account.Id, missed.Character.Id, template, archive, consume) == null
+        VerifySkippedInventoryDelete(path, store, missed, template, archive, consume);
+        Check(store.ConsumeItems(account.Id, missed.Character.Id, template, archive, consume) == null
             && store.SetTutorialFlag(account.Id, missed.Character.Id, 38, rewards, 1, true).RewardItems == null,
             "consumption commits once and its receipt prevents reward recovery after use");
 
@@ -376,7 +420,274 @@ internal static class NativeInventorySelfTest
             && ReferenceEquals(stillGround, groundThrow)
             && JsonSerializer.Serialize(Reload(full).State) == fullGroundState,
             "full-bag CMD43 returns native error4, preserves the ground UID and leaves the durable inventory unchanged");
+        VerifyMalformedState(path, store, role, template, archive);
         Console.WriteLine("PASS native inventory migration, equip transactions, PVF reward delivery, recovery and rollback");
+    }
+
+    private static void VerifySkippedCharacterWrites(string path, CharacterTemplate template)
+    {
+        var store = new LocalStore(path);
+        var account = store.Login("character-write-fixture", 20, 1);
+        byte[] name = "WriteFixture"u8.ToArray();
+        Check(template.StartingItems.Count > 0, "the character write fixture has a mandatory initial item");
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open();
+        using var sql = db.CreateCommand();
+        void Execute(string statement)
+        {
+            sql.CommandText = statement;
+            sql.ExecuteNonQuery();
+        }
+        long Scalar(string statement)
+        {
+            sql.CommandText = statement;
+            return (long)sql.ExecuteScalar()!;
+        }
+        byte Create() => store.Create(account, name, template);
+        foreach (string table in new[] { "characters", "character_items" })
+        {
+            Execute($"CREATE TRIGGER isolated_skip_character_write BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END");
+            try
+            {
+                Check(Create() == 19 && Scalar("SELECT COUNT(*) FROM characters") == 0
+                    && Scalar("SELECT COUNT(*) FROM character_items") == 0,
+                    $"a skipped insert into {table} rejects creation without leaving a role or its items");
+            }
+            finally { Execute("DROP TRIGGER isolated_skip_character_write"); }
+        }
+        Check(Create() == 0 && Create() == 24, "the same name succeeds after storage recovers and remains reserved");
+        var role = store.Characters(account.Id).Single();
+        (long Id, string Location, long Slot, long ItemId, long Count)[] ReadItems()
+        {
+            sql.CommandText = "SELECT id,location,slot,item_id,count FROM character_items ORDER BY id";
+            using var rows = sql.ExecuteReader();
+            var items = new List<(long, string, long, long, long)>();
+            while (rows.Read())
+                items.Add((rows.GetInt64(0), rows.GetString(1), rows.GetInt64(2), rows.GetInt64(3), rows.GetInt64(4)));
+            return items.ToArray();
+        }
+        var initialItems = ReadItems();
+        Check(initialItems.Select(item => new StartingItem(item.Location, checked((int)item.Slot), checked((int)item.ItemId)))
+            .SequenceEqual(template.StartingItems) && initialItems.All(item => item.Count == 1),
+            "retried creation saves the complete initial inventory");
+        var created = DateTimeOffset.FromUnixTimeSeconds(Scalar("SELECT created_utc FROM characters"));
+        DateTimeOffset deleteAt = created.AddDays(2);
+        byte Delete(DateTimeOffset time) => store.Delete(account.Id, role.Id, name, time);
+        Check(Delete(created) == 22, "same-day deletion remains prohibited");
+        Execute("CREATE TRIGGER isolated_skip_character_delete BEFORE INSERT ON character_deletions BEGIN SELECT RAISE(IGNORE); END");
+        try
+        {
+            Check(Delete(deleteAt) == 2 && Scalar("SELECT COUNT(*) FROM character_deletions") == 0
+                && Scalar("SELECT slot FROM characters") == role.Slot && ReadItems().SequenceEqual(initialItems),
+                "a skipped deletion receipt preserves the roster slot and inventory");
+        }
+        finally { Execute("DROP TRIGGER isolated_skip_character_delete"); }
+        Check(Delete(deleteAt) == 0 && Delete(deleteAt) == 21
+            && store.Characters(account.Id).Count == 0 && Scalar("SELECT slot FROM characters") == -role.Id
+            && Scalar("SELECT COUNT(*) FROM character_deletions") == 1
+            && Scalar("SELECT character_id FROM character_deletions") == role.Id
+            && Scalar("SELECT original_slot FROM character_deletions") == role.Slot
+            && Scalar("SELECT deleted_utc FROM character_deletions") == deleteAt.ToUnixTimeSeconds()
+            && ReadItems().SequenceEqual(initialItems), "the same delete commits one receipt, preserves items and cannot be applied twice");
+    }
+
+    private static void VerifySkippedTutorialRewardReceipt(string path, LocalStore store, LoadedCharacter role,
+        NativeTutorialRewards rewards)
+    {
+        int characterId = role.Character.Id;
+        TutorialFlagUpdate Recover() => store.SetTutorialFlag(role.Character.AccountId, characterId, 38, rewards, 1, true);
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open();
+        using var read = db.CreateCommand();
+        read.CommandText = """
+            SELECT document,
+                (SELECT COALESCE(SUM(count),0) FROM character_items WHERE character_id=$character AND item_id=8474),
+                (SELECT COUNT(*) FROM character_tutorial_rewards WHERE character_id=$character AND flag=38)
+            FROM character_world_state WHERE character_id=$character
+            """;
+        read.Parameters.AddWithValue("$character", characterId);
+        (string Document, long Items, long Receipts) ReadSaved()
+        {
+            using var row = read.ExecuteReader();
+            Check(row.Read(), "read isolated reward persistence");
+            return (row.GetString(0), row.GetInt64(1), row.GetInt64(2));
+        }
+        var before = ReadSaved();
+        Check(before is { Items: 0, Receipts: 0 }, "the isolated recovery starts without the item or a receipt");
+
+        using var trigger = db.CreateCommand();
+        trigger.CommandText = FormattableString.Invariant($"""
+            CREATE TRIGGER isolated_skip_tutorial_reward_receipt BEFORE INSERT ON character_tutorial_rewards
+            WHEN NEW.character_id = {characterId}
+            BEGIN SELECT RAISE(IGNORE); END
+            """);
+        trigger.ExecuteNonQuery();
+        try
+        {
+            bool rejected = false;
+            try { _ = Recover(); }
+            catch (InvalidDataException error) when (error.Message == "教程奖励回执写入失败。") { rejected = true; }
+            Check(rejected && ReadSaved() == before,
+                "a skipped reward receipt rolls back the world document, inventory and receipt");
+        }
+        finally
+        {
+            trigger.CommandText = "DROP TRIGGER isolated_skip_tutorial_reward_receipt";
+            trigger.ExecuteNonQuery();
+        }
+        var recovered = Recover();
+        var saved = ReadSaved();
+        Check(recovered.RewardItems?.Single() is { ItemId: 8474, Count: 1 }
+            && saved is { Items: 1, Receipts: 1 } && saved.Document == JsonSerializer.Serialize(recovered.State),
+            "identical recovery succeeds once in both inventory representations with a matching receipt");
+    }
+
+    private static void VerifySkippedInventoryDelete(string path, LocalStore store, LoadedCharacter role,
+        CharacterTemplate template, NativePvfArchive archive, InventoryConsumeRequest consume)
+    {
+        int characterId = role.Character.Id;
+        long itemId = consume.Items.Single().ItemId;
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open();
+        using var read = db.CreateCommand();
+        read.Parameters.AddWithValue("$character", characterId);
+        string ReadDocument()
+        {
+            read.CommandText = "SELECT document FROM character_world_state WHERE character_id=$character";
+            return (string)read.ExecuteScalar()!;
+        }
+        List<(long Id, string Location, int Slot, long ItemId, int Count)> ReadItems()
+        {
+            read.CommandText = "SELECT id,location,slot,item_id,count FROM character_items WHERE character_id=$character ORDER BY id";
+            using var rows = read.ExecuteReader();
+            var items = new List<(long, string, int, long, int)>();
+            while (rows.Read()) items.Add((rows.GetInt64(0), rows.GetString(1), rows.GetInt32(2), rows.GetInt64(3), rows.GetInt32(4)));
+            return items;
+        }
+        string beforeDocument = ReadDocument();
+        var beforeItems = ReadItems();
+        var consumed = beforeItems.Single(row => row.ItemId == itemId);
+        Check(consumed is { Location: "main", Count: 1 },
+            "the isolated item row starts with one unit");
+
+        using var trigger = db.CreateCommand();
+        trigger.CommandText = FormattableString.Invariant($"""
+            CREATE TRIGGER isolated_skip_item_delete BEFORE DELETE ON character_items
+            WHEN OLD.id = {consumed.Id}
+            BEGIN SELECT RAISE(IGNORE); END
+            """);
+        trigger.ExecuteNonQuery();
+        try
+        {
+            bool rejected = false;
+            try { _ = store.ConsumeItems(role.Character.AccountId, characterId, template, archive, consume); }
+            catch (InvalidDataException error) when (error.Message == "物品事务删除失败。") { rejected = true; }
+            Check(rejected && ReadDocument() == beforeDocument && ReadItems().SequenceEqual(beforeItems),
+                "a skipped deletion rolls back all staged rows and preserves the original world document for retry");
+        }
+        finally
+        {
+            trigger.CommandText = "DROP TRIGGER isolated_skip_item_delete";
+            trigger.ExecuteNonQuery();
+        }
+        var retried = store.ConsumeItems(role.Character.AccountId, characterId, template, archive, consume);
+        Check(retried != null && !retried.State.Items.Any(item => item.ItemId == itemId)
+            && ReadDocument() == JsonSerializer.Serialize(retried.State)
+            && ReadItems().SequenceEqual(beforeItems.Where(row => row.Id != consumed.Id)),
+            "retry consumes the last unit in both representations and preserves every other row");
+    }
+
+    private static void VerifyMalformedState(string path, LocalStore store, LoadedCharacter role,
+        CharacterTemplate template, NativePvfArchive archive)
+    {
+        int accountId = role.Character.AccountId, characterId = role.Character.Id;
+        string valid = JsonSerializer.Serialize(store.LoadCharacter(accountId, characterId, template, archive).State);
+        using var db = new SqliteConnection($"Data Source={path}");
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.Parameters.AddWithValue("$id", characterId);
+        var document = cmd.Parameters.Add("$document", SqliteType.Text);
+        void Replace(string value)
+        {
+            cmd.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+            document.Value = value;
+            Check(cmd.ExecuteNonQuery() == 1, "install isolated persisted-state fixture");
+        }
+        foreach (var corrupt in new[] { "{", """{"Stats":null}""",
+            JsonSerializer.Serialize(role.State with { Items = [null!] }),
+            JsonSerializer.Serialize(role.State with { Coins = -1 }) })
+        {
+            Replace(corrupt);
+            bool Rejected(Action action)
+            {
+                try { action(); return false; }
+                catch (InvalidDataException error) { return error.Message.Contains(characterId.ToString(), StringComparison.Ordinal); }
+            }
+            Check(Rejected(() => store.LoadCharacter(accountId, characterId, template, archive))
+                && Rejected(() => store.SetTutorialFlag(accountId, characterId, 38)),
+                "invalid persisted state is identified at both the read and direct mutation entry points");
+            cmd.CommandText = "SELECT document FROM character_world_state WHERE character_id=$id";
+            Check(Equals(cmd.ExecuteScalar(), corrupt), "a rejected mutation preserves the malformed record for diagnosis");
+        }
+        Replace(valid);
+
+        void VerifyBinaryField(string field, string text)
+        {
+            byte[] originalBytes = System.Text.Encoding.UTF8.GetBytes(text);
+            cmd.CommandText = $"UPDATE character_world_state SET {field}=$document WHERE character_id=$id";
+            document.SqliteType = SqliteType.Blob;
+            document.Value = originalBytes;
+            Check(cmd.ExecuteNonQuery() == 1, "install isolated BLOB world-state fixture");
+
+            bool Rejected(Action action)
+            {
+                try { action(); return false; }
+                catch (InvalidDataException error) { return error.Message.Contains($"角色 {characterId}", StringComparison.Ordinal); }
+            }
+            Check(Rejected(() => store.LoadCharacter(accountId, characterId, template, archive))
+                && Rejected(() => store.SetTutorialFlag(accountId, characterId, 38)),
+                $"both world-state entry points reject {field} stored as BLOB");
+            cmd.CommandText = $"SELECT {field} FROM character_world_state WHERE character_id=$id";
+            Check(cmd.ExecuteScalar() is byte[] saved && saved.SequenceEqual(originalBytes),
+                $"rejected operations preserve the SQLite type and bytes of {field}");
+
+            cmd.CommandText = $"UPDATE character_world_state SET {field}=$document WHERE character_id=$id";
+            document.SqliteType = SqliteType.Text;
+            document.Value = text;
+            Check(cmd.ExecuteNonQuery() == 1
+                && JsonSerializer.Serialize(store.LoadCharacter(accountId, characterId, template, archive).State) == valid,
+                $"restoring {field} as SQLite text makes the same role usable again");
+        }
+        VerifyBinaryField("document", valid);
+        VerifyBinaryField("format", "native85-world-v1");
+
+        cmd.Parameters.Remove(document);
+        const string readInitialSql = "SELECT initial_stats FROM characters WHERE id=$id";
+        cmd.CommandText = readInitialSql;
+        string originalInitial = (string)cmd.ExecuteScalar()!;
+        var initial = cmd.Parameters.AddWithValue("$initial", originalInitial);
+        void ReplaceInitial(object value)
+        {
+            cmd.CommandText = "UPDATE characters SET initial_stats=$initial WHERE id=$id";
+            initial.SqliteType = value is byte[] ? SqliteType.Blob : SqliteType.Text;
+            initial.Value = value;
+            Check(cmd.ExecuteNonQuery() == 1, "install isolated initial-stat fixture");
+        }
+        foreach (object corrupt in new object[] { "{", "[]", "null", "{}"u8.ToArray() })
+        {
+            ReplaceInitial(corrupt);
+            bool rejected = false;
+            try { _ = store.LoadCharacter(accountId, characterId, template, archive); }
+            catch (InvalidDataException error) when (error.Message.Contains($"角色 {characterId}", StringComparison.Ordinal)
+                && error.Message.Contains("初始属性", StringComparison.Ordinal)) { rejected = true; }
+            cmd.CommandText = readInitialSql;
+            object? saved = cmd.ExecuteScalar();
+            bool preserved = corrupt is byte[] blob ? saved is byte[] stored && stored.SequenceEqual(blob) : Equals(saved, corrupt);
+            Check(rejected && preserved, "initial stats with invalid JSON or SQLite type are rejected and preserved exactly");
+        }
+        ReplaceInitial(originalInitial);
+        Check(JsonSerializer.Serialize(store.LoadCharacter(accountId, characterId, template, archive).State) == valid,
+            "restoring the initial stats allows the same role to load with its existing world state");
     }
     private static void Check(bool value, string operation)
     {

@@ -108,6 +108,8 @@ internal sealed class NativeQuestCatalog
     { _quests = quests; _loadOrder = loadOrder; }
     internal IReadOnlyDictionary<int, NativeQuestDefinition> Quests => _quests;
     internal NativeQuestDefinition? Find(int id) => _quests.GetValueOrDefault(id);
+    internal NativeQuestDefinition? WaitingUrgentQuest(WorldState state) =>
+        state.UrgentQuestIndex is int id && Find(id) is { Grade: 8 } urgent ? urgent : null;
     internal IReadOnlyList<NativeQuestDefinition> Available(LoadedCharacter loaded)
     {
         // QuestList::select_quest walks each distinct NPC index, then the
@@ -145,13 +147,14 @@ internal sealed class NativeQuestCatalog
 
     internal LoadedCharacter ResetUrgentQuestWaitingList(LoadedCharacter loaded)
     {
-        if (loaded.State.UrgentQuestIndex is not int urgentId
-            || loaded.State.ActiveQuests.Any(active => Find(active.QuestId)?.Grade == 8)) return loaded;
+        if (loaded.State.UrgentQuestIndex == null) return loaded;
         LoadedCharacter ClearIndex() => loaded with { State = loaded.State with { UrgentQuestIndex = null } };
+        var urgent = WaitingUrgentQuest(loaded.State);
+        if (urgent == null) return ClearIndex();
+        if (loaded.State.ActiveQuests.Any(active => Find(active.QuestId)?.Grade == 8)) return loaded;
         if (Available(loaded).Any(quest => quest.IsEpicBlockerForUrgent(loaded))) return ClearIndex();
-        var urgent = Find(urgentId);
-        int maximumLevel = urgent == null ? 0 : Math.Min(urgent.MaximumLevel, 85);
-        return urgent == null || loaded.Character.Level + 1 > maximumLevel ? ClearIndex() : loaded;
+        int maximumLevel = Math.Min(urgent.MaximumLevel, 85);
+        return loaded.Character.Level + 1 > maximumLevel ? ClearIndex() : loaded;
     }
 
     internal static NativeQuestCatalog Load(NativePvfArchive archive) => Catalogs.GetValue(archive, LoadCore);

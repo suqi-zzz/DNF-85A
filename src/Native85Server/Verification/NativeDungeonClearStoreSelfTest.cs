@@ -67,6 +67,18 @@ internal static class NativeDungeonClearStoreSelfTest
         var retryPrepared = Prepare(prepareFailure, prepareInput);
         Check(retryPrepared.Created && Reload(prepareFailure).Character.Level == 2, "failed preparation is retryable without partial progress");
 
+        var unmigrated = Create("Unmigrated", 0);
+        Sql(unmigrated.Path, "DELETE FROM character_world_state");
+        Sql(unmigrated.Path, "CREATE TRIGGER fixture_init_abort BEFORE INSERT ON native_dungeon_rounds BEGIN SELECT RAISE(ABORT,'isolated initial state failure'); END");
+        var unmigratedInput = Input(unmigrated, levelTwoExperience);
+        Check(SqlRejected(() => Prepare(unmigrated, unmigratedInput))
+            && Scalar(unmigrated.Path, "SELECT COUNT(*) FROM character_world_state") == 0
+            && Scalar(unmigrated.Path, "SELECT level FROM characters") == 1,
+            "failed preparation rolls back legacy state initialization as well as experience");
+        Sql(unmigrated.Path, "DROP TRIGGER fixture_init_abort");
+        Check(Prepare(unmigrated, unmigratedInput).Created && Reload(unmigrated).Character.Level == 2,
+            "a legacy owner can retry initialization and preparation in the same transaction");
+
         var fixture = Create("Main", 1000); var input = Input(fixture, levelTwoExperience);
         var prepared = Prepare(fixture, input);
         Check(prepared.Created && prepared.Stored.Document.Cards.Phase == 2 && Reload(fixture).Character.Level == 2
@@ -127,6 +139,22 @@ internal static class NativeDungeonClearStoreSelfTest
             && Scalar(fixture.Path, "SELECT COUNT(*) FROM native_dungeon_reward_receipts") == 0,
             "payout failure rolls back every credit/item/receipt without losing the already-committed paid selection");
         Sql(fixture.Path, "DROP TRIGGER fixture_payout_abort");
+
+        string beforeSkippedPayout = JsonSerializer.Serialize(Reload(fixture).State);
+        string beforeSkippedRound = JsonSerializer.Serialize(fixture.Store.LoadDungeonRound(completed.InstanceId, archive));
+        Sql(fixture.Path, """
+            CREATE TRIGGER fixture_payout_skip BEFORE INSERT ON native_dungeon_reward_receipts
+            BEGIN SELECT RAISE(IGNORE); END
+            """);
+        try
+        {
+            Check(InvalidRejected(() => Pay(fixture))
+                && JsonSerializer.Serialize(Reload(fixture).State) == beforeSkippedPayout
+                && JsonSerializer.Serialize(fixture.Store.LoadDungeonRound(completed.InstanceId, archive)) == beforeSkippedRound
+                && Scalar(fixture.Path, "SELECT COUNT(*) FROM native_dungeon_reward_receipts") == 0,
+                "a receipt write that affects zero rows preserves balances, inventory and the exact unsettled round for retry");
+        }
+        finally { Sql(fixture.Path, "DROP TRIGGER fixture_payout_skip"); }
         var paid = Pay(fixture); var final = Reload(fixture);
         Check(paid.Applied && paid.Stored.Settled && final.State.Money == 1000 - fee + 26 + 7
             && final.State.Items.Single(item => item.ItemId == boots.ItemId) == boots
@@ -146,6 +174,35 @@ internal static class NativeDungeonClearStoreSelfTest
         Check(!repeatedPay.Applied && DungeonRewardNotifications.Payout(repeatedPay, fixture.Account.Id, fixture.Role.Character.Id).Count == 0
             && JsonSerializer.Serialize(Reload(fixture).State) == afterPay,
             "receipt/state survives reopening and a repeated payout cannot duplicate money or items");
+        var committedReceipt = paid.Receipts.Single();
+        var firstPair = committedReceipt.Pairs[0];
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = fixture.Path }.ToString()))
+        {
+            db.Open();
+            using var receipt = db.CreateCommand();
+            receipt.CommandText = "SELECT document FROM native_dungeon_reward_receipts WHERE run_id=$run AND character_id=$character";
+            receipt.Parameters.AddWithValue("$run", completed.InstanceId.ToString("N"));
+            receipt.Parameters.AddWithValue("$character", fixture.Role.Character.Id);
+            string original = (string)receipt.ExecuteScalar()!;
+            using var update = db.CreateCommand();
+            update.CommandText = "UPDATE native_dungeon_reward_receipts SET document=$document WHERE run_id=$run AND character_id=$character";
+            update.Parameters.AddWithValue("$run", completed.InstanceId.ToString("N"));
+            update.Parameters.AddWithValue("$character", fixture.Role.Character.Id);
+            var updatedDocument = update.Parameters.Add("$document", SqliteType.Text);
+            foreach (string invalid in new[] { "{", JsonSerializer.Serialize(committedReceipt with { AccountId = -1 }),
+                JsonSerializer.Serialize(committedReceipt with { Pairs = [] }),
+                JsonSerializer.Serialize(committedReceipt with { Pairs = [firstPair with { ItemsAfter = [] }, .. committedReceipt.Pairs.Skip(1)] }) })
+            {
+                updatedDocument.Value = invalid;
+                Check(update.ExecuteNonQuery() == 1 && InvalidRejected(() => Pay(fixture))
+                    && Equals(receipt.ExecuteScalar(), invalid) && JsonSerializer.Serialize(Reload(fixture).State) == afterPay
+                    && fixture.Store.LoadDungeonRound(completed.InstanceId, archive).Settled,
+                    "invalid payout replay preserves the exact receipt and settled character state");
+            }
+            updatedDocument.Value = original;
+            Check(update.ExecuteNonQuery() == 1 && !Pay(fixture).Applied && Equals(receipt.ExecuteScalar(), original),
+                "the restored receipt replays without reissuing rewards or rewriting the receipt");
+        }
         var laterConsumption = fixture.Store.ConsumeItems(fixture.Account.Id, fixture.Role.Character.Id, template, archive,
             new(0, [new(0, 3, 8474, 1)], 0)) ?? throw new InvalidDataException("actual isolated post-payout consumption failed");
         var delayedNotice = DungeonRewardNotifications.ReconcileRecoveredPayout(paid, laterConsumption).Single();

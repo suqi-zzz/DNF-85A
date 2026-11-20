@@ -47,6 +47,7 @@ internal sealed class NativeNpcShopCatalog
                         onlyBuy = ReadOneInt(row, id, tag) != 0;
                         break;
                     case "[sell item]":
+                        items.Clear(); // ImportItemShopScript replaces the list at every section.
                         foreach (var token in row)
                         {
                             if (token.Type != 2) break; // native ScanInt stops at the first non-integer row token

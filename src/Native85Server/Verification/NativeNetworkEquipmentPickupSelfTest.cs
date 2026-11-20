@@ -35,7 +35,8 @@ internal static class NativeNetworkEquipmentPickupSelfTest
             tutorialDropGenerator: currentArchive => NativeTutorialMonsterDropGenerator.CreateForTest(currentArchive, seed, ItemFactory()),
             tutorialSceneFactoryForTest: (_, job) => job == 0 ? scene
                 : throw new InvalidDataException($"Unexpected tutorial job in equipment wire fixture: {job}"),
-            tutorialStartMapForTest: 61006);
+            tutorialStartMapForTest: 61006,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
         try { await client.Login("wire-equip-drop"); }
         catch (Exception error) when (error is OperationCanceledException or IOException or InvalidDataException)
@@ -144,8 +145,6 @@ internal static class NativeNetworkEquipmentPickupSelfTest
         Check(validMoveAck.Body.Length >= 1 && validMoveAck.Body[0] == 1
             && Snapshot() == beforeNegativeMove,
             "negative CMD19 source_add_info is silently rejected without mutation and the same connection accepts the next valid swap");
-        await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST);
-        await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO);
         var dropDefinition = definitions.Get(drop.ItemId);
         var priorEquipment = afterReplay.State.Items.SingleOrDefault(item => item.Location == "equipment"
             && item.Slot == dropDefinition.EquipmentSlot);
@@ -158,7 +157,6 @@ internal static class NativeNetworkEquipmentPickupSelfTest
         }
         Check((await client.ReadUntil(1, 19)).Body[0] == 1,
             "picked equipment in a fallback quickslot can be worn through the actual encrypted inventory swap");
-        await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST);
         var wornState = store.LoadCharacter(account.Id, character.Id, template, archive).State;
         Check(wornState.Items.Single(item => item.Identity == stored!.Identity)
                 == (stored! with { Location = "equipment", Slot = dropDefinition.EquipmentSlot })

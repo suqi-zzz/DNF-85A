@@ -166,10 +166,9 @@ internal sealed class NativeMonsterDropRules
 
     private static byte[] ReadDropRoutineByParty(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/serverparameter.etc");
-        int tag = tokens.Select((token, at) => (token, at))
-            .Where(pair => pair.token.Type == 5 && pair.token.Text == "[drop routin by party]")
-            .Select(pair => pair.at).SingleOrDefault(-1);
+        const string resource = "etc/serverparameter.etc";
+        var tokens = archive.Tokens(resource);
+        int tag = NativePvfSections.FindUnique(tokens, resource, "[drop routin by party]", required: false);
         if (tag < 0) return [0, 0, 0, 0]; // ServerParameterScript::clear.
         byte[] result = new byte[4]; int count = 0;
         for (int at = tag + 1; at < tokens.Count && tokens[at].Type != 5; at++)
@@ -245,7 +244,9 @@ internal sealed class NativeMonsterDropRules
                         throw new InvalidDataException($"WorldDrop 物品行无效：{resource} index={index}");
                     int weight = tokens[at++].Integer;
                     if (weight < 0) throw new InvalidDataException($"WorldDrop 权重为负数：{resource} index={index}");
-                    totalWeight = checked(totalWeight + weight);
+                    if (weight > int.MaxValue - totalWeight)
+                        throw new InvalidDataException($"WorldDrop 权重总和超出范围：{resource} index={index}");
+                    totalWeight += weight;
                     items.Add(new(itemId, weight));
                 }
                 if (!terminated || index is < 0 or > 200 || !result.TryAdd(index,

@@ -11,6 +11,8 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int CashPrice { get; init; }
     internal int WinPointPrice { get; init; }
     internal int FinishPointPrice { get; init; }
+    internal int GuildPowerPrice { get; init; }
+    internal int UserPowerPrice { get; init; }
     internal int NeedMaterialId { get; init; } = -1;
     internal int NeedMaterialCount { get; init; }
     internal int RepairPrice { get; init; }
@@ -24,6 +26,7 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int UnsealPeriodDays { get; init; }
     internal int TradeLimitCount { get; init; }
     internal bool RandomOption { get; init; }
+    internal bool Packagable { get; init; } = true;
     internal bool ImpossibleUpgrade { get; init; }
     internal bool CanNormalUpgrade => !Stackable && !ImpossibleUpgrade
         && (EquipmentSlot == 11 || EquipmentSlot is >= 13 and <= 22);
@@ -129,7 +132,15 @@ internal sealed class NativeItemCatalog
             bool stackable = _stackable.TryGetValue(id, out string? stackPath);
             if (equipment == stackable) throw new InvalidDataException($"物品 {id} 的原生类型缺失或冲突。");
             path = equipment ? "equipment/" + path : "stackable/" + stackPath;
-            var tokens = _archive.Tokens(path);
+            IReadOnlyList<ScriptToken> tokens;
+            try
+            {
+                tokens = _archive.Tokens(path);
+            }
+            catch (FileNotFoundException error)
+            {
+                throw new InvalidDataException($"物品 {id} 的原生定义缺少 PVF 条目：{path}。{error.Message}", error);
+            }
             ScriptToken[] Row(string tag)
             {
                 int at = -1;
@@ -200,9 +211,11 @@ internal sealed class NativeItemCatalog
                 Grade = OptionalInt("[grade]", 0),
                 Price = OptionalInt("[price]", 0),
                 SellPrice = OptionalInt("[value]", OptionalInt("[sell price]", 0)),
-                CashPrice = OptionalInt("[cash price]", 0),
-                WinPointPrice = OptionalInt("[medal price]", 0),
+                CashPrice = OptionalInt("[cash]", 0),
+                WinPointPrice = OptionalInt("[medal]", 0),
                 FinishPointPrice = OptionalInt("[finish point price]", 0),
+                GuildPowerPrice = OptionalInt("[guild power war point]", 0),
+                UserPowerPrice = OptionalInt("[user power war point]", 0),
                 NeedMaterialId = needMaterialId,
                 NeedMaterialCount = needMaterialCount,
                 RepairPrice = equipment ? OptionalInt("[repair price]", 0) : 0,
@@ -213,6 +226,7 @@ internal sealed class NativeItemCatalog
                 UnsealPeriodDays = equipment ? OptionalInt("[usable period after unsealing]", 0) : 0,
                 TradeLimitCount = stackable ? OptionalInt("[trade limit max]", 0) : 0,
                 RandomOption = equipment && tokens.Any(token => token.Type == 5 && token.Text == "[random option]"),
+                Packagable = OptionalInt("[packagable]", 1) != 0,
                 ImpossibleUpgrade = impossibleUpgrade,
                 RequiredSkill = equipment ? OptionalInt("[required skill]", -1) : -1,
                 ControlRateLimit = equipment ? OptionalInt("[control index]", -1) : -1,

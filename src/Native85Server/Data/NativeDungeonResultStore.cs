@@ -14,7 +14,8 @@ internal sealed partial class LocalStore
         _ = NativeDungeonCatalog.For(archive).Get(result.DungeonId);
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             var previous = loaded.State.DungeonBestTimes.SingleOrDefault(time => time.DungeonId == result.DungeonId && time.Difficulty == result.Difficulty);
             int prior = previous?.Milliseconds ?? 0;
             if (result.QuestMaze) return new(loaded, prior == 0 ? result.ClearMilliseconds : prior, false);
@@ -26,7 +27,6 @@ internal sealed partial class LocalStore
                 .Where(time => time.DungeonId != result.DungeonId || time.Difficulty != result.Difficulty)
                 .Append(best).OrderBy(time => time.DungeonId).ThenBy(time => time.Difficulty).ToArray() };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, current, true);
         }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Native85Server.Data;
 using Native85Server.Protocol;
 
@@ -48,6 +49,7 @@ internal static class NativeSkillSelfTest
             "wrong-group and unavailable-tree requests preserve all learned skills");
         var empty = Enumerable.Range(6, 48).Where(slot => !role.State.Skills.Any(skill => skill.Slot == slot)).Take(2).ToArray();
         Check(Move(role, (byte)empty[0], (byte)empty[1]).Error == 21, "two empty native slots do not report a skill transition");
+        VerifyHistoricalSkillMoves(archive, database, store, templates[11], Reload(role), active, passive, extension);
         var demon = Create(9, "SkillDemon");
         Check(!demon.State.Skills.Any(skill => skill.Slot <= 5), "native demonic-swordman creation reserves its combo quickbar");
         var demonActive = demon.State.Skills.First(skill => catalog.Get(9, skill.Id).Active);
@@ -74,6 +76,62 @@ internal static class NativeSkillSelfTest
         }
         Console.WriteLine("PASS PVF skill groups, native slot swaps, extended quickbar, class restrictions and persistent learned-skill authority");
     }
+
+    private static void VerifyHistoricalSkillMoves(NativePvfArchive archive, string database, LocalStore store,
+        CharacterTemplate template, LoadedCharacter role, WorldSkill active, WorldSkill passive, byte extension)
+    {
+        var catalog = NativeSkillCatalog.For(archive);
+        byte[] absentIds = Enumerable.Range(1, byte.MaxValue).Where(id => id is not (>= 200 and <= 208))
+            .Select(id => (byte)id).Where(id => role.State.Skills.All(skill => skill.Id != id) && catalog.Find(template.Job, id) == null)
+            .Take(2).ToArray();
+        byte[] emptySlots = Enumerable.Range(6, 48).Where(slot => role.State.Skills.All(skill => skill.Slot != slot))
+            .Select(slot => (byte)slot).Take(4).ToArray();
+        Check(absentIds.Length == 2 && emptySlots.Length == 4 && NativeSkillCatalog.SlotGroup(active.Slot) == -1,
+            "the historical skill fixture has two unavailable identities and free storage slots");
+        int accountId = role.Character.AccountId, characterId = role.Character.Id;
+        NativeSkillMoveResult Move(byte source, byte destination) => store.MoveSkillSlots(accountId, characterId,
+            template, archive, new(0, source, destination));
+        WorldState Reload() => new LocalStore(database).LoadCharacter(accountId, characterId, template, archive).State;
+        void Save(WorldState state)
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+            db.Open();
+            using var sql = db.CreateCommand();
+            sql.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$character";
+            sql.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
+            sql.Parameters.AddWithValue("$character", characterId);
+            Check(sql.ExecuteNonQuery() == 1, "save isolated historical skill records");
+        }
+
+        // Historical saves can retain skill IDs absent from the active catalog.
+        var absentQuick = new WorldSkill(extension, absentIds[0], 1);
+        var absentStored = new WorldSkill(emptySlots[0], absentIds[1], 1);
+        var historical = role.State with { Skills = [..role.State.Skills, absentQuick, absentStored] };
+        Save(historical);
+        string before = JsonSerializer.Serialize(Reload());
+        Check(Move(emptySlots[1], emptySlots[2]).Error == 21 && Move(extension, emptySlots[1]).Error == 1
+            && Move(extension, absentStored.Slot).Error == 1 && Move(active.Slot, extension).Error == 19
+            && Move(extension, active.Slot).Error == 19 && JsonSerializer.Serialize(Reload()) == before,
+            "missing or empty skill slots return the corresponding result without changing historical records, points or inventory");
+
+        var passiveQuick = passive with { Slot = extension };
+        var bothKnown = historical with
+        {
+            Skills = historical.Skills.Where(skill => skill.Id != passive.Id && skill.Id != absentQuick.Id)
+                .Append(absentQuick with { Slot = emptySlots[3] }).Append(passiveQuick).ToArray()
+        };
+        Save(bothKnown);
+        var moved = Move(active.Slot, extension);
+        var expected = bothKnown with
+        {
+            Skills = bothKnown.Skills.Where(skill => skill.Id != active.Id && skill.Id != passive.Id)
+                .Append(active with { Slot = extension }).Append(passive with { Slot = active.Slot })
+                .OrderBy(skill => skill.Slot).ToArray()
+        };
+        Check(moved.Error == 0 && JsonSerializer.Serialize(Reload()) == JsonSerializer.Serialize(expected),
+            "two occupied quick slots with current definitions swap even when an existing skill is passive");
+    }
+
     private static void Check(bool value, string operation)
     { if (!value) throw new InvalidDataException("Native skill selftest failed: " + operation); }
 }

@@ -53,8 +53,7 @@ internal sealed class NativeSkillLearning
         int[] stealing = Ints("[steel learning skill]");
         if (stealing.Length != 0 && stealing.Length != 4) throw new InvalidDataException($"技能偷学规则截断：{resource}");
         (int, int, bool)? fixedLevel = null;
-        int policyAt = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5 && pair.token.Text == "[fixed level skill]")
-            .Select(pair => pair.at).SingleOrDefault(-1);
+        int policyAt = NativePvfSections.FindUnique(tokens, resource, "[fixed level skill]", required: false);
         if (policyAt >= 0)
         {
             var fields = new Dictionary<string, int>(); bool closed = false;
@@ -104,13 +103,13 @@ internal sealed class NativeSkillLearning
     internal int Cost(int oldLevel, int target, int first, int second)
     {
         if (oldLevel < 0 || target <= oldLevel || target > PointCosts.Length || first is < 0 or > 5 || second is < 0 or > 2) return -1;
-        long cost = 0;
-        for (int level = oldLevel; level < target; level++) cost = checked(cost + PointCosts[level]);
+        Int128 cost = 0;
+        for (int level = oldLevel; level < target; level++) cost += PointCosts[level];
         int fitness = second > 0 ? SecondFitness[first * 2 + second - 1] : 0;
         if (fitness == 0) fitness = FirstFitness[first];
-        if (fitness > 0) cost = checked(cost * (100L - fitness)) / 100;
-        if (IsStealable(first, second)) cost = Math.Max(1, checked(cost * StealPointPercent) / 100);
-        cost = Math.Max(0, cost);
+        if (fitness > 0) cost = cost * (100L - fitness) / 100;
+        if (IsStealable(first, second)) cost = Int128.Max(1, cost * StealPointPercent / 100);
+        cost = Int128.Max(0, cost);
         return cost <= int.MaxValue ? (int)cost : throw new InvalidDataException("技能点数费用超出原生整数范围。");
     }
 }

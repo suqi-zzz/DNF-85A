@@ -29,12 +29,11 @@ internal sealed class NativeLuckRules
 
     internal static NativeLuckRules Load(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/serverparameter.etc");
+        const string resource = "etc/serverparameter.etc";
+        var tokens = archive.Tokens(resource);
         int[] Values(string tag)
         {
-            int start = tokens.Select((token, at) => (token, at)).Where(pair => pair.token.Type == 5 && pair.token.Text == tag)
-                .Select(pair => pair.at).SingleOrDefault(-1);
-            if (start < 0) throw new InvalidDataException($"原生幸运点参数缺少 {tag}。");
+            int start = NativePvfSections.FindUnique(tokens, resource, tag);
             int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
             return tokens.Skip(start + 1).Take(end - start - 1).Select(token => token.Type == 2 ? token.Integer
                 : throw new InvalidDataException($"原生幸运点参数不是整数：{tag}")).ToArray();

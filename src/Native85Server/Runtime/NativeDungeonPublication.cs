@@ -9,3 +9,4 @@ internal abstract record NativeDungeonPublication;
 internal sealed record NativeDungeonCardPublication(NativeDungeonCardCommit Commit) : NativeDungeonPublication;
 internal sealed record NativeDungeonPayoutPublication(NativeDungeonClearPaid Payout) : NativeDungeonPublication;
 internal sealed record NativeWorldVisibilityPublication(byte[] Body) : NativeDungeonPublication;
+internal sealed record NativeMailPublication(int CharacterId) : NativeDungeonPublication;

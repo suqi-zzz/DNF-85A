@@ -70,14 +70,14 @@ internal static class NativeInitialQuestSelfTest
 
         var granted = store.GrantInitialQuestIfMissing(account.Id, fresh.Id, templates[11], archive, catalog, initial);
         Check(granted != null && granted.QuestId == 4634 && granted.Slot == 0 && granted.Trigger == 1
-            && granted.Loaded.State.ActiveQuests.Single() == new WorldQuest(0, 4634, 1),
+            && granted.Loaded.State.ActiveQuests.Single() is { Slot: 0, QuestId: 4634, Trigger: 1, AcceptedDependencies.Length: 0 },
             "the missing female-slayer opening quest is restored with the native initial trigger");
 
         // Idempotent: a second load must not add a duplicate or move the slot.
         Check(store.GrantInitialQuestIfMissing(account.Id, fresh.Id, templates[11], archive, catalog, initial) == null,
             "the repair never duplicates an already active opening quest");
         Check(new LocalStore(path).LoadCharacter(account.Id, fresh.Id, templates[11], archive).State.ActiveQuests.Single()
-            == new WorldQuest(0, 4634, 1), "the restored quest survives a reopen");
+            is { Slot: 0, QuestId: 4634, Trigger: 1, AcceptedDependencies.Length: 0 }, "the restored quest survives a reopen");
 
         // A character that already cleared the opening quest stays cleared.
         SetActiveQuestsEmpty(store, path, account.Id, fresh.Id, templates[11], archive);
@@ -106,7 +106,68 @@ internal static class NativeInitialQuestSelfTest
             && store.GrantInitialQuestIfMissing(account.Id, priest.Id, templates[4], archive, catalog, initial) == null,
             "a character already holding a quest is left untouched");
 
+        VerifyDependencyRecovery(archive, directory, templates[11], catalog.Find(4634)!);
         Console.WriteLine("PASS native per-class opening quest derivation and idempotent restoration");
+    }
+
+    private static void VerifyDependencyRecovery(NativePvfArchive source, string directory,
+        CharacterTemplate template, NativeQuestDefinition openingQuest)
+    {
+        const int dependencyId = 3080;
+        const int dependencyCount = 2;
+        string variant = Path.Combine(directory, "initial-quest-dependency.pvf");
+        NativePvfFixture.Write(source, variant, new Dictionary<string, byte[]>
+        {
+            [openingQuest.Resource] = NativePvfFixture.PrependIntegerList(source, openingQuest.Resource,
+                "[depend give item]", [dependencyId, dependencyCount])
+        });
+        using var archive = new NativePvfArchive(variant);
+        var catalog = NativeQuestCatalog.Load(archive);
+        var initial = NativeInitialQuestCatalog.For(catalog);
+        string path = Path.Combine(directory, "initial-quest-dependency.db");
+        var store = new LocalStore(path);
+        var account = store.Login("initial-dependency-regression", 20, 1);
+        LocalCharacter Create(string name)
+        {
+            Check(store.Create(account, System.Text.Encoding.ASCII.GetBytes(name), template) == 0,
+                "create isolated dependency owner");
+            var role = store.Characters(account.Id).Last();
+            SetTutorialFlags(store, path, account.Id, role.Id, template, archive, 0xC0000002u);
+            return role;
+        }
+        var normal = Create("OpeningNormal");
+        var recovered = Create("OpeningRecover");
+        var accepted = store.ChangeQuest(account.Id, normal.Id, template, archive, catalog,
+            new(31, checked((ushort)openingQuest.Id)));
+        var grant = store.GrantInitialQuestIfMissing(account.Id, recovered.Id, template, archive, catalog, initial);
+        var reopened = new LocalStore(path).LoadCharacter(account.Id, recovered.Id, template, archive);
+        Check(accepted.Error == 0 && grant != null && grant.Trigger == accepted.Trigger
+            && JsonSerializer.Serialize(reopened.State.ActiveQuests) == JsonSerializer.Serialize(accepted.Loaded.State.ActiveQuests)
+            && reopened.State.Items.Single(item => item.ItemId == dependencyId).Count == dependencyCount
+            && reopened.State.Items.Single(item => item.ItemId == dependencyId)
+                == accepted.Loaded.State.Items.Single(item => item.ItemId == dependencyId),
+            "opening quest recovery commits the current dependency and initial slot like ordinary acceptance");
+        Check(store.GrantInitialQuestIfMissing(account.Id, recovered.Id, template, archive, catalog, initial) == null,
+            "repeated recovery does not grant opening quest dependencies again");
+
+        var full = Create("OpeningFull");
+        var loaded = store.LoadCharacter(account.Id, full.Id, template, archive);
+        var items = NativeItemCatalog.For(archive);
+        var filler = items.Get(3105);
+        var fullPage = items.Get(dependencyId).StorageSlots(loaded.State.InventoryCapacity)
+            .Select(slot => new WorldItem("main", slot, filler.Id, 1, 0, true, filler.StackLimit));
+        var fullState = loaded.State with { Items = [..loaded.State.Items, ..fullPage] };
+        Rewrite(path, full.Id, fullState);
+        bool rejected = false;
+        try { _ = store.GrantInitialQuestIfMissing(account.Id, full.Id, template, archive, catalog, initial); }
+        catch (InvalidDataException error) when (error.Message.Contains("依赖物品", StringComparison.Ordinal)) { rejected = true; }
+        var after = store.LoadCharacter(account.Id, full.Id, template, archive).State;
+        Check(rejected && after.ActiveQuests.Length == 0 && after.Items.SequenceEqual(fullState.Items),
+            "a full inventory leaves the dependency and opening quest uncommitted");
+        Rewrite(path, full.Id, loaded.State);
+        var retry = store.GrantInitialQuestIfMissing(account.Id, full.Id, template, archive, catalog, initial);
+        Check(retry != null && retry.Loaded.State.Items.Single(item => item.ItemId == dependencyId).Count == dependencyCount,
+            "opening quest recovery succeeds once the dependency can fit");
     }
 
     private static void SetTutorialFlags(LocalStore store, string path, int accountId, int characterId,

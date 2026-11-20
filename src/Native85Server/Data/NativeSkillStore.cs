@@ -16,10 +16,10 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             var planned = PlanSkillActions(loaded, archive, request);
             if (planned.Error != 0) return planned;
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, planned.Loaded.State); transaction.Commit();
             return planned;
         }
@@ -33,18 +33,15 @@ internal sealed partial class LocalStore
         if (loaded.State.SkillTreeIndex == 1 || request.Tree == 1) return Reject(19, request.Entries[0].Id);
         var catalog = NativeSkillCatalog.For(archive);
         var slots = loaded.State.Skills.ToDictionary(skill => (int)skill.Slot);
+        var ownedSkills = slots.Values.Where(skill => NativeSkillCatalog.SlotGroup(skill.Slot) != 4);
+        var duplicate = ownedSkills.GroupBy(skill => skill.Id).FirstOrDefault(group => group.Count() > 1);
+        if (duplicate != null) return Reject(21, duplicate.Key);
         var changes = new List<WorldSkill>(); int sp = loaded.State.Sp, sfp = loaded.State.Sfp;
         IReadOnlyDictionary<byte, int>? mandatory = null;
-        static IEnumerable<int> Storage(int group) => group switch
-        {
-            0 => Enumerable.Range(6, 48), 1 => Enumerable.Range(54, 48),
-            2 => Enumerable.Range(102, 48), 3 => Enumerable.Range(150, 48), _ => []
-        };
-        int Find(NativeSkillDefinition skill)
-        {
-            var order = Enumerable.Range(0, 6).Concat(Enumerable.Range(198, 6)).Concat(Storage(skill.Group));
-            return order.FirstOrDefault(slot => slots.TryGetValue(slot, out var owned) && owned.Id == skill.Id, -1);
-        }
+        static IEnumerable<int> Storage(int group) => Enumerable.Range(6, 192)
+            .Where(slot => group != 4 && NativeSkillCatalog.SlotGroup(slot) == group);
+        // PVF updates can reclassify an already learned skill after its slot was saved.
+        WorldSkill? Find(byte id) => ownedSkills.FirstOrDefault(skill => skill.Id == id);
         foreach (var entry in request.Entries)
         {
             // Guild authority and the independent second tree require
@@ -54,7 +51,12 @@ internal sealed partial class LocalStore
             if (skill == null) return Reject(21, entry.Id, entry.Kind == 1 ? (byte)19 : (byte)0);
             var rules = skill.Learning;
             int first = loaded.Character.FirstGrowType, second = loaded.Character.SecondGrowType;
-            int slot = Find(skill), oldLevel = slot < 0 ? 0 : slots[slot].Level;
+            var ownedSkill = Find(entry.Id);
+            // Older stores could put normal group-two skills in reserved slots.
+            // Keep such a record intact until it can be repaired explicitly.
+            if (ownedSkill == null && slots.Values.Any(saved => saved.Id == entry.Id))
+                return Reject(21, entry.Id);
+            int slot = ownedSkill == null ? -1 : ownedSkill.Slot, oldLevel = ownedSkill?.Level ?? 0;
             int amount = entry.Amount == 0 ? 1 : entry.Amount, target = oldLevel + amount;
             if (entry.Kind == 1)
             {
@@ -64,10 +66,10 @@ internal sealed partial class LocalStore
                 int remaining = oldLevel - amount;
                 mandatory ??= NativeCharacterSkillGrants.For(archive).Mandatory(loaded);
                 if (remaining < mandatory.GetValueOrDefault(entry.Id)) return Reject(21, entry.Id, 7);
-                foreach (var owned in slots.Values)
+                foreach (var owned in ownedSkills)
                 {
-                    var dependent = catalog.Get(loaded.Character.Job, owned.Id);
-                    if (dependent.Learning.Prerequisites.Any(pre => pre.Skill == entry.Id && remaining < pre.Level))
+                    var dependent = catalog.Find(loaded.Character.Job, owned.Id);
+                    if (dependent != null && dependent.Learning.Prerequisites.Any(pre => pre.Skill == entry.Id && remaining < pre.Level))
                         return Reject(21, entry.Id, 20);
                 }
                 int refund = rules.Cost(remaining, oldLevel, first, second);
@@ -87,10 +89,10 @@ internal sealed partial class LocalStore
             if (!rules.CanLearn(effectiveLevel, first, second, target)) return Reject(18, entry.Id);
             foreach (var prerequisite in rules.Prerequisites)
             {
-                var pre = catalog.Find(loaded.Character.Job, prerequisite.Skill);
-                if (pre == null) throw new InvalidDataException($"技能 {skill.Resource} 缺少前置技能资源 {prerequisite.Skill}。");
-                int preSlot = Find(pre);
-                if (preSlot < 0 || slots[preSlot].Level < prerequisite.Level) return Reject(18, entry.Id);
+                if (catalog.Find(loaded.Character.Job, prerequisite.Skill) == null)
+                    throw new InvalidDataException($"技能 {skill.Resource} 缺少前置技能资源 {prerequisite.Skill}。");
+                if (Find(prerequisite.Skill) is not { } prerequisiteSkill || prerequisiteSkill.Level < prerequisite.Level)
+                    return Reject(18, entry.Id);
             }
             int cost = rules.Cost(oldLevel, target, first, second);
             if (cost < 0) return Reject(1, entry.Id);
@@ -116,7 +118,8 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeSkillMoveResult Reject(byte error) => new(loaded, error);
             // The independent second skill-tree data model is not present yet.
             if (loaded.State.SkillTreeIndex == 1 || request.Tree == 1) return Reject(19);
@@ -124,23 +127,23 @@ internal sealed partial class LocalStore
             var source = loaded.State.Skills.SingleOrDefault(skill => skill.Slot == request.Source);
             var destination = loaded.State.Skills.SingleOrDefault(skill => skill.Slot == request.Destination);
             if (source == null && destination == null) return Reject(21);
+            var catalog = NativeSkillCatalog.For(archive);
+            var sourceSkill = source == null ? null : catalog.Find(loaded.Character.Job, source.Id);
+            var destinationSkill = destination == null ? null : catalog.Find(loaded.Character.Job, destination.Id);
+            if (sourceSkill == null && destinationSkill == null) return Reject(1);
             int sourceGroup = NativeSkillCatalog.SlotGroup(request.Source), destinationGroup = NativeSkillCatalog.SlotGroup(request.Destination);
             if (sourceGroup == 6 || destinationGroup == 6) return Reject(1);
             if (sourceGroup == 4 || destinationGroup == 4) return Reject(19);
-            var catalog = NativeSkillCatalog.For(archive);
-            var sourceSkill = source == null ? null : catalog.Get(loaded.Character.Job, source.Id);
-            var destinationSkill = destination == null ? null : catalog.Get(loaded.Character.Job, destination.Id);
             bool Fits(NativeSkillDefinition? skill, int group) => skill != null && (group == -1 ? skill.Active : skill.Group == group);
-            bool bothQuick = source != null && destination != null && sourceGroup == -1 && destinationGroup == -1;
+            bool bothQuick = sourceSkill != null && destinationSkill != null && sourceGroup == -1 && destinationGroup == -1;
             if (!bothQuick && ((!Fits(sourceSkill, destinationGroup) && source != null)
                 || (!Fits(destinationSkill, sourceGroup) && destination != null))) return Reject(19);
-            if (source == destination) return new(loaded, 0);
+            if (source == destination) { transaction.Commit(); return new(loaded, 0); }
             var skills = loaded.State.Skills.Where(skill => skill != source && skill != destination).ToList();
             if (source != null) skills.Add(source with { Slot = request.Destination });
             if (destination != null) skills.Add(destination with { Slot = request.Source });
             var updated = loaded.State with { Skills = skills.OrderBy(skill => skill.Slot).ToArray() };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0);
         }

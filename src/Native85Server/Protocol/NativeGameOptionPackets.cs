@@ -61,8 +61,19 @@ internal static class NativeGameOptionPackets
     internal static (byte[] Options, bool Changed, bool Flush) ApplyQuickChat(
         byte[] current, NativeQuickChatRequest request, bool changedSinceFlush)
     {
+        var update = ApplyQuickChat(current, request, changedSinceFlush ? (byte)3 : (byte)0);
+        return (update.Options, !update.Flush && update.DirtySegments != 0, update.Flush);
+    }
+
+    // Keep the pending segment mask until the durable merge has succeeded.
+    // A failed final flush can then retry without losing either staged part.
+    internal static (byte[] Options, byte DirtySegments, bool Flush) ApplyQuickChat(
+        byte[] current, NativeQuickChatRequest request, byte dirtySegments)
+    {
         if (current.Length != QuickChatBytes * 2) throw new InvalidDataException("快捷聊天持久化长度无效。");
-        if (request.Type > 1) return (current, changedSinceFlush, false);
+        if ((dirtySegments & ~3) != 0) throw new InvalidDataException("快捷聊天待保存分段掩码无效。");
+        if (request.Type > 1) return (current, dirtySegments, false);
+        if (request.Text.Length != QuickChatBytes) throw new InvalidDataException("快捷聊天分段长度无效。");
         int offset = request.Type * QuickChatBytes;
         bool changed = !current.AsSpan(offset, QuickChatBytes).SequenceEqual(request.Text);
         byte[] updated = current;
@@ -70,10 +81,9 @@ internal static class NativeGameOptionPackets
         {
             updated = (byte[])current.Clone();
             request.Text.CopyTo(updated, offset);
+            dirtySegments |= checked((byte)(1 << request.Type));
         }
-        bool dirty = changedSinceFlush || changed;
-        bool flush = request.Type == 1 && dirty;
-        return (updated, flush ? false : dirty, flush);
+        return (updated, dirtySegments, request.Type == 1 && dirtySegments != 0);
     }
 
     internal static bool GrowAvatarVisible(short[] values)

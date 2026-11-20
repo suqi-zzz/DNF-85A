@@ -82,13 +82,10 @@ internal static class NativeDungeonSceneLoader
                 if (map[i].Type != 5) continue;
                 if (map[i].Text == "[pathgate pos]" || map[i].Text == "[pathgate recognize range]")
                 {
-                    int[] destination = map[i].Text == "[pathgate pos]" ? pathGatePositions : pathGateRanges;
-                    for (int at = 0; at < destination.Length; at++)
-                    {
-                        if (++i >= map.Count || map[i].Type != 2)
-                            throw new InvalidDataException($"PVF tutorial map {mapId} pathgate geometry is truncated.");
-                        destination[at] = map[i].Integer;
-                    }
+                    bool positions = map[i].Text == "[pathgate pos]";
+                    var values = ReadPathGateGeometry(map, ref i);
+                    if (positions) pathGatePositions = values;
+                    else pathGateRanges = values;
                     continue;
                 }
                 if (map[i].Text == "[dungeon]")
@@ -192,7 +189,9 @@ internal static class NativeDungeonSceneLoader
                         // current single-member party, per add_monsters_current_map.
                         // STAssignMonster::Clear defaults team to 100. An
                         // optional [monster team] table replaces it below.
-                        entries.Add(new TutorialMonster(id, level, kind, 100, checked((byte)(entries.Count)), (byte)specificDrops, (byte)randomDrops));
+                        if (entries.Count >= byte.MaxValue)
+                            throw new InvalidDataException($"PVF map/{mapResource} (map {mapId}) exceeds the START_MAP monster count limit of {byte.MaxValue}.");
+                        entries.Add(new TutorialMonster(id, level, kind, 100, (byte)entries.Count, (byte)specificDrops, (byte)randomDrops));
                     }
                 }
                 if (map[i].Text == "[monster team]")
@@ -246,5 +245,27 @@ internal static class NativeDungeonSceneLoader
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
                 SpecialPassiveItemDrops = specialPassiveItemDrops,
                 KillRules = NativeDungeonKillRules.Load(archive, mapCatalog), ArchiveHash = archive.ContentHash };
+    }
+
+    internal static int[] ReadPathGateGeometry(IReadOnlyList<ScriptToken> tokens, ref int tagAt)
+    {
+        // Native map_runtime.cpp calls ScanInt(nullptr) eight times, rather
+        // than requiring eight numeric values. ScanInt consumes each token
+        // and returns zero for a nonnumeric token or EOF. In particular,
+        // maps with four coordinates followed by a four-token sound block
+        // consume that block as the remaining zero coordinates.
+        var values = new int[8];
+        for (int field = 0; field < values.Length; field++)
+        {
+            if (tagAt + 1 >= tokens.Count) continue;
+            var token = tokens[++tagAt];
+            values[field] = token.Type switch
+            {
+                2 or 3 => token.Integer,
+                4 => unchecked((int)token.Float),
+                _ => 0
+            };
+        }
+        return values;
     }
 }

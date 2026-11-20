@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace Native85Server.Data;
 
 internal sealed record LocalAccount(int Id, string Login, byte Age, byte Sex, byte SlotLimit,
-    int CreatedUtc);
+    long CreatedUtc);
 internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Name, byte Job, byte GrowType, byte Level)
 {
     internal IReadOnlyList<StartingItem> EquipmentView { get; init; } = [];
@@ -27,7 +27,10 @@ internal sealed partial class LocalStore
         _pvfHistory = new(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "Pvf", "History"));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         _connection = new SqliteConnectionStringBuilder { DataSource = path, ForeignKeys = true }.ToString();
-        using var db = Open(); using var command = db.CreateCommand();
+        using var db = Open();
+        using var migration = db.BeginTransaction(deferred: false);
+        using var command = db.CreateCommand();
+        command.Transaction = migration;
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='monster_reward_ref'";
         bool hasMonsterRewardTable = Convert.ToInt32(command.ExecuteScalar()) == 1;
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'";
@@ -77,6 +80,8 @@ internal sealed partial class LocalStore
               original_slot INTEGER NOT NULL, deleted_utc INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS character_world_state(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               format TEXT NOT NULL, document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS character_options(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+              option BLOB NOT NULL CHECK(length(option)=512));
             CREATE TABLE IF NOT EXISTS character_tutorial_rewards(character_id INTEGER NOT NULL REFERENCES characters(id),
               flag INTEGER NOT NULL, granted_utc INTEGER NOT NULL, PRIMARY KEY(character_id,flag));
             CREATE TABLE IF NOT EXISTS native_dungeon_rounds(run_id TEXT PRIMARY KEY, dungeon_id INTEGER NOT NULL,
@@ -91,8 +96,10 @@ internal sealed partial class LocalStore
               FOREIGN KEY(run_id,character_id) REFERENCES native_dungeon_round_members(run_id,character_id));
             """;
         command.ExecuteNonQuery();
-        NativeMonsterRewardTable.CreateLocalTable(db, seedA21Values: !hasMonsterRewardTable);
-        MonsterRewards = NativeMonsterRewardTable.LoadSqlite(db);
+        CreateMailSchema(db, migration);
+        InitializeCeraSchema(db, migration);
+        NativeMonsterRewardTable.CreateLocalTable(db, migration, seedA21Values: !hasMonsterRewardTable);
+        MonsterRewards = NativeMonsterRewardTable.LoadSqlite(db, migration);
         command.CommandText = "SELECT server_group,group_name FROM native_realm WHERE id=1";
         using (var realm = command.ExecuteReader())
             if (!realm.Read() || realm.GetInt32(0) != ChannelCatalog.ActiveServerGroup || realm.GetString(1) != "siroco")
@@ -123,6 +130,7 @@ internal sealed partial class LocalStore
         }
         command.CommandText = "SELECT baseline FROM native_metadata WHERE id=1";
         if (!Equals(command.ExecuteScalar(), "native85-local-v1")) throw new InvalidDataException("不是独立 85A 本地数据库。");
+        migration.Commit();
     }
     private SqliteConnection Open() { var db = new SqliteConnection(_connection); db.Open(); return db; }
     internal LocalAccount Login(string login, byte age, byte sex)
@@ -130,35 +138,46 @@ internal sealed partial class LocalStore
         lock (_gate)
         {
             using var db = Open(); using var command = db.CreateCommand();
-            command.CommandText = "INSERT OR IGNORE INTO accounts(login,age,sex,created_utc) VALUES($login,$age,$sex,$created)";
+            // AUTOINCREMENT can advance even when SQLite ignores a conflicting insert.
+            command.CommandText = """
+                INSERT INTO accounts(login,age,sex,created_utc)
+                SELECT $login,$age,$sex,$created
+                WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE login=$login)
+                """;
             command.Parameters.AddWithValue("$login", login); command.Parameters.AddWithValue("$age", age); command.Parameters.AddWithValue("$sex", sex);
             command.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             command.ExecuteNonQuery();
             command.CommandText = "SELECT id,login,age,sex,slot_limit,created_utc FROM accounts WHERE login=$login";
             using var reader = command.ExecuteReader();
             if (!reader.Read()) throw new InvalidDataException("本地账号绑定失败。");
-            int created = reader.GetInt32(5);
-            if (created <= 0) throw new InvalidDataException("本地账号缺少合法注册时间。");
+            if (reader.GetValue(5) is not long created || created <= 0)
+                throw new InvalidDataException("本地账号缺少合法注册时间。");
             return new LocalAccount(reader.GetInt32(0), reader.GetString(1), reader.GetByte(2), reader.GetByte(3), reader.GetByte(4), created);
         }
     }
     internal IReadOnlyList<LocalCharacter> Characters(int accountId)
     {
         using var db = Open(); using var command = db.CreateCommand();
-        command.CommandText = "SELECT id,account_id,slot,name,job,grow_type,level FROM characters WHERE account_id=$id AND slot>=0 ORDER BY slot";
+        command.CommandText = """
+            SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,i.slot,i.item_id
+            FROM characters c LEFT JOIN character_items i
+              ON i.character_id=c.id AND i.location='equipment' AND i.slot BETWEEN 0 AND 12
+            WHERE c.account_id=$id AND c.slot>=0 ORDER BY c.slot,i.slot
+            """;
         command.Parameters.AddWithValue("$id", accountId);
         var result = new List<LocalCharacter>();
-        using (var reader = command.ExecuteReader())
-            while (reader.Read()) result.Add(new LocalCharacter(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
-                (byte[])reader[3], reader.GetByte(4), reader.GetByte(5), reader.GetByte(6)));
-        for (int i = 0; i < result.Count; i++)
+        List<StartingItem>? appearance = null;
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
         {
-            command.Parameters.Clear(); command.Parameters.AddWithValue("$character", result[i].Id);
-            command.CommandText = "SELECT slot,item_id FROM character_items WHERE character_id=$character AND location='equipment' AND slot BETWEEN 0 AND 12 ORDER BY slot";
-            var appearance = new List<StartingItem>();
-            using var reader = command.ExecuteReader();
-            while (reader.Read()) appearance.Add(new StartingItem("equipment", reader.GetInt32(0), reader.GetInt32(1)));
-            result[i] = result[i] with { EquipmentView = appearance };
+            int characterId = reader.GetInt32(0);
+            if (appearance == null || result[^1].Id != characterId)
+            {
+                appearance = [];
+                result.Add(new LocalCharacter(characterId, reader.GetInt32(1), reader.GetInt32(2),
+                    (byte[])reader[3], reader.GetByte(4), reader.GetByte(5), reader.GetByte(6)) { EquipmentView = appearance });
+            }
+            if (!reader.IsDBNull(7)) appearance.Add(new StartingItem("equipment", reader.GetInt32(7), reader.GetInt32(8)));
         }
         return result;
     }
@@ -175,8 +194,8 @@ internal sealed partial class LocalStore
             WorldState state;
             using (var row = command.ExecuteReader())
             {
-                if (!row.Read() || row.GetString(0) != "native85-world-v1") throw new InvalidDataException("Tutorial flag owner or world-state record is invalid.");
-                state = JsonSerializer.Deserialize<WorldState>(row.GetString(1)) ?? throw new InvalidDataException("Tutorial world-state document is corrupt.");
+                if (!row.Read()) throw new InvalidDataException("Tutorial flag owner or world-state record is invalid.");
+                state = ReadWorldState(row, characterId, accountId);
             }
             bool changed = false;
             WorldState updated;
@@ -243,7 +262,7 @@ internal sealed partial class LocalStore
                     command.Parameters.Clear(); command.Parameters.AddWithValue("$id", characterId); command.Parameters.AddWithValue("$flag", flag);
                     command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     command.CommandText = "INSERT INTO character_tutorial_rewards(character_id,flag,granted_utc) VALUES($id,$flag,$now)";
-                    command.ExecuteNonQuery();
+                    if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("教程奖励回执写入失败。");
                 }
             }
             if (changed && rewardItems == null)
@@ -281,14 +300,17 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$town", template.StartTown);
             command.Parameters.AddWithValue("$stats", JsonSerializer.Serialize(template.InitialStats));
             command.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            int characterId = Convert.ToInt32(command.ExecuteScalar());
+            if (command.ExecuteScalar() is not long characterId || characterId is <= 0 or > int.MaxValue) return 19;
             command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($character,$location,$itemslot,$item,1)";
             command.Parameters.Clear(); command.Parameters.AddWithValue("$character", characterId);
             var location = command.Parameters.Add("$location", SqliteType.Text);
             var itemSlot = command.Parameters.Add("$itemslot", SqliteType.Integer);
             var itemId = command.Parameters.Add("$item", SqliteType.Integer);
             foreach (var item in template.StartingItems)
-            { location.Value = item.Location; itemSlot.Value = item.Slot; itemId.Value = item.ItemId; command.ExecuteNonQuery(); }
+            {
+                location.Value = item.Location; itemSlot.Value = item.Slot; itemId.Value = item.ItemId;
+                if (command.ExecuteNonQuery() != 1) return 19;
+            }
             transaction.Commit(); return 0;
         }
     }
@@ -315,7 +337,7 @@ internal sealed partial class LocalStore
             // active slot without changing either character identity or items.
             command.CommandText = "INSERT INTO character_deletions(character_id,original_slot,deleted_utc) VALUES($id,$slot,$time)";
             command.Parameters.AddWithValue("$slot", slot); command.Parameters.AddWithValue("$time", now.ToUnixTimeSeconds());
-            command.ExecuteNonQuery();
+            if (command.ExecuteNonQuery() != 1) return 2;
             command.CommandText = "UPDATE characters SET slot=-id WHERE id=$id AND account_id=$account AND slot>=0";
             if (command.ExecuteNonQuery() != 1) return 21;
             transaction.Commit(); return 0;

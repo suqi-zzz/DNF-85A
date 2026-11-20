@@ -10,6 +10,8 @@ internal static class NativeDungeonSelfTest
 {
     internal static void Run(NativePvfArchive archive, LoadedCharacter fixture, string directory, CharacterTemplate template)
     {
+        VerifyBossCheckReader();
+        VerifyBossCheckAuthority(archive);
         Directory.CreateDirectory(directory);
         string database = Path.Combine(directory, "native85.db");
         var store = new LocalStore(database); var account = store.Login("isolated-dungeon-records", 20, 1);
@@ -168,6 +170,80 @@ internal static class NativeDungeonSelfTest
             }
         }
         Console.WriteLine("PASS 普通副本多入口/Boss候选、完整加载计时、结算字段与隔离最佳时间持久化/回滚；未开放普通领奖业务");
+    }
+
+    private static void VerifyBossCheckReader()
+    {
+        byte[] prefix = [1, 0, 0x3F, 0x8D, 0x78, 0x56, 0x34, 0x12];
+        var expected = new TutorialBossCheckRequest(1, 0x8D3F, 0x12345678);
+        Check(TutorialRequests.ReadBossCheck(prefix) == expected,
+            "native boss check accepts its complete eight-byte prefix");
+        byte[] clientBody = Enumerable.Repeat((byte)0xA7, 32).ToArray();
+        prefix.CopyTo(clientBody, 0);
+        Check(TutorialRequests.ReadBossCheck(clientBody) == expected,
+            "the observed 32-byte boss frame preserves its prefix without interpreting its nonzero suffix");
+        for (int length = 0; length < prefix.Length; length++)
+        {
+            bool rejected = false;
+            try { _ = TutorialRequests.ReadBossCheck(prefix.AsSpan(0, length).ToArray()); }
+            catch (InvalidDataException) { rejected = true; }
+            Check(rejected, $"boss check rejects a prefix truncated to {length} bytes");
+        }
+    }
+
+    private static void VerifyBossCheckAuthority(NativePvfArchive archive)
+    {
+        for (byte job = 0; job < 12; job++)
+        {
+            var native = NativeTutorial.Load(archive, job);
+            int bossMap = native.BossMaps[(native.BossX, native.BossY)].First();
+            // Explicit isolated room fixture: retain the class's real PVF
+            // boss actors while beginning directly in their room. No player
+            // database, live scene or tutorial progress is modified.
+            var scene = native with { StartX = native.BossX, StartY = native.BossY, StartMaps = [bossMap] };
+            var run = new TutorialRun(scene, 1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+            run.FinishLoading();
+            var bosses = run.Current.Monsters.Where(pair => pair.Value.Team == 100
+                && NativeDungeonKillStatistics.MonsterRole(pair.Value.Kind) == 3).ToArray();
+            Check(bosses.Length != 0, $"job {job}: actual PVF boss-room fixture contains a boss");
+            var first = new TutorialBossCheckRequest(1, bosses[0].Key, 0);
+            Check(!run.CheckBossDeath(first).Accepted && !run.CheckBossDeath(new(1, ushort.MaxValue, 0)).Accepted,
+                $"job {job}: a live boss or foreign UID cannot be confirmed");
+            foreach (var boss in bosses)
+                Check(run.TryKill(new(boss.Key, 0, 0, 0, 0, 0, 0, 0), out _),
+                    $"job {job}: preserve real boss-death authority");
+            Check(!run.ClearNotificationSent, $"job {job}: boss confirmation does not require prior dungeon clear");
+            for (int index = 0; index < bosses.Length; index++)
+            {
+                var request = new TutorialBossCheckRequest(index == 0 ? (ushort)1 : ushort.MaxValue, bosses[index].Key, 0);
+                var result = run.CheckBossDeath(request);
+                Check(result.Accepted && result.Depleted == (index == bosses.Length - 1)
+                    && !run.CheckBossDeath(request).Accepted,
+                    $"job {job}: client-reported first word does not gate owned UID, depletion follows actual pending bosses and replay fails");
+            }
+        }
+
+        // Current tutorials generally have one boss. Exercise multiple live
+        // boss UIDs with a clearly synthetic room derived from job0's PVF.
+        var original = NativeTutorial.Load(archive, 0);
+        int map = original.BossMaps[(original.BossX, original.BossY)].First();
+        var bossTemplate = original.Monsters[map].First(monster => monster.Team == 100 && monster.Kind == 3);
+        var twoBosses = original with
+        {
+            StartX = original.BossX, StartY = original.BossY, StartMaps = [map],
+            Monsters = new Dictionary<int, TutorialMonster[]> { [map] = [bossTemplate, bossTemplate] }
+        };
+        var multiple = new TutorialRun(twoBosses, 2000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+        multiple.FinishLoading();
+        Check(multiple.TryKill(new(2000, 0, 0, 0, 0, 0, 0, 0), out _), "synthetic multi-boss fixture records its first actual death");
+        var initial = multiple.CheckBossDeath(new(ushort.MaxValue, 2000, 0));
+        Check(initial.Accepted && !initial.Depleted && !multiple.CheckBossDeath(new(1, 2000, 0)).Accepted
+            && !multiple.CheckBossDeath(new(1, 2001, 0)).Accepted,
+            "0xffff is audit-only; first boss acknowledgment neither depletes another live boss nor permits replay");
+        Check(multiple.TryKill(new(2001, 0, 0, 0, 0, 0, 0, 0), out _)
+            && multiple.CheckBossDeath(new(1, 2001, 0)) == new TutorialBossCheckResult(true, true),
+            "only the last actual pending boss confirmation marks the native order depleted");
+        Console.WriteLine("PASS native CMD117 reported-word/UID ownership, pre-clear boss confirmation and replay across all 12 jobs; multi-boss depletion and 0xffff audit semantics");
     }
 
     private sealed class ManualDungeonTime : TimeProvider

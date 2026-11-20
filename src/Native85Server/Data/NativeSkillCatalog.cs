@@ -18,17 +18,41 @@ internal sealed class NativeSkillCatalog
     internal static NativeSkillCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
     private NativeSkillCatalog(NativePvfArchive archive)
     { _archive = archive; _jobLists = NativeCharacterInitialData.Index(archive, "skill/skilllist.lst"); }
+
+    internal void ValidateJobs(IEnumerable<byte> jobs)
+    {
+        lock (_gate)
+        {
+            foreach (byte job in jobs)
+            {
+                var index = IndexForJob(job);
+                foreach (int id in index.Keys)
+                {
+                    if (id is < 1 or > byte.MaxValue or (>= 200 and <= 208)) continue;
+                    var definition = Get(job, (byte)id);
+                    foreach (var prerequisite in definition.Learning.Prerequisites)
+                        if (!index.ContainsKey(prerequisite.Skill))
+                            throw new InvalidDataException($"技能 {definition.Resource} 缺少职业 {job} 的前置技能 {prerequisite.Skill}。");
+                }
+            }
+        }
+    }
+
+    private IReadOnlyDictionary<int, string> IndexForJob(byte job)
+    {
+        if (_indices.TryGetValue(job, out var index)) return index;
+        if (!_jobLists.TryGetValue(job, out var path))
+            throw new InvalidDataException($"skill/skilllist.lst 缺少职业 {job} 的技能列表。");
+        index = NativeCharacterInitialData.Index(_archive, "skill/" + path);
+        _indices.Add(job, index);
+        return index;
+    }
+
     internal NativeSkillDefinition? Find(byte job, byte id)
     {
         lock (_gate)
         {
-            if (id == 0) return null;
-            if (!_indices.TryGetValue(job, out var index))
-            {
-                if (!_jobLists.TryGetValue(job, out var path)) throw new InvalidDataException($"职业 {job} 缺少技能列表。");
-                _indices.Add(job, index = NativeCharacterInitialData.Index(_archive, "skill/" + path));
-            }
-            return index.ContainsKey(id) ? Get(job, id) : null;
+            return id != 0 && IndexForJob(job).ContainsKey(id) ? Get(job, id) : null;
         }
     }
     internal NativeSkillDefinition Get(byte job, byte id)
@@ -36,31 +60,31 @@ internal sealed class NativeSkillCatalog
         lock (_gate)
         {
             if (_definitions.TryGetValue((job, id), out var known)) return known;
-            if (!_indices.TryGetValue(job, out var index))
-            {
-                if (!_jobLists.TryGetValue(job, out var path)) throw new InvalidDataException($"职业 {job} 缺少技能列表。");
-                _indices.Add(job, index = NativeCharacterInitialData.Index(_archive, "skill/" + path));
-            }
-            if (id == 0 || !index.TryGetValue(id, out var resource)) throw new InvalidDataException($"职业 {job} 缺少技能 {id}。");
-            var tokens = _archive.Tokens("skill/" + resource);
+            if (!IndexForJob(job).TryGetValue(id, out var resource) || id == 0)
+                throw new InvalidDataException($"职业 {job} 缺少技能 {id}。");
+            string path = "skill/" + resource;
+            var tokens = _archive.Tokens(path);
             ScriptToken[] Row(string tag)
             {
-                int at = -1;
-                for (int i = 0; i < tokens.Count; i++)
-                    if (tokens[i].Type == 5 && tokens[i].Text == tag) { at = i; break; }
-                if (at < 0) return [];
-                int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
-                return tokens.Skip(at + 1).Take(end - at - 1).ToArray();
+                // The native importer replaces these scalar and table fields in script order.
+                for (int at = tokens.Count - 1; at >= 0; at--)
+                {
+                    if (tokens[at].Type != 5 || tokens[at].Text != tag) continue;
+                    int end = at + 1;
+                    while (end < tokens.Count && tokens[end].Type != 5) end++;
+                    return tokens.Skip(at + 1).Take(end - at - 1).ToArray();
+                }
+                return [];
             }
             string? type = Row("[type]").FirstOrDefault(token => token.Type == 7)?.Text;
             int skillClass = Row("[skill class]").FirstOrDefault(token => token.Type == 2)?.Integer ?? 0;
             int fitnessCount = Row("[skill fitness growtype]").Count(token => token.Type == 2);
             bool special = (Row("[feature skill type]").FirstOrDefault(token => token.Type == 2)?.Integer ?? 0) != 0;
             if (type is not ("[active]" or "[passive]") || skillClass is < 0 or > 4)
-                throw new InvalidDataException($"技能 {resource} 的原生类型或分组无效。");
+                throw new InvalidDataException($"技能 {path} 的原生类型或分组无效。");
             int group = special ? 3 : skillClass == 4 ? 2 : fitnessCount <= 2 ? 1 : 0;
-            var definition = new NativeSkillDefinition(id, "skill/" + resource, type == "[active]", group)
-            { Learning = NativeSkillLearning.Parse(Row, tokens, special, resource) };
+            var definition = new NativeSkillDefinition(id, path, type == "[active]", group)
+            { Learning = NativeSkillLearning.Parse(Row, tokens, special, path) };
             _definitions.Add((job, id), definition); return definition;
         }
     }

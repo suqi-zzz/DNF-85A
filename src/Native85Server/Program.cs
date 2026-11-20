@@ -16,6 +16,7 @@ internal static class Program
             Console.WriteLine("Native85Server：独立 Windows 85A 主工程，不引用 A21 实现或数据。");
             Console.WriteLine("--inspect-pvf [原生PVF路径]：读取真实目录、脚本与频道定义。");
             Console.WriteLine("--verify-pvf [原生PVF路径]：校验全部原生 PVF 文件的解密与路径 CRC。");
+            Console.WriteLine("--selftest-pvf-runtime [原生PVF路径]：验证隔离 PVF 替换、缓存和业务读取。");
             Console.WriteLine("--selftest [原生PVF路径]：验证协议、PVF 资源与模拟端状态机。");
             Console.WriteLine("--selftest-wire [原生PVF路径]：只验证隔离数据库内的加密协议回环。");
             Console.WriteLine("--selftest-equipment-wire [原生PVF路径]：验证原生PVF普通装备掉落/拾取的加密TCP路径。");
@@ -26,12 +27,12 @@ internal static class Program
             Console.WriteLine("--selftest-town-skills [原生PVF路径]：只验证技能拖动和技能学习事务。");
             Console.WriteLine("--selftest-object-drops [原生PVF路径]：验证特殊被动对象掉落、PVF分配与START_MAP字段。");
             Console.WriteLine("--selftest-inventory [原生PVF路径]：只验证隔离角色的库存/消耗品事务。");
-            Console.WriteLine("--serve [原生PVF路径]：启动独立 Windows 85A 模拟端。");
+            Console.WriteLine("--serve [原生PVF路径]：启动本地服务端。要指定周期限购的当地重置小时，请使用 --serve <原生PVF路径> --checkout-reset-hour <0..23>。");
             Console.WriteLine("--recover-tutorial-reward 原生PVF路径 账号ID 角色ID 标志：补发已确认漏发的原生教程奖励。");
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
         }
-        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest" or "--selftest-wire" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
+        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
         {
             Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
             return 2;
@@ -43,11 +44,12 @@ internal static class Program
                 if (args.Length != 2) throw new InvalidDataException("结算恢复须明确指定已有85A数据库路径。");
                 var backup = LocalStore.BackupBeforeDungeonRecovery(args[1]);
                 var recovery = backup.Pending == 0 ? new NativeDungeonRecoveryResult([], [])
-                    : new NativeDungeonRecovery(new LocalStore(Path.GetFullPath(args[1]))).RecoverDue();
+                    : new NativeDungeonRecovery(new LocalStore(Path.GetFullPath(args[1])))
+                        .RecoverDue(includedRoundVersions: backup.PendingRoundVersions);
                 Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
                 {
                     backup = backup.Path, pending = backup.Pending,
-                    advanced = recovery.Rounds.Sum(round => round.Transitions),
+                    advanced = recovery.CardCommits.Count,
                     paid = recovery.Rounds.Count(round => round.Payout?.Applied == true),
                     rounds = recovery.Rounds.Select(round => new { runId = round.RunId, phase = round.Phase, settled = round.Settled }),
                     errors = recovery.Failures
@@ -68,6 +70,12 @@ internal static class Program
                 int verified = archive.VerifyAllEntries();
                 Console.WriteLine($"PVF_VERIFY：全部 {verified:N0} 个条目通过原生文件 CRC 校验。");
             }
+            if (args[0] == "--selftest-pvf-runtime")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativePvfRuntimeSelfTest.Run(archive, Path.Combine(workspace.Root, "pvf-runtime"));
+                workspace.Complete();
+            }
             if (args[0] == "--selftest-wire")
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
@@ -80,6 +88,20 @@ internal static class Program
                     templates, channel with { Environment = 14 }, questActionGateOnly: true).GetAwaiter().GetResult();
                 Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "wire-pvp-ordinary"),
                     templates, channel with { Environment = 13 }, questActionGateOnly: true).GetAwaiter().GetResult();
+                Verification.NativeNetworkDungeonReturnSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-dungeon-return"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeNetworkGlobalTutorialSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-global-tutorial"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeEquipmentUseWireSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-equipment-use"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeGlobalOverlayMutationSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-global-overlay"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeCharacterOptionWireSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-character-options"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeOpeningQuestWireSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-opening-quests"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeTownDirectionWireSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "wire-town-direction"), templates, channel).GetAwaiter().GetResult();
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_WIRE_SELFTEST：通过。");
             }
@@ -134,6 +156,17 @@ internal static class Program
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_TOWN_SELFTEST：通过。");
             }
+            if (args[0] == "--selftest-services")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var channel = ChannelCatalog.Enabled(archive).First(value => value.ChannelId == 11);
+                Verification.NativeMailSelfTest.Run(archive, Path.Combine(workspace.Root, "mail"), templates);
+                Verification.NativeCeraSelfTest.Run(archive, Path.Combine(workspace.Root, "cera"), templates);
+                await Verification.NativeTownSlotWireSelfTest.Run(archive, Path.Combine(workspace.Root, "town-slots"), templates, channel);
+                workspace.Complete();
+                Console.WriteLine("NATIVE85_SERVICES_SELFTEST：通过。");
+            }
             if (args[0] == "--selftest-town-skills")
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
@@ -183,10 +216,20 @@ internal static class Program
             }
             if (args[0] == "--serve")
             {
+                int? checkoutResetHour = null;
+                if (args.Length > 2)
+                {
+                    if (args.Length != 4 || args[2] != "--checkout-reset-hour"
+                        || !int.TryParse(args[3], System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out int hour)
+                        || hour is < 0 or > 23)
+                        throw new InvalidDataException("周期限购重置小时必须为 0 到 23 的整数。");
+                    checkoutResetHour = hour;
+                }
                 string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
                 string logs = Path.Combine(Directory.GetParent(data)!.FullName, "logs"); Directory.CreateDirectory(logs);
                 await using var log = new StreamWriter(Path.Combine(logs, "server.log"), false, new UTF8Encoding(false)) { AutoFlush = true };
-                await using var host = new ServerHost(archive, data, log);
+                await using var host = new ServerHost(archive, data, log, checkoutResetHour: checkoutResetHour);
                 archive.Dispose(); // runtime owns immutable generations; release the original path for PVF editors
                 using var cancellation = new CancellationTokenSource();
                 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
@@ -378,11 +421,79 @@ internal static class Program
                 """;
             legacySchema.ExecuteNonQuery();
         }
-        var migratedAccountStore = new LocalStore(legacyAccountDb);
+        using var migrationStart = new Barrier(2);
+        var migrationStores = Task.WhenAll(
+            Task.Run(OpenLegacyStore), Task.Run(OpenLegacyStore)).GetAwaiter().GetResult();
+        LocalStore OpenLegacyStore()
+        {
+            if (!migrationStart.SignalAndWait(TimeSpan.FromSeconds(15)))
+                throw new TimeoutException("Concurrent migration fixture did not start.");
+            return new LocalStore(legacyAccountDb);
+        }
+        var migratedAccountStore = migrationStores[0];
         var migratedWithCharacter = migratedAccountStore.Login("legacy-with-character", 20, 1);
         var migratedWithoutCharacter = migratedAccountStore.Login("legacy-no-character", 20, 1);
         Require(migratedWithCharacter.CreatedUtc == 1700000000 && migratedWithoutCharacter.CreatedUtc > 0,
             "旧 native85-local-v1 账号表按最早角色时间回填并为无角色账号初始化注册时间");
+        Require(migrationStores[1].Login("legacy-no-character", 20, 1).CreatedUtc == migratedWithoutCharacter.CreatedUtc
+            && migrationStores[1].MonsterRewards.AtLevel(1) == migratedAccountStore.MonsterRewards.AtLevel(1),
+            "concurrent database opens share one committed legacy migration and reward table initialization");
+        string loginDb = Path.Combine(testRoot, "account-login.db");
+        var firstLoginStore = new LocalStore(loginDb);
+        var secondLoginStore = new LocalStore(loginDb);
+        var originalLogin = firstLoginStore.Login("existing-account", 20, 1);
+        Require(secondLoginStore.Login(originalLogin.Login, 25, 0) == originalLogin
+            && firstLoginStore.Login(originalLogin.Login, 30, 0) == originalLogin,
+            "existing logins preserve the saved account identity and registration metadata");
+        using var concurrentLoginStart = new Barrier(2);
+        var concurrentAccounts = Task.WhenAll(
+            Task.Run(() => RegisterConcurrently(firstLoginStore, 20, 1)),
+            Task.Run(() => RegisterConcurrently(secondLoginStore, 25, 0))).GetAwaiter().GetResult();
+        LocalAccount RegisterConcurrently(LocalStore loginStore, byte age, byte sex)
+        {
+            if (!concurrentLoginStart.SignalAndWait(TimeSpan.FromSeconds(15)))
+                throw new TimeoutException("Concurrent registration fixture did not start.");
+            return loginStore.Login("concurrent-account", age, sex);
+        }
+        Require(concurrentAccounts[0] == concurrentAccounts[1]
+            && concurrentAccounts[0].Id == originalLogin.Id + 1
+            && firstLoginStore.Login("next-account", 20, 1).Id == originalLogin.Id + 2,
+            "repeated logins and concurrent registration allocate only one ID per distinct account");
+        Require(firstLoginStore.Create(originalLogin, "FutureTimeRole"u8.ToArray(), templates[0]) == 0,
+            "create an isolated role for timestamp boundaries");
+        const long futureRegistration = (long)int.MaxValue + 1;
+        const long latestWireTime = uint.MaxValue;
+        int futureRoleId = firstLoginStore.Characters(originalLogin.Id).Single().Id;
+        using (var datesDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = loginDb }.ToString()))
+        {
+            datesDb.Open();
+            using var dates = datesDb.CreateCommand();
+            dates.CommandText = """
+                UPDATE accounts SET created_utc=$registration WHERE id=$account;
+                UPDATE characters SET created_utc=$creation WHERE id=$character;
+                """;
+            dates.Parameters.AddWithValue("$registration", futureRegistration);
+            dates.Parameters.AddWithValue("$creation", latestWireTime);
+            dates.Parameters.AddWithValue("$account", originalLogin.Id);
+            dates.Parameters.AddWithValue("$character", futureRoleId);
+            dates.ExecuteNonQuery();
+        }
+        var futureAccount = secondLoginStore.Login(originalLogin.Login, originalLogin.Age, originalLogin.Sex);
+        var futureCharacter = secondLoginStore.LoadCharacter(futureAccount.Id, futureRoleId, templates[0], archive);
+        byte[] futureSelect = LobbyPackets.SelectResult(futureCharacter, futureAccount.CreatedUtc, 42);
+        Require(futureAccount.CreatedUtc == futureRegistration && futureCharacter.State.CreatedUtc == latestWireTime
+            && futureSelect.Length == 170
+            && BinaryPrimitives.ReadUInt32LittleEndian(futureSelect.AsSpan(1)) == futureRegistration
+            && BinaryPrimitives.ReadUInt32LittleEndian(futureSelect.AsSpan(5)) == latestWireTime
+            && BinaryPrimitives.ReadUInt16LittleEndian(futureSelect.AsSpan(9)) == 42,
+            "SQLite preserves dates beyond Int32 and CMD4 writes their original 32-bit values without shifting the UID");
+        bool unrepresentableTimeRejected = false;
+        try
+        {
+            _ = LobbyPackets.SelectResult(futureCharacter, latestWireTime + 1, 42);
+        }
+        catch (InvalidDataException) { unrepresentableTimeRejected = true; }
+        Require(unrepresentableTimeRejected, "CMD4 rejects dates beyond its four-byte fields without wrapping");
         var store = new LocalStore(Path.Combine(testRoot, "native85.db"));
         var account = store.Login("foundation-test", 20, 1);
         Require(account.Id > 0 && store.Characters(account.Id).Count == 0, "独立账号由合法本地登录创建，不预置角色");
@@ -401,6 +512,10 @@ internal static class Program
                 .All(town => NativeTownCatalog.IsSeriaRoom(town, 1) && !NativeTownCatalog.IsSeriaRoom(town, 0)),
             "native Seria-room owner uses first PVF gate or get_gate_area fallback index1 for every modern town");
         var loadedWorld = reopened.LoadCharacter(account.Id, worldRole.Id, templates[worldRole.Job], archive);
+        Verification.NativeDungeonGeometrySelfTest.Run(archive);
+        Verification.NativeGlobalTutorialSelfTest.Run(archive, Path.Combine(testRoot, "global-tutorial-pvf"));
+        Verification.NativeTownTravelSelfTest.Run(archive, Path.Combine(testRoot, "town-travel-pvf"));
+        Verification.NativeCharacterOptionSelfTest.Run(archive, Path.Combine(testRoot, "character-options"), templates);
         Verification.NativeDungeonSelfTest.Run(archive, loadedWorld, Path.Combine(testRoot, "dungeon-records"), templates[worldRole.Job]);
         Verification.NativeMonsterItemPickupSelfTest.Run();
         Verification.NativeMonsterRewardTableSelfTest.Run(Path.Combine(testRoot, "monster-reward-table"));
@@ -586,7 +701,7 @@ internal static class Program
             && tutorialEntryVanished[9] == 1
             && tutorialEntryWithGrowAvatar[9] == visibleWithGrowAvatar,
             "CMD15 前的 USER_AREA 使用区域 255 哨兵并保留角色当前可见位");
-        var tutorialSelect = WorldPackets.EnterTutorialDungeon(tutorialLoaded, tutorialWorldUid, tutorial);
+        var tutorialSelect = WorldPackets.EnterDungeonSelection(tutorialLoaded, tutorialWorldUid);
         Require(tutorialSelect.Select(packet => packet.Id).SequenceEqual(new ushort[] { 3, 2, 26, 27 })
             && tutorialSelect[0].Body.SequenceEqual(new byte[]
                 { 1, (byte)tutorialWorldUid, (byte)(tutorialWorldUid >> 8), 1 })
@@ -1015,6 +1130,27 @@ internal static class Program
             .GetAwaiter().GetResult();
         Verification.NativeNetworkTutorialModeSelfTest.Run(archive,
             Path.Combine(testRoot, "wire-tutorial-initial-mode"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkDungeonReturnSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-dungeon-return"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeNetworkGlobalTutorialSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-global-tutorial"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeEquipmentUseWireSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-equipment-use"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeGlobalOverlayMutationSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-global-overlay"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeCharacterOptionWireSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-character-options"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeOpeningQuestWireSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-opening-quests"), templates, worldChannel)
+            .GetAwaiter().GetResult();
+        Verification.NativeTownDirectionWireSelfTest.Run(archive,
+            Path.Combine(testRoot, "wire-town-direction"), templates, worldChannel)
             .GetAwaiter().GetResult();
         Verification.NativePvfRuntimeSelfTest.Run(archive, Path.Combine(testRoot, "pvf-runtime"));
         workspace.Complete();

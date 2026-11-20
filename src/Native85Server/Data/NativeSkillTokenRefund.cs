@@ -12,7 +12,8 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeSkillTokenRefundResult Reject(byte error) => new(loaded, error);
             // These are the native dispatcher's item identities, not configurable
             // quantities. The item definition, page and stack rules come from PVF.
@@ -35,7 +36,6 @@ internal sealed partial class LocalStore
             if (material.Count > request.Amount) items.Add(material with { Count = material.Count - request.Amount });
             var updated = planned.Loaded.State with { Items = items.ToArray() };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             // The current reader's point-pool marker must describe the actual
             // refunded skill, not the numeric slot that happens to contain it.

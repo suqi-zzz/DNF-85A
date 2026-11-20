@@ -10,11 +10,12 @@ internal sealed record NativeRepairResult(LoadedCharacter Loaded, byte Error, us
 internal sealed partial class LocalStore
 {
     internal NativeShopBuyResult BuyNpcItem(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeShopBuyRequest request)
+        NativePvfArchive archive, NativeShopBuyRequest request, uint? equipmentSeed = null)
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeShopBuyResult Reject(byte error) => new(loaded, error, -1, null);
             if (request.ItemId is 0 or > int.MaxValue || request.ShopId is 0 or > int.MaxValue)
                 return Reject(17);
@@ -35,7 +36,7 @@ internal sealed partial class LocalStore
             }
             else
             {
-                if (request.CountOrSeed != NativeSeedFromDate(DateTime.Now)) return Reject(1);
+                if (request.CountOrSeed != (equipmentSeed ?? LobbyPackets.EquipmentSeed(DateTimeOffset.UtcNow))) return Reject(1);
                 count = 1;
             }
 
@@ -49,27 +50,43 @@ internal sealed partial class LocalStore
                 winPointCost = checked(definition.WinPointPrice * count);
             }
             catch (OverflowException) { return Reject(10); }
-            if (definition.Price < 0 || definition.CashPrice != 0 || definition.FinishPointPrice != 0
+            if (definition.Price < 0 || definition.WinPointPrice < 0
+                || definition.CashPrice != 0 || definition.FinishPointPrice != 0
+                || definition.GuildPowerPrice != 0 || definition.UserPowerPrice != 0
                 || definition.NeedMaterialId < 0 && definition.NeedMaterialCount != 0)
-                return Reject(19); // the account CERA/finish-point/material-bundle owners are external or unsupported
+                return Reject(19); // these independent currency owners must exist before their priced items can be granted
             if (loaded.State.Money < goldCost || loaded.State.WinPoints < winPointCost) return Reject(10);
 
-            var items = loaded.State.Items.ToList();
-            int materialIndex = -1;
-            if (definition.NeedMaterialId >= 0 && materialCount > 0)
+            WorldItem? material = null;
+            if (definition.NeedMaterialId >= 0)
             {
-                materialIndex = items.FindIndex(item => item.Location == "main" && item.Stackable
-                    && item.ItemId == definition.NeedMaterialId && item.Count >= materialCount);
-                if (materialIndex < 0) return Reject(10);
+                int[] materialSlots;
+                try
+                {
+                    var materialDefinition = catalog.Get(definition.NeedMaterialId);
+                    if (!materialDefinition.Stackable || HasConflictingItemKind(loaded.State.Items, materialDefinition))
+                        return Reject(1);
+                    materialSlots = materialDefinition.StorageSlots(loaded.State.InventoryCapacity)
+                        .Where(slot => slot >= 9).ToArray();
+                }
+                catch (Exception error) when (error is InvalidDataException or FileNotFoundException)
+                { return Reject(1); }
+                if (materialCount > 0)
+                {
+                    material = loaded.State.Items.Where(item => item.Location == "main"
+                        && item.ItemId == definition.NeedMaterialId)
+                        .Where(item => materialSlots.Contains(item.Slot) || item.Slot is >= 3 and <= 8)
+                        .OrderBy(item => item.Slot < 9).ThenBy(item => item.Slot).FirstOrDefault();
+                    if (material == null || material.Count < materialCount) return Reject(10);
+                }
             }
 
             int? addInfo = definition.Stackable ? null : checked((int)request.CountOrSeed);
             if (!TryInsertNativeItems(loaded.State, [(definition.Id, count)], catalog,
                     out var insertion, addInfo)) return Reject(4);
-            items = insertion.State.Items.ToList();
-            if (materialIndex >= 0)
+            var items = insertion.State.Items.ToList();
+            if (material != null)
             {
-                var material = loaded.State.Items[materialIndex];
                 int index = items.FindIndex(item => item.Location == "main" && item.Slot == material.Slot
                     && item.ItemId == material.ItemId);
                 if (index < 0 || items[index].Count < materialCount) return Reject(10);
@@ -88,7 +105,6 @@ internal sealed partial class LocalStore
                 WinPoints = loaded.State.WinPoints - winPointCost
             };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, checked((short)purchased.Slot), purchased);
         }
@@ -99,7 +115,8 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeSellResult Reject(byte error) => new(loaded, error, 0);
             if (request.Space is not (0 or 3) || request.Slot < 0 || request.Count <= 0) return Reject(17);
             string location = request.Space == 3 ? "equipment" : "main";
@@ -107,15 +124,17 @@ internal sealed partial class LocalStore
             if (item == null) return Reject(17);
             var catalog = NativeItemCatalog.For(archive);
             var definition = catalog.Get(item.ItemId);
-            if (request.Space == 3 && request.Count != 1 || !item.Stackable && request.Count != 1
-                || definition.FinishPointPrice != 0 || definition.AttachType == "[account]"
-                || definition.AttachType == "[character]" || definition.EquipmentSlot == 12)
+            if (item.Stackable != definition.Stackable
+                || request.Space == 3 && request.Count != 1 || !item.Stackable && request.Count != 1
+                || definition.FinishPointPrice != 0 || definition.AttachType == "[trade delete]"
+                || definition.EquipmentSlot == 12)
                 return Reject(23);
             if (item.Count < request.Count) return Reject(17);
 
             int price;
             try { price = NativeTownEconomyRules.For(archive).SellPrice(item, definition, request.Count); }
             catch (InvalidDataException) { return Reject(23); }
+            catch (OverflowException) { return Reject(23); }
             int moneyLimit = NativeGoldLimits.Load(archive).AtLevel(loaded.Character.Level);
             if (price > moneyLimit - loaded.State.Money) return Reject(22);
 
@@ -126,7 +145,6 @@ internal sealed partial class LocalStore
             else items.RemoveAt(index);
             var updated = loaded.State with { Items = items.ToArray(), Money = loaded.State.Money + price };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, price);
         }
@@ -137,18 +155,22 @@ internal sealed partial class LocalStore
     {
         lock (_gate)
         {
-            var loaded = LoadCharacter(accountId, characterId, template, archive);
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeRepairResult Reject(byte error) => new(loaded, error, 0, 0);
             if (request.Space is not (0 or 3) || request.Slot < -1) return Reject(17);
+            bool repairAll = request.Slot == -1;
             string location = request.Space == 3 ? "equipment" : "main";
             var catalog = NativeItemCatalog.For(archive);
             var definitions = NativeTownEconomyRules.For(archive);
-            var targets = request.Slot == -1
-                ? loaded.State.Items.Where(item => !item.Stackable && item.Location is "main" or "equipment").ToArray()
+            var targets = repairAll
+                // Store::RepairEquip's all-items branch scans shortcut slots
+                // 3..8 and worn ordinary slots 11..22.
+                ? loaded.State.Items.Where(item => !item.Stackable
+                    && (item.Location == "main" && item.Slot is >= 3 and <= 8
+                        || item.Location == "equipment" && item.Slot is >= 11 and <= 22)).ToArray()
                 : loaded.State.Items.Where(item => item.Location == location && item.Slot == request.Slot).ToArray();
-            if (request.Slot != -1 && targets.Length != 1) return Reject(17);
-            if (targets.Any(item => item.Stackable || catalog.Get(item.ItemId).EquipmentSlot is 12 or < 11))
-                return Reject(17);
+            if (!repairAll && (targets.Length != 1 || targets[0].Stackable)) return Reject(17);
 
             int cost = 0;
             ushort repairedValue = 0;
@@ -158,18 +180,28 @@ internal sealed partial class LocalStore
             {
                 foreach (var item in targets)
                 {
-                    var definition = catalog.Get(item.ItemId);
-                    int current = Math.Min(item.Durability, definition.Durability);
-                    if (request.Slot != -1) repairedValue = checked((ushort)current);
-                    if (current == definition.Durability) continue;
-                    cost = checked(cost + definitions.RepairPrice(item, definition));
-                    repairs[(item.Location, item.Slot)] = definition.Durability;
+                    if (repairAll && !catalog.Contains(item.ItemId)) continue;
+                    NativeItemDefinition definition;
+                    try { definition = catalog.Get(item.ItemId); }
+                    catch (InvalidDataException error) when (repairAll && error.InnerException is FileNotFoundException)
+                    { continue; }
+                    int maximum = definition.Durability;
+                    if (repairAll && maximum == 0) continue;
+                    if (maximum <= 0 || definition.EquipmentSlot < 11 || !repairAll && definition.EquipmentSlot == 12)
+                        return Reject(17);
+                    if (!repairAll) repairedValue = checked((ushort)item.Durability);
+                    if (item.Durability == maximum) continue;
+                    if (item.Durability < maximum)
+                        cost = checked(cost + definitions.RepairPrice(item, definition));
+                    repairs[(item.Location, item.Slot)] = maximum;
                 }
             }
             catch (InvalidDataException) { return Reject(17); }
             catch (OverflowException) { return Reject(10); }
 
-            bool useTicket = request.TicketSlot != ushort.MaxValue;
+            // The native repair ticket belongs only to the single-item
+            // branch. Repair-all keeps its aggregate gold charge.
+            bool useTicket = !repairAll && request.TicketSlot != ushort.MaxValue;
             if (useTicket)
             {
                 var ticket = loaded.State.Items.SingleOrDefault(item => item.Location == "main"
@@ -186,12 +218,8 @@ internal sealed partial class LocalStore
                 ? item with { Durability = durability } : item).ToArray();
             var updated = loaded.State with { Items = updatedItems, Money = loaded.State.Money - cost };
             ValidateWorldState(loaded.Character, updated);
-            using var db = Open(); using var transaction = db.BeginTransaction();
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, repairedValue, cost);
         }
     }
-
-    private static uint NativeSeedFromDate(DateTime localTime) =>
-        unchecked((uint)(30 * (localTime.Month - 1) + 365 * (localTime.Year - 1900) + localTime.Day));
 }

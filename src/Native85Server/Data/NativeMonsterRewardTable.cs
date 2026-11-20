@@ -57,14 +57,13 @@ internal sealed class NativeMonsterRewardTable
         return new(rows);
     }
 
-    internal static void CreateLocalTable(SqliteConnection db, bool seedA21Values)
+    internal static void CreateLocalTable(SqliteConnection db, SqliteTransaction migration, bool seedA21Values)
     {
         using var command = db.CreateCommand();
+        command.Transaction = migration;
         command.CommandText = "CREATE TABLE IF NOT EXISTS monster_reward_ref(level INTEGER PRIMARY KEY CHECK(level > 0 AND level < 200), exp INTEGER NOT NULL CHECK(exp >= 0 AND exp <= 4294967295))";
         command.ExecuteNonQuery();
         if (!seedA21Values) return;
-        using var transaction = db.BeginTransaction();
-        command.Transaction = transaction;
         command.CommandText = "INSERT INTO monster_reward_ref(level,exp) VALUES($level,$exp)";
         var level = command.Parameters.Add("$level", SqliteType.Integer);
         var exp = command.Parameters.Add("$exp", SqliteType.Integer);
@@ -74,12 +73,12 @@ internal sealed class NativeMonsterRewardTable
             exp.Value = A21LevelValues[index];
             command.ExecuteNonQuery();
         }
-        transaction.Commit();
     }
 
-    internal static NativeMonsterRewardTable LoadSqlite(SqliteConnection db)
+    internal static NativeMonsterRewardTable LoadSqlite(SqliteConnection db, SqliteTransaction transaction)
     {
         using var command = db.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "SELECT level,exp FROM monster_reward_ref ORDER BY level";
         var rows = new List<(int, uint)>();
         using (var reader = command.ExecuteReader())

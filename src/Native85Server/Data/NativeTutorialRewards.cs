@@ -14,12 +14,10 @@ internal sealed class NativeTutorialRewards
 
     internal static NativeTutorialRewards Load(NativePvfArchive archive)
     {
-        var script = archive.Tokens("etc/serverparameter.etc");
+        const string resource = "etc/serverparameter.etc";
+        var script = archive.Tokens(resource);
         var rows = new Dictionary<uint, List<TutorialRewardItem>>();
-        int start = script.Select((token, at) => (token, at))
-            .Where(pair => pair.token.Text == "[escalade tutorial reward]")
-            .Select(pair => pair.at).SingleOrDefault(-1);
-        if (start < 0) throw new InvalidDataException("原生 PVF 缺少教程奖励表。");
+        int start = NativePvfSections.FindUnique(script, resource, "[escalade tutorial reward]");
         for (int at = start + 1; at < script.Count && script[at].Type == 2; at += 3)
         {
             if (at + 2 >= script.Count || script[at + 1].Type != 2 || script[at + 2].Type != 2)

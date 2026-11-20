@@ -17,15 +17,35 @@ internal sealed class NativeGoldLimits
     }
     internal static NativeGoldLimits Load(NativePvfArchive archive)
     {
-        var tokens = archive.Tokens("etc/goldlimitbylevel.etc"); var limits = new Dictionary<int, int>();
-        foreach (int start in Enumerable.Range(0, tokens.Count).Where(i => tokens[i].Type == 5 && tokens[i].Text == "[gold limit from level]"))
-        for (int at = start + 1; at < tokens.Count && tokens[at].Type == 2; at += 2)
+        const string resource = "etc/goldlimitbylevel.etc";
+        const string section = "[gold limit from level]";
+        var tokens = archive.Tokens(resource);
+        var limits = new Dictionary<int, int>();
+        foreach (int start in Enumerable.Range(0, tokens.Count).Where(i => tokens[i].Type == 5 && tokens[i].Text == section))
         {
-            if (at + 1 >= tokens.Count || tokens[at + 1].Type != 2 || tokens[at].Integer < 0 || tokens[at + 1].Integer < 0)
-                throw new InvalidDataException("原生金币携带上限记录无效或截断。");
-            if (tokens[at].Integer > 200) throw new InvalidDataException("原生金币携带上限等级超出已核验数组范围。");
-            limits[tokens[at].Integer] = tokens[at + 1].Integer; // native assignment: a later duplicate wins
+            int at = start + 1;
+            int stop = Math.Min(tokens.Count, at + 200);
+            for (; at < stop && tokens[at].Type != 5; at += 2)
+            {
+                int level = ReadInteger(at), amount = ReadInteger(at + 1);
+                if (level is < 0 or > 200 || amount < 0)
+                    throw InvalidRow(at);
+                limits[level] = amount; // native assignment: a later duplicate wins
+            }
+            // After 100 pairs, ScanType ends the import if another value precedes the next tag.
+            if (at == stop && at < tokens.Count && tokens[at].Type != 5) break;
         }
         return new(limits);
+
+        int ReadInteger(int at)
+        {
+            if (at >= tokens.Count) throw InvalidRow(at);
+            var token = tokens[at];
+            if (token.Type == 2) return token.Integer;
+            if (token.Type == 4 && (double)token.Float is >= int.MinValue and <= int.MaxValue) return (int)token.Float;
+            throw InvalidRow(at);
+        }
+
+        InvalidDataException InvalidRow(int at) => new($"{resource} 的 {section} 记录无效或截断（token {at}）。");
     }
 }

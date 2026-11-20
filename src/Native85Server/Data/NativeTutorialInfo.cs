@@ -46,14 +46,9 @@ internal sealed class NativeTutorialInfo
             throw new InvalidDataException($"原生教程对话表没有职业 {job} 的段落。");
         string section = SectionNames[job];
 
-        var tokens = archive.Tokens("etc/tutorialinfo.etc");
-        int sectionAt = tokens
-            .Select((token, index) => (token, index))
-            .Where(item => item.token.Type == 5 && item.token.Text == section)
-            .Select(item => item.index)
-            .SingleOrDefault(-1);
-        if (sectionAt < 0)
-            throw new InvalidDataException($"原生 PVF 缺少教程对话段 {section}。");
+        const string resource = "etc/tutorialinfo.etc";
+        var tokens = archive.Tokens(resource);
+        int sectionAt = NativePvfSections.FindUnique(tokens, resource, section);
 
         var says = new List<NativeTutorialSay>();
         for (int i = sectionAt + 1; i < tokens.Count;)
