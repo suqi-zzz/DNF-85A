@@ -12,7 +12,8 @@ internal sealed class NativeSelfTestWorkspace : IDisposable
     internal string Root { get; }
     internal NativeSelfTestWorkspace()
     {
-        _parent = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "Native85Server-tests"));
+        string temporaryRoot = Environment.GetEnvironmentVariable("NATIVE85_SELFTEST_TEMP_ROOT") ?? Path.GetTempPath();
+        _parent = Path.GetFullPath(Path.Combine(temporaryRoot, "Native85Server-tests"));
         Root = Path.GetFullPath(Path.Combine(_parent, _identity));
         if (Directory.Exists(Root)) throw new IOException("自测临时目录已存在，拒绝覆盖。");
         Directory.CreateDirectory(Root);

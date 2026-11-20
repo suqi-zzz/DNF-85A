@@ -35,10 +35,9 @@ internal sealed class NativePvfResources : IDisposable
         new(ClearRewards, Luck, ItemDrops, random);
     internal byte[] ChannelScript { get; }
     internal long Generation { get; }
-    private readonly string _snapshotPath;
     internal NativePvfResources(string snapshotPath, long generation)
     {
-        _snapshotPath = snapshotPath; Generation = generation;
+        Generation = generation;
         Archive = new(snapshotPath);
         try
         {
@@ -68,9 +67,5 @@ internal sealed class NativePvfResources : IDisposable
         }
         catch { Archive.Dispose(); throw; }
     }
-    public void Dispose()
-    {
-        Archive.Dispose();
-        File.Delete(_snapshotPath);
-    }
+    public void Dispose() => Archive.Dispose();
 }

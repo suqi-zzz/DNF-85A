@@ -31,31 +31,102 @@ class NativePvf:
             name=tree[pos:pos+n].decode('utf-8',errors='replace');pos+=n
             length,crc,offset=struct.unpack_from('<3I',tree,pos);pos+=12
             self.files[name.lower()]=(file_id,length,crc,offset)
-        self.strings=None
+        self._string_table = None
 
     def read(self,path):
         _,size,crc,offset=self.files[path.lower()]
         self.f.seek(self.data_offset+offset)
         return decrypt(self.f.read((size+3)&~3),crc)[:size]
 
-    def string(self,index):
-        if self.strings is None:
-            self.strings=self.read('stringtable.bin')
-        count=struct.unpack_from('<I',self.strings)[0]
-        if index<0 or index>=count:return f'<bad-string:{index}>'
-        a,b=struct.unpack_from('<2I',self.strings,4+index*4)
-        return self.strings[4+a:4+b].decode('cp950',errors='replace').rstrip('\x00')
+    def _read_string_table(self):
+        data = self.read('stringtable.bin')
+        if len(data) < 8:
+            raise ValueError('PVF string table is truncated')
+        count, origin = struct.unpack_from('<Ii', data)
+        data_start = (count + 2) * 4
+        if data_start > len(data):
+            raise ValueError('PVF string offset table is truncated')
 
-    def tokens(self,path):
-        data=self.read(path)
-        if (len(data)-2)%5:raise ValueError('Unexpected native script token length')
-        out=[]
-        for pos in range(2,len(data),5):
-            t=data[pos];v=struct.unpack_from('<I',data,pos+1)[0]
-            if t in (5,6,7,8,10):value=self.string(v)
-            elif t in (3,4):value=struct.unpack_from('<f',data,pos+1)[0]
-            else:value=struct.unpack_from('<i',data,pos+1)[0]
-            out.append((t,v,value))
+        # The native importer uses adjacent offsets as lengths and reads the
+        # string bytes immediately after the offset table.
+        previous = origin
+        offsets = struct.iter_unpack('<i', memoryview(data)[8:data_start])
+        for index, (offset,) in enumerate(offsets):
+            if offset < previous or offset - origin > len(data) - data_start:
+                raise ValueError(f'Invalid PVF string range at index {index}')
+            previous = offset
+        return data, count, data_start, origin
+
+    def string(self, index):
+        if self._string_table is None:
+            self._string_table = self._read_string_table()
+        data, count, data_start, origin = self._string_table
+        if not 0 <= index < count:
+            raise ValueError(f'PVF string index out of range: {index}')
+
+        start, end = struct.unpack_from('<2i', data, 4 + index * 4)
+        start = data_start + (start - origin)
+        end = min(data_start + (end - origin), start + 1023)
+        terminator = data.find(b'\0', start, end)
+        if terminator != -1:
+            end = terminator
+        return data[start:end].decode('cp950', errors='replace')
+
+    def _compiled_tokens(self, path, *, included):
+        data = self.read(path)
+        has_header = data.startswith(b'\xb0\xd0')
+        if not has_header and not included:
+            raise ValueError(f'Not a compiled PVF script: {path}')
+        pos = 2 if has_header else 0
+        while pos < len(data):
+            kind = data[pos]
+            if kind == 0:
+                if pos + 1 != len(data):
+                    raise ValueError(f'PVF script contains data after EOF: {path}')
+                return
+            if kind == 1 or kind > 11:
+                raise ValueError(f'Unknown PVF script token: {path} @{pos}')
+            if kind == 11:
+                if len(data) - pos < 6 or data[pos + 1] != 7:
+                    raise ValueError(f'Truncated PVF script include: {path} @{pos}')
+                index, = struct.unpack_from('<I', data, pos + 2)
+                yield kind, index, self.string(index)
+                pos += 6
+                continue
+            if len(data) - pos < 5:
+                raise ValueError(f'Truncated PVF script token: {path} @{pos}')
+            raw, = struct.unpack_from('<I', data, pos + 1)
+            if kind in (5, 6, 7, 8, 10):
+                value = self.string(raw)
+            elif kind == 4:
+                value, = struct.unpack_from('<f', data, pos + 1)
+            else:
+                value, = struct.unpack_from('<i', data, pos + 1)
+            yield kind, raw, value
+            pos += 5
+
+    def tokens(self, path):
+        path = path.replace('\\', '/')
+        ancestors = {path.lower()}
+        streams = [(path, self._compiled_tokens(path, included=False))]
+        out = []
+        while streams:
+            current, tokens = streams[-1]
+            token = next(tokens, None)
+            if token is None:
+                streams.pop()
+                ancestors.remove(current.lower())
+            elif token[0] == 11:
+                child = token[2].replace('\\', '/')
+                if not child.strip():
+                    raise ValueError(f'Empty PVF script include path: {current}')
+                identity = child.lower()
+                if identity in ancestors:
+                    raise ValueError(f'Circular PVF script include: {child}')
+                ancestors.add(identity)
+                streams.append((child, self._compiled_tokens(child, included=True)))
+            else:
+                out.append(token)
         return out
 
 def main():

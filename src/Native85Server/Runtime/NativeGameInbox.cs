@@ -16,6 +16,7 @@ internal sealed class NativeGameInbox(Stream stream, CancellationToken token) : 
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
     private Task<NativeRawGameFrame>? _frame;
     private Task<bool>? _available;
+    private int _disposed;
     internal ChannelWriter<NativeDungeonPublication> Publications => _publications.Writer;
     private async Task<NativeRawGameFrame> ReadFrame()
     {
@@ -28,34 +29,40 @@ internal sealed class NativeGameInbox(Stream stream, CancellationToken token) : 
     {
         while (true)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_publications.Reader.TryRead(out var publication)) return new(null, publication);
-            _frame ??= ReadFrame(); _available ??= _publications.Reader.WaitToReadAsync(_stop.Token).AsTask();
+            Task<NativeRawGameFrame> frame = _frame ??= ReadFrame();
+            Task<bool> available = _available ??= _publications.Reader.WaitToReadAsync(_stop.Token).AsTask();
             using var delayStop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             Task delay = Task.Delay(tickDelay ?? Timeout.InfiniteTimeSpan, delayStop.Token);
-            Task winner = await Task.WhenAny(_frame, _available, delay);
+            Task winner = await Task.WhenAny(frame, available, delay);
             if (winner == delay) { await delay; return new(null, null); }
             delayStop.Cancel();
-            if (winner == _frame)
+            if (winner == frame)
             {
-                var result = await _frame; _frame = null; return new(result, null);
+                _ = Interlocked.CompareExchange(ref _frame, null, frame);
+                var result = await frame;
+                return new(result, null);
             }
-            bool open = await _available; _available = null;
+            _ = Interlocked.CompareExchange(ref _available, null, available);
+            bool open = await available;
             if (!open) throw new OperationCanceledException("游戏会话通知入口已关闭。", _stop.Token);
         }
     }
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel(); _publications.Writer.TryComplete();
-        if (_frame != null)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Task<NativeRawGameFrame>? frame = Interlocked.Exchange(ref _frame, null);
+        Task<bool>? available = Interlocked.Exchange(ref _available, null);
+        try
         {
-            try { await _frame; }
-            catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+            _publications.Writer.TryComplete();
+            await _stop.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // Next reports read failures. During shutdown, only observe and
+            // retire the work still owned by the inbox.
+            if (frame != null) await ((Task)frame).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (available != null) await ((Task)available).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
-        if (_available != null)
-        {
-            try { await _available; }
-            catch (OperationCanceledException) { }
-        }
-        _stop.Dispose();
+        finally { _stop.Dispose(); }
     }
 }

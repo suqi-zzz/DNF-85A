@@ -31,13 +31,23 @@ internal sealed class NativePvfHistory(string directory)
         if (File.Exists(target)) { using var existing = Open(hash); return; }
         System.IO.Directory.CreateDirectory(DirectoryPath);
         string temporary = Path.Combine(DirectoryPath, ".native85-" + Guid.NewGuid().ToString("N") + ".partial");
+        bool ownsTemporary = false;
+        Exception? publishError = null;
         try
         {
             using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            { source.CopySnapshotTo(output); output.Flush(true); }
+            {
+                ownsTemporary = true;
+                source.CopySnapshotTo(output);
+                output.Flush(true);
+            }
             using (var copied = new NativePvfArchive(temporary))
                 if (copied.ContentHash != hash) throw new InvalidDataException("原始PVF快照复制校验失败，未准备结算。");
-            try { File.Move(temporary, target, false); }
+            try
+            {
+                File.Move(temporary, target, false);
+                ownsTemporary = false;
+            }
             catch (IOException) when (File.Exists(target))
             {
                 // Another owner may have preserved the same hash first.
@@ -45,10 +55,22 @@ internal sealed class NativePvfHistory(string directory)
                 using var winner = Open(hash);
             }
         }
+        catch (Exception error)
+        {
+            publishError = error;
+            throw;
+        }
         finally
         {
-            // Only this invocation's explicit temporary file is eligible.
-            if (File.Exists(temporary)) File.Delete(temporary);
+            if (ownsTemporary)
+            {
+                try { File.Delete(temporary); }
+                catch (Exception cleanupError) when (publishError != null
+                    && cleanupError is IOException or UnauthorizedAccessException)
+                {
+                    publishError.Data["PvfHistoryCleanupError"] = cleanupError.Message;
+                }
+            }
         }
     }
 }
