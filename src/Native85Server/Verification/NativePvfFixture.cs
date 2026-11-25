@@ -93,12 +93,29 @@ internal static class NativePvfFixture
 
     internal static byte[] AppendNumericSetting(NativePvfArchive source, string path, string tag,
         byte type, uint raw, byte[]? original = null)
+        => AppendNumericSetting(original ?? source.Read(path), StringIndex(source, tag), type, raw);
+
+    internal static byte[] AppendNumericSetting(byte[] bytes, uint tagIndex, byte type, uint raw)
     {
         if (type is not (2 or 3 or 4)) throw new InvalidDataException("PVF fixture numeric token type is invalid.");
         using var record = new MemoryStream(); using var writer = new BinaryWriter(record, Encoding.UTF8, true);
-        writer.Write((byte)5); writer.Write(StringIndex(source, tag)); writer.Write(type); writer.Write(raw);
-        byte[] bytes = original ?? source.Read(path); int insertAt = TokenStreamEnd(bytes);
+        writer.Write((byte)5); writer.Write(tagIndex); writer.Write(type); writer.Write(raw);
+        int insertAt = TokenStreamEnd(bytes);
         return bytes.Take(insertAt).Concat(record.ToArray()).Concat(bytes.Skip(insertAt)).ToArray();
+    }
+
+    internal static byte[] AppendCopiedSection(NativePvfArchive source, string path, string tag,
+        IReadOnlyList<ScriptToken> values, byte[] original)
+    {
+        using var record = new MemoryStream(); using var writer = new BinaryWriter(record, Encoding.UTF8, true);
+        writer.Write((byte)5); writer.Write(StringIndex(source, tag));
+        foreach (var token in values)
+        {
+            writer.Write(token.EncodedType);
+            writer.Write(token.Raw);
+        }
+        int insertAt = TokenStreamEnd(original);
+        return original.Take(insertAt).Concat(record.ToArray()).Concat(original.Skip(insertAt)).ToArray();
     }
 
     private static int TokenStreamEnd(byte[] bytes)
@@ -273,7 +290,7 @@ internal static class NativePvfFixture
         }
         return original.Take(2).Concat(record).Concat(original.Skip(2)).ToArray();
     }
-    private static uint StringIndex(NativePvfArchive source, string value)
+    internal static uint StringIndex(NativePvfArchive source, string value)
     {
         byte[] strings = source.Read("stringtable.bin"), wanted = Encoding.GetEncoding(950).GetBytes(value);
         uint count = BinaryPrimitives.ReadUInt32LittleEndian(strings); uint? index = null;
@@ -287,6 +304,41 @@ internal static class NativePvfFixture
         }
         if (index == null) throw new InvalidDataException("PVF fixture tag is absent from the real string table.");
         return index.Value;
+    }
+
+    internal static (byte[] Table, uint Index) AppendTableString(NativePvfArchive archive, string value)
+    {
+        byte[] source = archive.Read("stringtable.bin");
+        int count = BinaryPrimitives.ReadInt32LittleEndian(source);
+        int body = checked((count + 2) * 4);
+        int origin = BinaryPrimitives.ReadInt32LittleEndian(source.AsSpan(4));
+        int end = BinaryPrimitives.ReadInt32LittleEndian(source.AsSpan(body - 4));
+        byte[] addition = Encoding.GetEncoding(950).GetBytes(value);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write(count + 1);
+        for (int at = 4; at < body; at += 4)
+            writer.Write(checked(BinaryPrimitives.ReadInt32LittleEndian(source.AsSpan(at)) + 4));
+        writer.Write(checked(end + 4 + addition.Length));
+        writer.Write(source, body, end - origin);
+        writer.Write(addition);
+        writer.Write(source.AsSpan(body + end - origin));
+        return (stream.ToArray(), (uint)count);
+    }
+
+    internal static byte[] AppendIntegerSection(byte[] original, uint tagIndex, params int[] values)
+    {
+        byte[] section = new byte[checked(5 + values.Length * 5)];
+        section[0] = 5;
+        BinaryPrimitives.WriteUInt32LittleEndian(section.AsSpan(1), tagIndex);
+        for (int index = 0; index < values.Length; index++)
+        {
+            section[5 + index * 5] = 2;
+            BinaryPrimitives.WriteInt32LittleEndian(section.AsSpan(6 + index * 5), values[index]);
+        }
+        int at = TokenStreamEnd(original);
+        return original.AsSpan(0, at).ToArray().Concat(section)
+            .Concat(original.AsSpan(at).ToArray()).ToArray();
     }
     private static uint Crc(uint seed, byte[] bytes)
     {

@@ -13,6 +13,7 @@ internal sealed class PacketWriter : IDisposable
     internal void I32(int value) => _writer.Write(value);
     internal void U32(uint value) => _writer.Write(value);
     internal void Float(float value) => _writer.Write(value);
+    internal void Double(double value) => _writer.Write(value);
     internal void Bytes(byte[] value) => _writer.Write(value);
     internal void Zeros(int count) => _writer.Write(new byte[count]);
     internal void Dstr(byte[] bytes) { I32(bytes.Length); Bytes(bytes); }

@@ -1,4 +1,5 @@
 using Native85Server.Data;
+using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
@@ -6,7 +7,15 @@ namespace Native85Server.Runtime;
 /// Card UI belongs to its live run; inventory reconciliation also survives
 /// leaving that run. Neither message grants anything on receipt.</summary>
 internal abstract record NativeDungeonPublication;
+internal sealed record NativePvpReturn(Guid Selection, bool SearchAgain) : NativeDungeonPublication;
+internal sealed record NativePvpWalletPublication(Guid Selection, uint Token, NativePvpWalletReceipt Wallet, NativePvpGrades Grades) : NativeDungeonPublication;
+internal sealed record NativeMatchingPublication(Guid Selection, NotificationType Type, byte[] Body) : NativeDungeonPublication;
+internal sealed record NativePvpRoomPublication(Guid Selection, uint Token, NativePacket Packet) : NativeDungeonPublication;
 internal sealed record NativeDungeonCardPublication(NativeDungeonCardCommit Commit) : NativeDungeonPublication;
 internal sealed record NativeDungeonPayoutPublication(NativeDungeonClearPaid Payout) : NativeDungeonPublication;
 internal sealed record NativeWorldVisibilityPublication(byte[] Body) : NativeDungeonPublication;
+internal sealed record NativeTownPositionPublication(Guid RecipientVisit, int SourceAccount, Guid SourceVisit, byte[] Body) : NativeDungeonPublication;
 internal sealed record NativeMailPublication(int CharacterId) : NativeDungeonPublication;
+internal sealed record NativeLimitedStockChange(Guid Selection, int Product) : NativeDungeonPublication;
+internal sealed record NativeUserInfoRequest(Guid TargetSelection, byte Mode, Action<byte[]> Reply) : NativeDungeonPublication;
+internal sealed record NativeUserInfoResponse(Guid RecipientSelection, byte[] Body) : NativeDungeonPublication;

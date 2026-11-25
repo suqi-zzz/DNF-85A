@@ -11,6 +11,49 @@ internal sealed record NativeSkillBuyResult(LoadedCharacter Loaded, byte Error, 
 
 internal sealed partial class LocalStore
 {
+    internal (LoadedCharacter Loaded, ushort Error) SetSkillCommands(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, SkillCommandChange[]? changes)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            if (changes is { Length: > 49 }) return (owner, 252);
+            if (changes == null && owner.State.SkillCommands.Count == 0) return (owner, 252);
+            var commands = new Dictionary<ushort, byte[]>(owner.State.SkillCommands);
+            ushort error = 0;
+            if (changes == null) commands.Clear();
+            else
+            {
+                var skills = NativeSkillCatalog.For(archive);
+                foreach (var change in changes)
+                {
+                    var skill = change.Skill <= byte.MaxValue ? skills.Find(owner.Character.Job, (byte)change.Skill) : null;
+                    if (skill == null) error = 252;
+                    else if (!skill.CanCustomizeCommand) error = 249;
+                    else if (change.Keys.Length is 0 or > 5) error = 251;
+                    else if (change.Keys.Any(key => key > 8) || change.Keys[^1] is < 4 or 7) error = 250;
+                    if (error != 0)
+                    {
+                        // The native dispatcher restores every command to default on an invalid entry.
+                        commands.Clear();
+                        break;
+                    }
+                    commands[change.Skill] = change.Keys.Select(key => key == 8 ? (byte)7 : key).ToArray();
+                }
+            }
+            if (commands.Count == owner.State.SkillCommands.Count && commands.All(entry =>
+                owner.State.SkillCommands.TryGetValue(entry.Key, out var old) && entry.Value.AsSpan().SequenceEqual(old)))
+                return (owner, error);
+            var updated = owner.State with { SkillCommands = commands };
+            ValidateWorldState(owner.Character, updated);
+            SaveWorldAndItems(db, tx, characterId, updated);
+            tx.Commit();
+            return (owner with { State = updated }, error);
+        }
+    }
+
     internal NativeSkillBuyResult BuySkills(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, SkillBuyRequest request)
     {

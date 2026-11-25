@@ -68,7 +68,76 @@ internal static class NativeCeraSelfTest
             Check(unknown.Lines.Single().Error == 21 && unknown.Wallet == credit,
                 $"profession {job} unknown goods do not debit wallet");
             Check(store.Characters(account.Id + 1000000).Count == 0, "fixture account ownership remains isolated");
+            VerifyReportedPurchases(store, path, role, template, archive, catalog);
+            VerifyGift(store, path, role, template, archive, goods);
             Console.WriteLine($"PASS profession-{job} CERA cart goods={goods.GoodsNo} item={goods.ItemId} count={goods.Count} price={goods.Gold}");
+        }
+    }
+
+    private static void VerifyReportedPurchases(LocalStore store, string path, LocalCharacter role,
+        CharacterTemplate template, NativePvfArchive archive, NativeCeraCatalog catalog)
+    {
+        var state = store.LoadCharacter(role.AccountId, role.Id, template, archive).State;
+        SetState(path, role.Id, state with { Money = 100, CargoCapacity = 0 });
+        NativeCeraPurchaseResult Buy(uint goods, string reference) => store.BuyCeraItems(role.AccountId, role.Id,
+            template, archive, new(0, 0, [], [new(0, 0, goods, [], [])]), reference);
+        uint second = catalog.Goods.Values.First(g => g.Group == 2 && g.ItemId == 2660297).GoodsNo;
+        var skippedStage = Buy(second, "capacity-too-early");
+        Check(skippedStage.Lines.Single().Error == 8 && skippedStage.Loaded.State.Money == 100,
+            "stage two inventory coupon requires the previous expansion");
+        var bag = Buy(10060, "inventory-upgrade-1");
+        var cargo = Buy(10000, "cargo-upgrade-1");
+        var nextBag = Buy(second, "inventory-upgrade-2");
+        int cost = catalog.Goods[10060].Gold + catalog.Goods[10000].Gold + catalog.Goods[second].Gold;
+        Check(bag.Lines.Single().CapacityChange == new NativeCeraCapacity(11, 8)
+            && cargo.Lines.Single().CapacityChange == new NativeCeraCapacity(7, 24)
+            && nextBag.Lines.Single().CapacityChange == new NativeCeraCapacity(11, 16)
+            && nextBag.Loaded.State.Money == 100 - cost && nextBag.Loaded.State.CargoCapacity == 24
+            && !nextBag.Loaded.State.Items.Any(i => i.ItemId is 50 or 2660296 or 2660297),
+            $"profession {role.Job}: actual PVF purchases apply bag and cargo upgrades and debit their prices");
+        var replay = Buy(10060, "inventory-upgrade-1");
+        Check(replay.Replayed && replay.Loaded.State.InventoryCapacity == 16
+            && NativeCeraPackets.CapacityChanged(replay.Lines[0].CapacityChange!, replay.Loaded.State)
+                .SequenceEqual(new byte[] { 11, 0, 16, 0 }) && replay.Loaded.State.Money == 100 - cost,
+            "replayed expansion publishes current capacity and cannot reduce slots or recharge");
+        var repeated = Buy(10000, "cargo-wrong-stage");
+        Check(repeated.Lines.Single().Error == 8 && repeated.Loaded.State.CargoCapacity == 24
+            && repeated.Loaded.State.Money == 100 - cost, "wrong-stage cargo upgrade keeps its existing capacity");
+        var coinItem = Buy(10905, "historical-gold-item");
+        Check(coinItem.Lines.Single().Error == 0
+            && coinItem.Changed.Any(i => i.ItemId == catalog.Goods[10905].ItemId)
+            && coinItem.Loaded.State.Money == 100 - cost - catalog.Goods[10905].Gold,
+            "historical goods 10905 delivers the PVF item to inventory at its declared gold price");
+        var firstFeed = Buy(20003, "pet-food-1");
+        var secondFeed = Buy(20003, "pet-food-2");
+        var feedReplay = Buy(20003, "pet-food-1");
+        var goods = catalog.Goods[20003];
+        var reloaded = store.LoadCharacter(role.AccountId, role.Id, template, archive);
+        var feed = reloaded.State.Items.Single(i => i.Location == "creature");
+        byte[] petPacket = WorldPackets.CreatureFeedList(reloaded.State);
+        Check(firstFeed.CreatureSlots.SequenceEqual(new[] { 189 }) && secondFeed.CreatureSlots.SequenceEqual(new[] { 189 })
+            && feedReplay.CreatureSlots.Count == 0 && feedReplay.Replayed && feed.ItemId == goods.ItemId && feed.Count == goods.Count * 2
+            && reloaded.State.Money == coinItem.Loaded.State.Money - 2 * goods.Gold
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(NativeCeraPackets.PurchaseResult(firstFeed.Lines[0]).AsSpan(18)) == goods.ItemId
+            && petPacket.AsSpan(0, 5).SequenceEqual(new byte[] { 7, 1, 0, 189, 0 })
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(petPacket.AsSpan(5)) == goods.ItemId
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(petPacket.AsSpan(9)) == feed.Count,
+            $"profession {role.Job}: actual goods 20003 delivers creature food, merges by native slot, persists and replays");
+        if (role.Job == 0)
+        {
+            var limit = NativeItemCatalog.For(archive).Get(goods.ItemId).StackLimit;
+            var full = reloaded.State.Items.Select(i => i == feed ? feed with { Count = limit } : i).ToArray();
+            SetState(path, role.Id, reloaded.State with { Items = full });
+            var mailed = Buy(20003, "full-feed");
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var letter = store.MailPage(role.AccountId, role.Id, now, new(), false).Rows.Single(i => i.Item?.ItemId == goods.ItemId);
+            Check(mailed.NewMail && mailed.CreatureSlots.Count == 0
+                && store.ClaimMail(role.AccountId, role.Id, template, archive, (uint)letter.Id, now).Error == 4,
+                "feed stack-limit overflow sends mail and preserves the attachment until space is available");
+            SetState(path, role.Id, mailed.Loaded.State with { Items = full.Where(i => i.Location != "creature").ToArray() });
+            var claim = store.ClaimMail(role.AccountId, role.Id, template, archive, (uint)letter.Id, now);
+            Check(claim.Error == 0 && claim.CreatureSlot == 189 && claim.Loaded.State.Items.Single(i => i.Location == "creature").Count == goods.Count,
+                "mailed pet food returns to its actual creature inventory");
         }
     }
 
@@ -152,12 +221,28 @@ internal static class NativeCeraSelfTest
             // Only fixture prices change; the actual item prototype and
             // delivery owner remain the same as the successful base purchase.
             Tag("[item]"); Int(checked((int)originalGoods.GoodsNo)); Int(originalGoods.ItemId); Int(originalGoods.Count);
-            Int(17); Int(19); Int(23); Name(); Int(0); Int(0); Tag("[/item]");
+            Int(17); writer.Write((byte)4); writer.Write(19.75f); Int(23); Name(); Int(0); Int(0); Tag("[/item]");
             Tag("[mileage item]"); Int(checked((int)mileageGoods)); Int(2); Int(originalGoods.ItemId); Int(1);
             Int(29); Name(); Int(0); Tag("[/mileage item]");
-            NativePvfFixture.Write(source, fixture, new Dictionary<string, byte[]> { [resource] = script.ToArray() });
+            const string premium = "etc/premiumlist_new.etc";
+            using var premiumScript = new MemoryStream();
+            using var premiumWriter = new BinaryWriter(premiumScript, Encoding.UTF8, true);
+            premiumWriter.Write((byte)0xB0); premiumWriter.Write((byte)0xD0);
+            void PremiumTag(string tag)
+            { premiumWriter.Write((byte)5); premiumWriter.Write(NativePvfFixture.StringIndex(source, tag)); }
+            void PremiumNumber(int number)
+            { premiumWriter.Write((byte)4); premiumWriter.Write(number + 0.5f); }
+            PremiumTag("[type]"); PremiumNumber(1);
+            PremiumTag("[target item]"); PremiumNumber(originalGoods.ItemId);
+            PremiumTag("[item]"); PremiumNumber(1055); PremiumTag("[/item]");
+            PremiumTag("[type]"); PremiumNumber(2);
+            PremiumTag("[target item]"); PremiumNumber(1056);
+            NativePvfFixture.Write(source, fixture, new Dictionary<string, byte[]>
+                { [resource] = script.ToArray(), [premium] = premiumScript.ToArray() });
         }
         using var archive = new NativePvfArchive(fixture);
+        Check(NativeCeraCatalog.For(archive).PremiumItems.SetEquals([1055, 1056]),
+            "premium checkout reserves explicit items, falling back to the type's target for an empty list");
         string path = Path.Combine(directory, "native85.db"); var store = new LocalStore(path);
         var account = store.Login("checkout-audit", 20, 1);
         Check(store.Create(account, Encoding.ASCII.GetBytes("CheckoutAudit"), template) == 0, "create isolated checkout-audit owner");
@@ -274,6 +359,24 @@ internal static class NativeCeraSelfTest
         NativeCeraPurchaseResult Buy(NativePvfArchive archive, NativeCeraBuyRequest cart, string reference) =>
             store.BuyCeraItems(account.Id, role.Id, template, archive, cart, reference);
 
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = """
+                INSERT INTO dnf_event_log VALUES
+                    (1,17,0,0,0,1000,0),
+                    (2,17,1,0,0,1000,0),
+                    (3,17,3,0,1,1000,0),
+                    (4,17,3,unixepoch()+86400,0,1000,0)
+                """;
+            command.ExecuteNonQuery();
+        }
+        var inactive = Buy(zero, points, "inactive-event");
+        Check(inactive.Lines.Single().Error == 0 && inactive.Wallet.CeraPoint == 100 - ceraPrice,
+            "an inactive event permits normal checkout inside a PVF bonus interval until startup loads the activity");
+        store.CreditCeraWallet(account.Id, new(0, 0, ceraPrice), "restore-test-points", "isolated event transition");
+        store = new LocalStore(path);
+
         var limitedByWallet = Buy(positive, cash, "wallet-bound");
         var receipt = ReadReceipt(path, account.Id, "wallet-bound");
         Check(limitedByWallet.Lines.Select(line => line.Error).SequenceEqual(new ushort[] { 0, 11 })
@@ -283,31 +386,91 @@ internal static class NativeCeraSelfTest
         store.CreditCeraWallet(account.Id, new(ceraPrice + 1), "bonus-top-up", "isolated inclusive boundary");
         var beforeOverlap = store.LoadCharacter(account.Id, role.Id, template, positive);
         var overlap = Buy(positive, cash, "possible-bonus");
-        Check(overlap.Lines.All(line => line.Error == 17) && overlap.Changed.Length == 0
-            && JsonSerializer.Serialize(overlap.Loaded.State) == JsonSerializer.Serialize(beforeOverlap.State)
-            && overlap.Wallet.Cera == ceraPrice * 2
-            && ReadReceipt(path, account.Id, "possible-bonus").Checkout?.Debited == new NativeCeraAuditAmounts(),
-            "a bonus threshold at the sum of both quotes rejects the cart before taking payment");
+        int Quantity(WorldState state) => state.Items.Where(item => item.ItemId == rewardItem).Sum(item => item.Count);
+        Check(overlap.Lines.All(line => line.Error == 0) && overlap.Lines[0].Bonus == null
+            && overlap.Lines[1].Bonus == new NativeCeraOutput(rewardItem, 1)
+            && Quantity(overlap.Loaded.State) - Quantity(beforeOverlap.State) == NativeCeraCatalog.For(positive).Goods[ceraGoods].Count * 2 + 1
+            && overlap.Wallet.Cera == 0 && ReadReceipt(path, account.Id, "possible-bonus").Checkout?.Debited.Cera == ceraPrice * 2,
+            "actual cumulative cash spend awards the PVF item once on the last successful line");
 
         var pointPurchase = Buy(positive, points, "points-outside-range");
         var mileagePurchase = Buy(positive, mileage, "zero-cera-outside-range");
         Check(pointPurchase.Lines.Single().Error == 0 && pointPurchase.Wallet.CeraPoint == 100 - ceraPrice
             && mileagePurchase.Lines.Single().Error == 0 && mileagePurchase.Wallet.Mileage == 71
-            && mileagePurchase.Wallet.Cera == ceraPrice * 2,
+            && mileagePurchase.Wallet.Cera == 0,
             "points and mileage purchases can complete when zero is outside the bonus window");
         var zeroPoints = Buy(zero, points, "points-within-zero-range");
         var zeroMileage = Buy(zero, mileage, "zero-cera-within-zero-range");
-        Check(zeroPoints.Lines.Single().Error == 17 && zeroMileage.Lines.Single().Error == 17
-            && zeroPoints.Wallet == mileagePurchase.Wallet && zeroMileage.Wallet == mileagePurchase.Wallet
-            && zeroPoints.Changed.Length == 0 && zeroMileage.Changed.Length == 0,
-            "an inclusive zero threshold can affect a points or zero-CERA purchase");
+        Check(zeroPoints.Lines.Single().Bonus == new NativeCeraOutput(rewardItem, 1)
+            && zeroMileage.Lines.Single().Bonus == new NativeCeraOutput(rewardItem, 1)
+            && zeroPoints.Wallet.CeraPoint == mileagePurchase.Wallet.CeraPoint - ceraPrice
+            && zeroMileage.Wallet.Mileage == mileagePurchase.Wallet.Mileage - 29,
+            "a zero-spend interval delivers configured rewards on points and mileage purchases");
+        var bonusReplay = Buy(zero, cash, "possible-bonus");
+        var replayPacket = NativeCeraPackets.PurchaseResult(bonusReplay.Lines[1]);
+        Check(bonusReplay.Replayed && bonusReplay.Changed.Length == 0 && !bonusReplay.NewMail
+            && bonusReplay.Lines[1].Bonus == overlap.Lines[1].Bonus && bonusReplay.Wallet == zeroMileage.Wallet
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(replayPacket.AsSpan(^8)) == rewardItem
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(replayPacket.AsSpan(^4)) == 1
+            && Quantity(bonusReplay.Loaded.State) == Quantity(zeroMileage.Loaded.State),
+            "replay across PVF changes returns the original bonus without granting or charging again");
 
         var replay = Buy(zero, cash, "wallet-bound");
-        Check(replay.Replayed && replay.Changed.Length == 0 && replay.Wallet == mileagePurchase.Wallet
+        Check(replay.Replayed && replay.Changed.Length == 0 && replay.Wallet == zeroMileage.Wallet
             && replay.Lines.Select(line => line.Error).SequenceEqual(limitedByWallet.Lines.Select(line => line.Error))
             && JsonSerializer.Serialize(ReadReceipt(path, account.Id, "wallet-bound")) == JsonSerializer.Serialize(receipt),
             "replay returns the historical result after changing bonus eligibility without a second debit");
-        Console.WriteLine("PASS CERA: checkout applies the configured bonus bounds to possible cash spend and preserves prior receipts");
+        // Reserve exactly enough bag space for the bought item. Its extra unit must go to mail.
+        var itemDef = NativeItemCatalog.For(zero).Get(rewardItem);
+        var bag = zeroMileage.Loaded.State;
+        var slots = itemDef.StorageSlots(bag.InventoryCapacity).ToArray();
+        int capacityForProduct = NativeCeraCatalog.For(zero).Goods[ceraGoods].Count;
+        var filled = bag.Items.Where(i => i.Location != "main" || !slots.Contains(i.Slot)).ToList();
+        foreach (int slot in slots)
+        {
+            int available = Math.Min(capacityForProduct, itemDef.StackLimit);
+            capacityForProduct -= available;
+            if (available < itemDef.StackLimit)
+                filled.Add(NativeItemFactory.Standalone.CreateDefault(itemDef, itemDef.StackLimit - available, slot));
+        }
+        SetState(path, role.Id, bag with { Items = filled.ToArray() });
+        int MailCount()
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+            db.Open(); using var count = db.CreateCommand();
+            count.CommandText = "SELECT COUNT(*) FROM native_mail WHERE receiver_id=$role AND expires_utc=0 AND length(text)>0";
+            count.Parameters.AddWithValue("$role", role.Id); return Convert.ToInt32(count.ExecuteScalar());
+        }
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand();
+            command.CommandText = "CREATE TRIGGER fail_bonus_receipt BEFORE INSERT ON native_cera_receipts BEGIN SELECT RAISE(ABORT,'injected'); END;";
+            command.ExecuteNonQuery();
+            try { Buy(zero, points, "mailed-bonus"); throw new InvalidDataException("Expected checkout rollback"); }
+            catch (SqliteException e) when (e.SqliteErrorCode == 19) { }
+            command.CommandText = "DROP TRIGGER fail_bonus_receipt"; command.ExecuteNonQuery();
+        }
+        Check(MailCount() == 0 && store.GetCeraWallet(account.Id) == zeroMileage.Wallet, "bonus mail and payment roll back together");
+        var mailed = Buy(zero, points, "mailed-bonus");
+        var mailedReplay = Buy(positive, points, "mailed-bonus");
+        Check(mailed.NewMail && mailedReplay.Replayed && !mailedReplay.NewMail && MailCount() == 1
+            && mailed.Lines[0].Bonus == new NativeCeraOutput(rewardItem, 1)
+            && mailedReplay.Lines[0].Bonus == mailed.Lines[0].Bonus
+            && mailed.Wallet.CeraPoint == zeroMileage.Wallet.CeraPoint - ceraPrice,
+            "full inventory mails the PVF bonus once and replays its saved result without another mail");
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var letter = store.MailPage(account.Id, role.Id, now, new(), false).Rows.Single();
+        Check(letter.Item?.ItemId == rewardItem && letter.Item.Count == 1 && letter.ExpiresUtc == 0
+            && letter.SenderId == role.Id && letter.Text.Length > 0,
+            "the ordinary cash shop mail page exposes an unlimited self-mail attachment");
+        int freeSlot = slots[0];
+        var afterMail = mailed.Loaded.State;
+        SetState(path, role.Id, afterMail with { Items = afterMail.Items.Where(i => i.Location != "main" || i.Slot != freeSlot).ToArray() });
+        var claim = store.ClaimMail(account.Id, role.Id, template, zero, checked((uint)letter.Id), now);
+        Check(claim.Error == 0 && claim.Slots.Contains(freeSlot)
+            && store.ClaimMail(account.Id, role.Id, template, zero, checked((uint)letter.Id), now).Error != 0,
+            "the normal mailbox claim grants the bonus once after freeing inventory space");
+        Console.WriteLine("PASS CERA: active-event actual spend, PVF bonus delivery, overflow mail, rollback and replay");
     }
 
     private static void VerifyPurchaseLedgerReplay(LocalStore store, string path, LocalAccount account,
@@ -371,8 +534,14 @@ internal static class NativeCeraSelfTest
             void Int(int value) { writer.Write((byte)2); writer.Write(value); }
             void Row(uint id, int maximum, int days)
             {
-                Int(checked((int)id)); Int(maximum); Int(days);
-                foreach (var value in new[] { begin, finish }) { Int(value.Year); Int(value.Month); Int(value.Day); Int(value.Hour); }
+                Int(checked((int)id));
+                writer.Write((byte)4); writer.Write(maximum + 0.75f);
+                writer.Write((byte)3); writer.Write(days);
+                foreach (var value in new[] { begin, finish })
+                {
+                    Int(value.Year); Int(value.Month); Int(value.Day);
+                    writer.Write((byte)4); writer.Write(value.Hour + 0.5f);
+                }
                 Int(50000);
             }
             Tag("[account restrict]");
@@ -965,6 +1134,103 @@ internal static class NativeCeraSelfTest
         Console.WriteLine("PASS checkout: wallet reads, purchase replay and credit replay preserve malformed persisted fields");
     }
 
+    private static void VerifyGift(LocalStore store, string path, LocalCharacter sender, CharacterTemplate template,
+        NativePvfArchive archive, NativeCeraGoods goods)
+    {
+        var target = store.Login($"gift-r{sender.Job}", 20, 1);
+        byte[] name = Encoding.ASCII.GetBytes($"CeraGiftR{sender.Job}");
+        Check(!goods.GiftDisallowed && store.Create(target, name, template) == 0, "prepare gift recipient");
+        var recipient = store.Characters(target.Id).Single();
+        var recipientBefore = store.LoadCharacter(target.Id, recipient.Id, template, archive).State;
+        var before = store.LoadCharacter(sender.AccountId, sender.Id, template, archive).State with { Money = goods.Gold };
+        SetState(path, sender.Id, before);
+        var request = new NativeCeraBuyRequest(0, 1, name, [new(0, 0, goods.GoodsNo, [], [])]);
+        NativeCeraPurchaseResult Buy(NativeCeraBuyRequest gift, string reference) =>
+            store.BuyCeraItems(sender.AccountId, sender.Id, template, archive, gift, reference);
+        Check(Buy(request with { Receiver = sender.Name }, "self").RecipientError == 7
+            && Buy(request with { Receiver = "UnknownRecipient"u8.ToArray() }, "unknown-recipient").RecipientError == 3,
+            "gift rejects self and unknown recipient before debit");
+        if (sender.Job == 0)
+        {
+            using var setup = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+            setup.Open(); using var guard = setup.CreateCommand();
+            guard.Parameters.AddWithValue("$account", target.Id);
+            guard.Parameters.AddWithValue("$sender", sender.Id);
+            guard.Parameters.AddWithValue("$role", recipient.Id);
+            guard.CommandText = "INSERT INTO charac_black_list(m_id,charac_no) VALUES($account,$sender)";
+            guard.ExecuteNonQuery();
+            Check(Buy(request, "blocked").RecipientError == 77, "recipient blocked the sender");
+            guard.CommandText = "INSERT INTO gm_manifest VALUES($account,1)";
+            guard.ExecuteNonQuery();
+            Check(Buy(request, "gm").RecipientError == 90, "GM rejection precedes blacklist lookup");
+            guard.CommandText = "UPDATE characters SET slot=-id WHERE id=$role";
+            guard.ExecuteNonQuery();
+            Check(Buy(request, "deleted").RecipientError == 24, "soft-deleted recipient is distinguished from missing recipient");
+            guard.CommandText = "UPDATE characters SET slot=0 WHERE id=$role; DELETE FROM gm_manifest WHERE m_id=$account; DELETE FROM charac_black_list WHERE m_id=$account";
+            guard.ExecuteNonQuery();
+            Check(store.LoadCharacter(sender.AccountId, sender.Id, template, archive).State.Money == before.Money
+                && store.MailPending(target.Id, recipient.Id, DateTimeOffset.UtcNow.ToUnixTimeSeconds()) == 0,
+                "all rejected gifts preserve postage, inventory and recipient mailbox");
+        }
+        var purchase = Buy(request, "gift");
+        var replay = Buy(request, "gift");
+        Check(purchase.Lines.Single().Error == 0 && purchase.GiftDelivery?.Character.Id == recipient.Id
+            && purchase.Loaded.State.Money == 0 && purchase.Changed.Length == 0
+            && replay.Replayed && replay.GiftDelivery == null, "gift debit, recipient alarm and replay");
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var mail = store.MailPage(target.Id, recipient.Id, now, new NativeMailCursor(), false).Rows.Single();
+        Check(mail.ExpiresUtc == 0 && mail.Item?.ItemId == goods.ItemId && mail.Item.Count == goods.Count
+            && mail.SenderId == sender.Id && mail.Text.AsSpan().IndexOf(sender.Name) >= 0,
+            "unlimited gift letter uses the PVF message and the actual sender");
+        var claim = store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)mail.Id, now);
+        Check(claim.Error == 0 && claim.Loaded.State.Items.Where(i => i.ItemId == goods.ItemId).Sum(i => i.Count)
+            == recipientBefore.Items.Where(i => i.ItemId == goods.ItemId).Sum(i => i.Count) + goods.Count,
+            "gift recipient collects the purchased quantity");
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open(); using var count = db.CreateCommand();
+        count.CommandText = "SELECT gift_cnt FROM native_cera_received_gifts WHERE account_id=$id";
+        count.Parameters.AddWithValue("$id", target.Id);
+        Check(Convert.ToInt32(count.ExecuteScalar()) == 1, "purchase replay preserves the recipient's gift count");
+        var coins = NativeCeraCatalog.For(archive).Goods.Values.First(g => g.Group == 1 && g.ItemId == 1
+            && !g.GiftDisallowed && g.Sticker != 99 && g.Cera == 0 && g.Mileage == 0 && g.WinPoint == 0);
+        SetState(path, sender.Id, purchase.Loaded.State with { Money = coins.Gold, Coins = 100000 });
+        var coinRequest = request with { Items = [new(0, 0, coins.GoodsNo, [], [])] };
+        var coinPurchase = Buy(coinRequest, "coin-gift");
+        Check(coinPurchase.Lines.Single().Error == 0 && coinPurchase.Loaded.State.Coins == 100000
+            && coinPurchase.Loaded.State.Money == 0 && Buy(coinRequest, "coin-gift").Replayed,
+            "coin gift charges the sender once without adding coins to a full sender balance");
+        var package = store.MailPage(target.Id, recipient.Id, now, new(), false).Rows.Single(row => row.Item?.ItemId == 1);
+        Check(package.Item is { Durability: 2 } && package.Item.WireAddInfo == coins.Count && package.ExpiresUtc == 0,
+            "gift package displays the purchased coin quantity and paid-coin kind");
+        SetState(path, recipient.Id, claim.Loaded.State with { Coins = 100001 });
+        Check(store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)package.Id, now).Error == 79,
+            "recipient above the native coin limit retains the package");
+        SetState(path, recipient.Id, claim.Loaded.State with { Coins = 100000 });
+        var credited = store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)package.Id, now);
+        var reloaded = store.LoadCharacter(target.Id, recipient.Id, template, archive).State;
+        Check(credited.Error == 0 && credited.Slots.SequenceEqual([1]) && reloaded.Coins == 100000 + coins.Count
+            && reloaded.PaidCoins == claim.Loaded.State.PaidCoins + coins.Count && reloaded.Items.SequenceEqual(claim.Loaded.State.Items)
+            && store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)package.Id, now).Error == 21
+            && Convert.ToInt32(count.ExecuteScalar()) == 2, "coin claim at equality credits the paid subtotal once");
+        var food = NativeCeraCatalog.For(archive).Goods[20003];
+        var foodRequest = request with { Items = [new(0, 0, food.GoodsNo, [], [])] };
+        var beforeFood = coinPurchase.Loaded.State with { Money = food.Gold };
+        SetState(path, sender.Id, beforeFood);
+        var foodPurchase = Buy(foodRequest, "food-gift");
+        Check(foodPurchase.Lines.Single() is { Error: 0, CreatureItemId: null, Gift: 1 }
+            && foodPurchase.GiftDelivery?.Character.Id == recipient.Id
+            && foodPurchase.Loaded.State.Items.SequenceEqual(beforeFood.Items) && foodPurchase.Loaded.State.Money == 0
+            && foodPurchase.CreatureSlots.Count == 0 && Buy(foodRequest, "food-gift").Replayed,
+            "pet food gift charges once and leaves the sender's pet inventory and response slot untouched");
+        var foodMail = store.MailPage(target.Id, recipient.Id, now, new(), false).Rows.Single(row => row.Item?.ItemId == food.ItemId);
+        var foodClaim = store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)foodMail.Id, now);
+        Check(foodMail.ExpiresUtc == 0 && foodMail.SenderId == sender.Id && foodClaim.Error == 0
+            && foodClaim.CreatureSlot == 189 && foodClaim.Loaded.State.Items.Single(i => i.Location == "creature").Count == food.Count
+            && store.ClaimMail(target.Id, recipient.Id, template, archive, (uint)foodMail.Id, now).Error == 21
+            && Convert.ToInt32(count.ExecuteScalar()) == 3, "gift attachment is claimed once into the recipient's pet inventory");
+        Console.WriteLine($"PASS profession-{sender.Job} CERA ordinary, coin and pet food gifts, recipient lookup, debit, claim and replay");
+    }
+
     private static bool Ordinary(NativeItemCatalog items, int id)
     {
         try
@@ -1007,11 +1273,40 @@ internal static class NativeCeraSelfTest
                 Int(0), Int(0), Tag("[/item]"), Tag("[bonus item info]") }.Concat(extra).ToArray())]);
         Check(Parse(17).Goods[99].Gold == 17 && Parse(29).Goods[99].Gold == 29,
             "cash goods parse each archive generation's prices without compiled defaults");
+        ScriptToken[] Product(string tag, int number, int item) =>
+            [Tag(tag), Int(number), Int(item), Int(1), Int(10), Int(0), Int(0), new(7,0,"test"), Int(0), Int(0)];
+        ScriptToken[] eligibility =
+        [
+            ..Product("[avatar dye]", 2, 11), ..Product("[avatar dye]", 3, 12),
+            ..Product("[item]", 1, 13), Tag("[gift disallowance]"), Int(1), Int(3),
+            ..Product("[item]", 1, 14), ..Product("[national item]", 1, 15),
+            Tag("[cart disallowance]"), Int(1), Tag("[not stackable buy]"), Int(1),
+            Tag("[gift only]"), Int(7), ..Product("[cho service]", 4, 16),
+            Tag("[cerapoint disallowance]"), Int(4)
+        ];
+        var offers = NativeCeraCatalog.Parse([("main", eligibility), ("sudden", Product("[item]", 7, 17))]).Goods;
+        Check(!offers.ContainsKey(2) && offers[3] is { ItemId: 12, GiftDisallowed: true }
+            && offers[1] is { ItemId: 15, GiftDisallowed: false, CartDisallowed: false, StackBuy: false }
+            && !offers[4].PointDisallowed && offers[7].GiftOnly,
+            "cash groups replace and mark goods in native read order, and gift-only restrictions span all four catalogs");
         var ranges = Parse(17, Int(-8), Int(-1), Int(1), Int(8), Int(1), Int(1000),
             Int(2), Int(1), Int(1), Int(8), Int(1), Int(1000),
             new(4, BitConverter.SingleToUInt32Bits(12.9f), null), Int(15), Int(1), Int(8), Int(1), Int(1000));
-        Check(!ranges.MayAwardBonus(11) && ranges.MayAwardBonus(12),
+        Check(ranges.DrawBonus(11, 1000, _ => 0) == null && ranges.DrawBonus(12, 1000, _ => 0) == new NativeCeraOutput(8, 1),
             "negative-only and reversed ranges cannot match, and a floating-point active threshold truncates to 12");
+        var weighted = Parse(17, Int(5), Int(10), Int(2), Int(51), Int(2), Int(350), Int(52), Int(3), Int(650),
+            Int(10), Int(20), Int(1), Int(53), Int(4), Int(1000));
+        NativeCeraOutput? Draw(params int[] values)
+        {
+            var sequence = new Queue<int>(values);
+            var result = weighted.DrawBonus(10, 200, limit => limit == 1000 ? sequence.Dequeue() : throw new InvalidDataException());
+            Check(sequence.Count == 0, "the native event gate and matching ranges consume the expected draws");
+            return result;
+        }
+        Check(Draw(201) == null && Draw(200, 349) == new NativeCeraOutput(51, 2)
+            && Draw(200, 350) == new NativeCeraOutput(52, 3)
+            && Draw(200, 1000, 0) == new NativeCeraOutput(53, 4),
+            "event-rate equality succeeds, cumulative boundaries select the next row, and draw 1000 can reach a later interval");
         foreach (ScriptToken[] malformed in new ScriptToken[][]
         {
             [Int(0), Int(12), Int(1), Int(8), Int(1)],

@@ -39,6 +39,23 @@ internal static class NativeInventorySelfTest
         Check(mergedPickup.Error == 0 && mergedPickup.DestinationSlot == picked.DestinationSlot
             && Reload(pickupRole).State.Items.Single(item => item.ItemId == 8474).Count == 3,
             "ground stackable pickup persists a same-slot quantity merge transactionally");
+        var cargoMove = new InventoryMoveRequest(0, picked.DestinationSlot, 8474, 2, 2, 7, 0, 0, 0, 0);
+        InventoryMoveResult Transfer(InventoryMoveRequest move) =>
+            store.MoveInventory(account.Id, pickupRole.Character.Id, template, archive, move);
+        Check(Transfer(cargoMove) is { Error: 0, DestinationSlot: 7 }
+            && Reload(pickupRole).State.Items.Single(i => i.Location == "main" && i.ItemId == 8474).Count == 1,
+            "a partial cargo deposit removes only the specified quantity from the bag");
+        Check(Transfer(cargoMove with { SourceCount = 1, DestinationSlot = 0 }) is { Error: 0, DestinationSlot: 7 },
+            "a later cargo deposit merges with the original stack even when an empty slot was requested");
+        var withdraw = new InventoryMoveRequest(2, 7, 8474, 4, 0, -1, 0, 0, 0, 0);
+        var beforeFailedWithdrawal = JsonSerializer.Serialize(Reload(pickupRole).State);
+        Check(Transfer(withdraw).Error == 17 && Transfer(withdraw with { SourceCount = 0 }).Error == 17
+            && JsonSerializer.Serialize(Reload(pickupRole).State) == beforeFailedWithdrawal,
+            "rejected cargo withdrawals preserve both authoritative inventories");
+        Check(Transfer(withdraw with { SourceCount = 1 }).DestinationSlot == picked.DestinationSlot
+            && Transfer(withdraw with { SourceCount = 2 }).DestinationSlot == picked.DestinationSlot
+            && Reload(pickupRole).State.Items.Single(i => i.ItemId == 8474) is { Location: "main", Count: 3 },
+            "withdrawing a partial cargo stack and then the remainder restores the quickbar stack");
         string beforeUnsupportedPickup = JsonSerializer.Serialize(Reload(pickupRole).State);
         Check(store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive,
                 groundPotion with { ItemId = int.MaxValue }).Error == 23
@@ -87,6 +104,16 @@ internal static class NativeInventorySelfTest
             && initialWeaponDefinition.StorageSlots(16).SequenceEqual(Enumerable.Range(9, 56)),
             "native expansion values0/8/16 expose40/48/56 slots without granting locked positions");
         var weapon = role.State.Items.Single(item => item.Location == "equipment" && item.Slot == 11);
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$id", role.Character.Id);
+            cmd.Parameters.AddWithValue("$state", JsonSerializer.Serialize(role.State with
+                { Items = role.State.Items.Select(item => item == weapon ? item with { Attributes = 0xad } : item).ToArray() }));
+            Check(cmd.ExecuteNonQuery() == 1, "seed +13 weapon with five reseals");
+        }
         Check(!role.State.Items.Any(item => item.Location == "main") && role.State.InventoryRevision == 1,
             "new weapon is equipped once with no inventory duplicate");
         var unequip = new InventoryMoveRequest(3, 11, (uint)weapon.ItemId, 0, 0, 9, 0, 0, 0, 0);
@@ -99,7 +126,7 @@ internal static class NativeInventorySelfTest
             && roster.Single(character => character.Id == role.Character.Id).EquipmentView.All(item => item.Slot != 11)
             && roster.Single(character => character.Id == pickupRole.Character.Id).EquipmentView
                 .SequenceEqual(pickupRole.State.Items.Where(item => item.Location == "equipment" && item.Slot <= 12)
-                    .OrderBy(item => item.Slot).Select(item => new StartingItem(item.Location, item.Slot, item.ItemId))),
+                    .OrderBy(item => item.Slot).Select(item => new EquipmentAppearance(item.Slot, item.ItemId, item.Attributes))),
             "roster includes unequipped characters and associates sorted visible equipment with the correct role");
         string beforeLockedMove = JsonSerializer.Serialize(Reload(role).State);
         Check(store.MoveInventory(account.Id, role.Character.Id, template, archive,
@@ -113,6 +140,30 @@ internal static class NativeInventorySelfTest
             && JsonSerializer.Serialize(Reload(role).State) == beforeReject, "invalid item identity and equipment slot preserve inventory");
         Check(store.MoveInventory(account.Id, role.Character.Id, template, archive, equip).Error == 0,
             "owned starting weapon can be equipped again");
+        var reselected = Reload(role);
+        var rosterRole = store.LobbyRoster(account).Roles.Single(c => c.Id == role.Character.Id);
+        var channel = ChannelCatalog.Enabled(archive).First();
+        var names = new NativeCharacterNames(archive);
+        var pvp = channel with { Environment = 15 };
+        var rules = new NativePvpChannelRules(archive).CharacterDisplay(pvp);
+        var pvpMinimum = WorldPackets.Minimum(reselected, 1, pvp, account, display: rules);
+        var pvpDetail = WorldPackets.Detail(reselected, 1, display: rules);
+        Check(pvpMinimum[11 + rosterRole.Name.Length] == 70 &&
+            BinaryPrimitives.ReadInt32LittleEndian(pvpDetail.AsSpan(5)) == NativeCharacterInitialData.LevelExperience(archive, 70)
+            && reselected.Character.Level == 1, "PvP level revision changes the town presentation independently of saved progress");
+        foreach (bool suppress in new[] { false, true })
+        {
+            var list = LobbyPackets.Roster(account, [rosterRole], names, default, suppress);
+            var minimum = WorldPackets.Minimum(reselected, 1, channel, account, display: new(suppress, null));
+            var detail = WorldPackets.Detail(reselected, 1, display: new(suppress, null));
+            int nameLength = rosterRole.Name.Length;
+            int listSlot = 23 + nameLength, townSlot = 16 + nameLength;
+            int detailSlot = 16 + reselected.State.Stats.Length;
+            Check(list[listSlot] == 11 && minimum[townSlot] == 11 && detail[detailSlot] == 11
+                && list[listSlot + 13] == (suppress ? 0 : 26) && minimum[townSlot + 13] == (suppress ? 0 : 26)
+                && detail[detailSlot + 9] == (suppress ? 0xa0 : 0xad),
+                "re-equipped +13 weapon preserves reseals and uses the selected channel in all three USERINFO modes");
+        }
         int durabilityBefore = Reload(role).State.Items.Single(item => item.Slot == 11).Durability;
         Check(store.UseEquipment(account.Id, role.Character.Id, template, archive, 11).Error == 0
             && Reload(role).State.Items.Single(item => item.Slot == 11).Durability == durabilityBefore - 1
@@ -444,13 +495,13 @@ internal static class NativeInventorySelfTest
             return (long)sql.ExecuteScalar()!;
         }
         byte Create() => store.Create(account, name, template);
-        foreach (string table in new[] { "characters", "character_items" })
+        foreach (string table in new[] { "characters", "character_items", "character_world_state" })
         {
             Execute($"CREATE TRIGGER isolated_skip_character_write BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END");
             try
             {
                 Check(Create() == 19 && Scalar("SELECT COUNT(*) FROM characters") == 0
-                    && Scalar("SELECT COUNT(*) FROM character_items") == 0,
+                    && Scalar("SELECT COUNT(*) FROM character_items") == 0 && Scalar("SELECT COUNT(*) FROM character_world_state") == 0,
                     $"a skipped insert into {table} rejects creation without leaving a role or its items");
             }
             finally { Execute("DROP TRIGGER isolated_skip_character_write"); }
@@ -467,8 +518,11 @@ internal static class NativeInventorySelfTest
             return items.ToArray();
         }
         var initialItems = ReadItems();
-        Check(initialItems.Select(item => new StartingItem(item.Location, checked((int)item.Slot), checked((int)item.ItemId)))
-            .SequenceEqual(template.StartingItems) && initialItems.All(item => item.Count == 1),
+        Check(role.EquipmentView.SequenceEqual(initialItems.Where(i => i.Location == "equipment" && i.Slot <= 12)
+            .OrderBy(i => i.Slot).Select(i => new EquipmentAppearance((int)i.Slot, (int)i.ItemId, 0))),
+            "first roster reads the equipment committed at character creation");
+        Check(initialItems.Select(item => (item.Location, item.Slot, item.ItemId, item.Count))
+            .SequenceEqual(template.StartingItems.Select(i => (i.Location, (long)i.Slot, (long)i.ItemId, (long)i.Count))),
             "retried creation saves the complete initial inventory");
         var created = DateTimeOffset.FromUnixTimeSeconds(Scalar("SELECT created_utc FROM characters"));
         DateTimeOffset deleteAt = created.AddDays(2);

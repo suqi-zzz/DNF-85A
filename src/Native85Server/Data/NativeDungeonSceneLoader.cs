@@ -69,14 +69,14 @@ internal static class NativeDungeonSceneLoader
             var map = archive.Tokens("map/" + mapResource);
             var pathGatePositions = new int[8];
             var pathGateRanges = new int[8];
-            bool belongsToDungeon = false;
+            if (!mapCatalog.BelongsToDungeon(mapId, dungeonId))
+                throw new InvalidDataException($"Tutorial map {mapId} does not belong to dungeon {dungeonId}.");
             var entries = new List<TutorialMonster>();
             var itemActions = new List<NativeSpecialPassiveItemDrop>();
             int itemActionIndex = 0;
             // Every room in the tutorial maze is gameplay data.  Keeping only
             // the start-room table makes later NOTI29 rooms empty and leaves
             // their room gates permanently closed after the transition.
-            bool teamsRead = false, aiRead = false;
             for (int i = 0; i < map.Count; i++)
             {
                 if (map[i].Type != 5) continue;
@@ -87,12 +87,6 @@ internal static class NativeDungeonSceneLoader
                     if (positions) pathGatePositions = values;
                     else pathGateRanges = values;
                     continue;
-                }
-                if (map[i].Text == "[dungeon]")
-                {
-                    int at = i + 1;
-                    while (at < map.Count && map[at].Type == 2)
-                        belongsToDungeon |= map[at++].Integer == dungeonId;
                 }
                 if (map[i].Text == "[passive object]")
                 {
@@ -109,6 +103,8 @@ internal static class NativeDungeonSceneLoader
                 }
                 if (map[i].Text == "[special passive object]")
                 {
+                    itemActions.Clear();
+                    itemActionIndex = 0;
                     int at = i + 1;
                     while (at < map.Count && map[at].Type == 2)
                     {
@@ -164,6 +160,7 @@ internal static class NativeDungeonSceneLoader
                 }
                 if (map[i].Text == "[monster]")
                 {
+                    entries.Clear();
                     i++;
                     while (i < map.Count && map[i].Type == 2)
                     {
@@ -193,11 +190,12 @@ internal static class NativeDungeonSceneLoader
                             throw new InvalidDataException($"PVF map/{mapResource} (map {mapId}) exceeds the START_MAP monster count limit of {byte.MaxValue}.");
                         entries.Add(new TutorialMonster(id, level, kind, 100, (byte)entries.Count, (byte)specificDrops, (byte)randomDrops));
                     }
+                    // Let the outer loop consume the following section, even without a closing tag.
+                    i--;
+                    continue;
                 }
                 if (map[i].Text == "[monster team]")
                 {
-                    if (teamsRead)
-                        throw new InvalidDataException($"PVF tutorial map {mapId} has a duplicate or misplaced monster-team table.");
                     int teamCursor = 0;
                     int at = i + 1;
                     while (at < map.Count && map[at].Type == 2)
@@ -209,12 +207,9 @@ internal static class NativeDungeonSceneLoader
                     }
                     if (teamCursor != entries.Count)
                         throw new InvalidDataException($"PVF tutorial monster-team count differs from the monster count on map {mapId}.");
-                    teamsRead = true;
                 }
                 if (map[i].Text == "[monster specific AI]")
                 {
-                    if (aiRead)
-                        throw new InvalidDataException($"PVF tutorial map {mapId} has a duplicate or misplaced AI table.");
                     int at = i + 1, count = 0;
                     while (at < map.Count && map[at].Type == 7)
                     {
@@ -224,10 +219,8 @@ internal static class NativeDungeonSceneLoader
                     }
                     if (count != entries.Count || at >= map.Count || map[at].Text != "[/monster specific AI]")
                         throw new InvalidDataException($"PVF tutorial map {mapId} AI table differs from its monster table.");
-                    aiRead = true;
                 }
             }
-            if (!belongsToDungeon) throw new InvalidDataException($"Tutorial map {mapId} does not belong to dungeon {dungeonId}.");
             foreach (var monster in entries)
                 RequireResource(monsterResources, monsterIndex, "monster", monster.Id);
             if (!monsters.TryAdd(mapId, entries.ToArray())) throw new InvalidDataException("Tutorial map list contains duplicate map IDs.");
@@ -243,6 +236,7 @@ internal static class NativeDungeonSceneLoader
             basisLevel, experienceIncreasingPoint, noFatigue, championValues,
             monsterResources, passiveObjectResources) { StartMaps = startMaps, BossMaps = candidateBossMaps,
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
+                MoveMapEvenEnemy = definition.MoveMapEvenEnemy || definition.IndividualMapMovement,
                 SpecialPassiveItemDrops = specialPassiveItemDrops,
                 KillRules = NativeDungeonKillRules.Load(archive, mapCatalog), ArchiveHash = archive.ContentHash };
     }

@@ -10,5 +10,12 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
     <None Include="..\..\native\crypto85\native85_cipher.dll" Link="native85_cipher.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\artifacts\dproto85\session.exe;..\..\artifacts\dproto85\libantisvrimport.dll"
+          Condition="Exists('..\..\artifacts\dproto85\session.exe')" Link="Data\dproto85\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\artifacts\dproto85\tss\dp_comm_config;..\..\artifacts\dproto85\tss\dp_comm_config_head;..\..\artifacts\dproto85\tss\dp_code_config"
+          Condition="Exists('..\..\artifacts\dproto85\session.exe')" Link="Data\dproto85\tss\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="cfg\siroco*.cfg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="cfg\auction-taiwan.xml" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="cfg\auction-category-ranges.json" LogicalName="auction-category-ranges.json" />
   </ItemGroup>
 </Project>

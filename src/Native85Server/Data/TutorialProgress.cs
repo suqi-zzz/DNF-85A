@@ -5,25 +5,125 @@ namespace Native85Server.Data;
 
 internal sealed partial class LocalStore
 {
-    internal LoadedCharacter ConsumeDungeonFatigue(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, TutorialScene scene)
+    internal (LoadedCharacter Loaded, bool StaminaChanged) RecoverStaminaOnTimer(int accountId,
+        int characterId, CharacterTemplate template, NativePvfArchive archive, NativeLuckRules luck,
+        bool recoverStamina = true)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var state = owner.State;
+            byte stamina = state.Stamina;
+            if (recoverStamina && stamina <= 99) stamina = (byte)Math.Min(100, stamina + 9);
+
+            uint updateCount = unchecked(state.LuckPointUpdateCount + 1);
+            int? luckPoint = state.LuckPoint;
+            if (luck.PlayTimeForPoint <= 0 || updateCount >= (uint)luck.PlayTimeForPoint)
+            {
+                updateCount = 0;
+                if (luckPoint is int current && current != 100000)
+                {
+                    int increased = unchecked(current + luck.PointPerPlayTime);
+                    luckPoint = unchecked(increased - current) == 100000
+                        ? 100000 : Math.Clamp(increased, 0, 99999);
+                }
+            }
+
+            var updated = state with { Stamina = stamina, LuckPointUpdateCount = updateCount, LuckPoint = luckPoint };
+            if (updated != state)
+            {
+                ValidateWorldState(owner.Character, updated);
+                SaveWorldDocument(db, tx, characterId, updated);
+            }
+            tx.Commit();
+            return (owner with { State = updated }, stamina != state.Stamina);
+        }
+    }
+
+    internal LoadedCharacter? TryEnterDungeon(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, TutorialScene scene, NativeLuckRules? luck = null)
     {
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            if (scene.OrdinaryDungeon)
+            {
+                var dungeon = NativeDungeonCatalog.For(archive).Get(scene.DungeonId);
+                if (!HasLeftIntroduction(loaded.State) || scene.ArchiveHash != archive.ContentHash
+                    || NativeSoloDungeon.CheckEntry(archive, loaded, dungeon, 0) != 0
+                    || !dungeon.SoloMazeCandidates(loaded, 0).Any(maze => maze.Index == scene.MazeIndex)) return null;
+            }
+            if (!NativeTutorial.MeetsEntryRequirements(loaded, scene)) return null;
             if (scene.NoFatigue) { transaction.Commit(); return loaded; }
             // Native fatigue_acceleration::ConsumeFatigue's ordinary charge
             // is one without an active personal acceleration benefit.
-            var updated = loaded.State with
-            {
-                Fatigue = checked((ushort)Math.Min(loaded.State.MaximumFatigue, loaded.State.Fatigue + 1)),
-                UsedFatigue = unchecked((ushort)(loaded.State.UsedFatigue + 1))
-            };
-            ValidateWorldState(loaded.Character, updated);
-            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
-            return loaded with { State = updated };
+            var charged = ChargeRoomFatigue(db, transaction, loaded, luck ?? NativeLuckRules.Load(archive));
+            transaction.Commit();
+            return charged;
         }
+    }
+    internal (LoadedCharacter Owner, int? Slot) ConsumeDungeonTicket(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, int itemId, int count)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var ticket = NativeSoloDungeon.FindTicket(owner.State, archive, itemId, count);
+            if (ticket == null) return (owner, null);
+            var items = owner.State.Items.ToList();
+            if (ticket.Count == count) items.Remove(ticket);
+            else items[items.IndexOf(ticket)] = ticket with { Count = ticket.Count - count };
+            var state = owner.State with { Items = items.ToArray() };
+            ValidateWorldState(owner.Character, state);
+            SaveWorldAndItems(db, tx, characterId, state);
+            tx.Commit();
+            return (owner with { State = state }, ticket.Slot);
+        }
+    }
+
+    internal LoadedCharacter EnterNewRoom(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeLuckRules luck)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var updated = ChargeRoomFatigue(db, tx, owner, luck);
+            tx.Commit();
+            return updated;
+        }
+    }
+
+    internal LoadedCharacter RefreshDailyFatigue(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, long dayStart, ushort maximumFatigue)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var state = owner.State.AtFatigueDay(dayStart, maximumFatigue, NativeQuestCatalog.Load(archive));
+            if (state != owner.State) SaveWorldDocument(db, tx, characterId, state);
+            tx.Commit();
+            return owner with { State = state };
+        }
+    }
+
+    private static LoadedCharacter ChargeRoomFatigue(SqliteConnection db, SqliteTransaction tx, LoadedCharacter owner,
+        NativeLuckRules luck)
+    {
+        var state = owner.State;
+        ushort fatigue = (ushort)Math.Min(state.MaximumFatigue, state.Fatigue + 1);
+        int delta = (fatigue - state.Fatigue) * luck.PointPerFatigue;
+        int? points = state.LuckPoint;
+        if (points is int previous && previous != 100000)
+            points = delta == 100000 ? 100000 : Math.Clamp(unchecked(previous + delta), 0, 99999);
+        var updated = state with { Fatigue = fatigue, UsedFatigue = unchecked((ushort)(state.UsedFatigue + 1)), LuckPoint = points };
+        ValidateWorldState(owner.Character, updated);
+        SaveWorldDocument(db, tx, owner.Character.Id, updated);
+        return owner with { State = updated };
     }
     internal LoadedCharacter TutorialLevelUp(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, int mapId)

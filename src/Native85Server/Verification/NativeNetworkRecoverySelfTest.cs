@@ -15,8 +15,55 @@ internal static class NativeNetworkRecoverySelfTest
     private sealed class ManualTime(long milliseconds) : TimeProvider
     {
         private long _milliseconds = milliseconds;
+        private readonly object _gate = new();
+        private readonly List<ManualTimer> _timers = [];
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeMilliseconds(Interlocked.Read(ref _milliseconds));
-        internal void Advance(long value) => Interlocked.Add(ref _milliseconds, value);
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _milliseconds) * TimeSpan.TicksPerMillisecond;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state);
+            timer.Change(dueTime, period);
+            lock (_gate) _timers.Add(timer);
+            return timer;
+        }
+        internal void Advance(long value)
+        {
+            Interlocked.Add(ref _milliseconds, value);
+            ManualTimer[] due;
+            lock (_gate) due = _timers.Where(timer => timer.TakeIfDue(Interlocked.Read(ref _milliseconds))).ToArray();
+            foreach (var timer in due) timer.Fire();
+        }
+        private sealed class ManualTimer(ManualTime owner, TimerCallback callback, object? state) : ITimer
+        {
+            private readonly object _timerGate = new();
+            private long? _due;
+            private long _period;
+            private bool _disposed;
+            internal bool TakeIfDue(long now)
+            {
+                lock (_timerGate)
+                {
+                    if (_disposed || _due is not long due || due > now) return false;
+                    _due = _period == 0 ? null : checked(now + _period);
+                    return true;
+                }
+            }
+            internal void Fire() => callback(state);
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (_timerGate)
+                {
+                    if (_disposed) return false;
+                    _period = period == Timeout.InfiniteTimeSpan ? 0 : Math.Max(1, (long)period.TotalMilliseconds);
+                    _due = dueTime == Timeout.InfiniteTimeSpan ? null
+                        : checked(Interlocked.Read(ref owner._milliseconds) + Math.Max(0, (long)dueTime.TotalMilliseconds));
+                    return true;
+                }
+            }
+            public void Dispose() { lock (_timerGate) { _disposed = true; _due = null; } }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
     internal static async Task Run(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
@@ -52,6 +99,21 @@ internal static class NativeNetworkRecoverySelfTest
         await a.Login("wire-recover-a"); await a.Select();
         await using var b = await Client.Connect(host, channel, timeout.Token);
         await b.Login("wire-recover-b"); await b.Select();
+        ushort peerUid = BinaryPrimitives.ReadUInt16LittleEndian(b.Seen.Single(p => p.Class == 1 && p.Id == 4).Body.AsSpan(9));
+        var arrival = await a.ReadUntil(0, 2);
+        Check(arrival.Body[0] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(arrival.Body.AsSpan(3)) == peerUid,
+            "the first selected character receives the later arrival's world identity before inspecting them");
+        foreach (byte mode in new byte[] { 0, 1 })
+        {
+            using var request = new PacketWriter();
+            request.U16(peerUid); request.Byte(mode);
+            await a.Send(8, request.ToArray());
+            var refreshed = await a.ReadUntil(0, 2);
+            var original = b.Seen.Single(p => p.Class == 0 && p.Id == 2 && p.Body[0] == mode &&
+                BinaryPrimitives.ReadUInt16LittleEndian(p.Body.AsSpan(3)) == peerUid);
+            Check(refreshed.Body.SequenceEqual(original.Body),
+                "same-channel inspection serializes the requested online character on the target session");
+        }
         Check(a.InitialMoney == 1000 && b.InitialMoney == 700, "unexpired pending records do not change initial world balances");
 
         await using var duplicate = await Client.Connect(host, channel, timeout.Token);
@@ -84,6 +146,273 @@ internal static class NativeNetworkRecoverySelfTest
         Check(store.LoadCharacter(third.Account.Id, third.Owner.Character.Id, template, archive).State.Money == 1026,
             "the queued absolute reconciliation cannot double the recovered balance after initial world synchronization");
         Console.WriteLine("PASS 真实加密TCP选角/空闲到期恢复、半包保留、多成员通知路由、选角唯一归属与重连真实库存；未接普通奖励生成入口");
+    }
+
+    internal static async Task RunStaminaTimer(NativePvfArchive archive, string directory,
+        IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
+    {
+        Directory.CreateDirectory(directory);
+        string database = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(database); var template = templates[0];
+        var account = store.Login("wire-stamina-focused", 20, 1);
+        Check(store.Create(account, "WireStamina"u8.ToArray(), template) == 0, "create focused timer fixture");
+        var character = store.Characters(account.Id).Single();
+        var initial = store.LoadCharacter(account.Id, character.Id, template, archive);
+        const string parameters = "etc/serverparameter.etc";
+        string live = Path.Combine(directory, "timer.pvf");
+        string replacement = Path.Combine(directory, "replacement.pvf");
+        var shop = NativeNpcShopCatalog.For(archive).Shops.Values.First(value => !value.OneADay && value.Items.Length >= 2);
+        string shopPath = "itemshop/" + NativeCharacterInitialData.Index(archive, "itemshop/itemshop.lst")[shop.Id];
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeMilliseconds(now), TimeZoneInfo.Local);
+        int nextHour = (localNow.Hour + 1) % 24;
+        var rotationStart = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day,
+            nextHour, 0, 0, localNow.Offset).AddDays(nextHour == 0 ? 0 : -1);
+        void WriteRules(string path, uint increment, uint period, DateTimeOffset start)
+        {
+            var script = NativePvfFixture.AppendCopiedSection(archive, parameters, "[point per play time]",
+                [new(2, increment, null), new(2, period, null)], archive.Read(parameters));
+            var dated = NativePvfFixture.AppendCopiedSection(archive, shopPath, "[one a day start time]",
+                [new(2, (uint)start.Year, null), new(2, (uint)start.Month, null),
+                 new(2, (uint)start.Day, null), new(2, (uint)start.Hour, null)], archive.Read(shopPath));
+            foreach (int item in shop.Items.Take(2))
+                dated = NativePvfFixture.AppendCopiedSection(archive, shopPath, "[one a day item]", [new(2, (uint)item, null)], dated);
+            NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]> { [parameters] = script, [shopPath] = dated });
+        }
+        WriteRules(live, 10, 3, rotationStart);
+        WriteRules(replacement, 23, 1, rotationStart.AddDays(1));
+        int PublishedShopDay(Client observer)
+        {
+            var packet = observer.Seen.Last(item => item.Class == 0 && item.Id == 341);
+            var data = new PacketReader(packet.Body);
+            int count = data.Byte();
+            for (int i = 0; i < count; i++)
+            {
+                int id = data.I32(), index = data.I32();
+                if (id == shop.Id) return index;
+            }
+            throw new InvalidDataException($"Daily shop {shop.Id} missing from the encrypted selection notification.");
+        }
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open(); using var update = db.CreateCommand();
+            update.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$character";
+            update.Parameters.AddWithValue("$character", character.Id);
+            update.Parameters.AddWithValue("$document", JsonSerializer.Serialize(initial.State with
+                { Stamina = 82, LuckPoint = 0, LuckPointUpdateCount = 2 }));
+            Check(update.ExecuteNonQuery() == 1, "seed focused timer state");
+            update.Parameters.Clear();
+            update.CommandText = "INSERT INTO dnf_event_log(event_type,server_id,start_time,end_time,parameter1,parameter2) VALUES(109,0,0,0,0,0)";
+            update.ExecuteNonQuery();
+        }
+        var clock = new ManualTime(now);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        using var log = new StringWriter();
+        ServerHost host;
+        using (var startup = new NativePvfArchive(live))
+            host = new ServerHost(startup, directory, log, clock, snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
+        await using var ownedHost = host;
+        await using var client = await Client.Connect(host, channel, timeout.Token);
+        await client.Login(account.Login); await client.Select();
+        await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(PublishedShopDay(client) == 0, "selection sends the current event shop row on the actual connection");
+        clock.Advance(Math.Max(60000, rotationStart.AddDays(1).ToUnixTimeMilliseconds() + 1000 - now));
+        var updatePacket = await client.ReadUntil(0, 4);
+        Check(PublishedShopDay(client) == 1, "online daily shop switches at the first minute tick after the configured rotation hour");
+        var first = store.LoadCharacter(account.Id, character.Id, template, archive).State;
+        Check(updatePacket.Body is [91, ..] && first is { Stamina: 91, LuckPoint: 10, LuckPointUpdateCount: 0 },
+            "town tick applies the initial PVF and publishes restored stamina");
+
+        await client.Send(15, []);
+        await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ENTER_SELECT_DUNGEON);
+        using (var choice = new PacketWriter())
+        {
+            choice.U16(checked((ushort)NativeTutorial.DungeonIdFor(character.Job)));
+            choice.Byte(0); choice.Byte(0); choice.Byte(0);
+            await client.Send(16, choice.ToArray());
+        }
+        await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
+        File.Move(replacement, live, true);
+        int beforeDungeonTick = client.Seen.Count;
+        clock.Advance(60000);
+        await client.Send(439, []); await client.ReadUntil(1, 439);
+        var inDungeon = store.LoadCharacter(account.Id, character.Id, template, archive).State;
+        Check(inDungeon.Stamina == 91 && inDungeon.LuckPointUpdateCount == 1 && inDungeon.LuckPoint == first.LuckPoint
+            && !client.Seen.Skip(beforeDungeonTick).Any(packet => packet.Class == 0 && packet.Id == 4),
+            "the dungeon tick counts play time without recovering stamina or publishing a stamina notification");
+        await client.Send(42, []);
+        await client.ReadUntil(0, 24);
+        await client.Send(439, []); await client.ReadUntil(1, 439);
+        clock.Advance(60000);
+        await client.Send(439, []);
+        var fullPacket = await client.ReadUntil(0, 4);
+        await client.ReadUntil(1, 439);
+        Check(PublishedShopDay(client) == 0, "returning from the pinned dungeon uses the replacement PVF shop calendar");
+        var second = store.LoadCharacter(account.Id, character.Id, template, archive).State;
+        Check(fullPacket.Body is [100, ..] && second is { Stamina: 100, LuckPointUpdateCount: 0 }
+            && second.LuckPoint == inDungeon.LuckPoint + 23,
+            "return to town publishes full stamina and credits the new PVF increment and interval");
+        int beforeFullTick = client.Seen.Count;
+        clock.Advance(60000); await client.Send(439, []); await client.ReadUntil(1, 439);
+        var third = store.LoadCharacter(account.Id, character.Id, template, archive).State;
+        Check(third.Stamina == 100 && third.LuckPoint == second.LuckPoint + 23 &&
+            !client.Seen.Skip(beforeFullTick).Any(packet => packet.Class == 0 && packet.Id == 4),
+            "full stamina suppresses its notification while online luck accrues");
+        await client.Send(7, []);
+        Check((await client.ReadUntil(1, 7)).Body[0] == 1, "return to selection releases the active stamina timer");
+        clock.Advance(180000); await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(store.LoadCharacter(account.Id, character.Id, template, archive).State.LuckPoint == third.LuckPoint,
+            "time spent on the character roster grants no play-time points");
+        await client.Select(); await client.Send(439, []); await client.ReadUntil(1, 439);
+        clock.Advance(59999); await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(store.LoadCharacter(account.Id, character.Id, template, archive).State.LuckPoint == third.LuckPoint,
+            "reselection starts a fresh full minute");
+        clock.Advance(1); await client.Send(439, []); await client.ReadUntil(1, 439);
+        var reselected = store.LoadCharacter(account.Id, character.Id, template, archive).State;
+        Check(reselected.Stamina == 100 && reselected.LuckPoint == third.LuckPoint + 23,
+            "reselection credits exactly one new-config tick at the deadline");
+        Console.WriteLine("PASS focused native 60-second recovery timer, dungeon suspension, town return, PVF play-time luck award and reselection");
+    }
+
+    internal static async Task RunNpcCashPurchase(NativePvfArchive archive, string directory,
+        IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
+    {
+        Directory.CreateDirectory(directory);
+        var catalog = NativeItemCatalog.For(archive);
+        var product = catalog.Get(1056);
+        string path = Path.Combine(directory, "cash-npc-shop.pvf");
+        NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]>
+        {
+            [product.Resource] = NativePvfFixture.SetIntegerTags(archive, product.Resource,
+                new Dictionary<string, int> { ["[cash]"] = 23 })
+        });
+        using var changed = new NativePvfArchive(path);
+        string database = Path.Combine(directory, "native85.db");
+        var accountStore = new LocalStore(database);
+        var template = templates[0];
+        var account = accountStore.Login("wire-npc-cash", 20, 1);
+        Check(accountStore.Create(account, "WireNpcCash"u8.ToArray(), template) == 0,
+            "create the isolated account for encrypted NPC CERA purchase");
+        var character = accountStore.Characters(account.Id).Single();
+        var credited = new NativeCeraWallet(70, 11, 15);
+        accountStore.CreditCeraWallet(account.Id, credited, "wire-npc-cash", "test-credit");
+        var starting = accountStore.LoadCharacter(account.Id, character.Id, template, changed).State
+            with { Money = 100_000, WinPoints = 100_000 };
+        using (var db = new SqliteConnection($"Data Source={database}"))
+        {
+            db.Open(); using var update = db.CreateCommand();
+            update.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$character";
+            update.Parameters.AddWithValue("$document", JsonSerializer.Serialize(starting));
+            update.Parameters.AddWithValue("$character", character.Id);
+            Check(update.ExecuteNonQuery() == 1, "seed the isolated online buyer's gold balance");
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var log = new StringWriter();
+        await using var host = new ServerHost(changed, directory, log,
+            snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
+        await using var client = await Client.Connect(host, channel, timeout.Token);
+        await client.Login(account.Login);
+        await client.Select();
+        using var request = new PacketWriter();
+        request.U32(checked((uint)product.Id)); request.U32(2); request.U32(7);
+        byte[] frame = client.Encode(21, request.ToArray());
+        await client.Write(frame);
+        var result = await client.ReadUntil(1, 21);
+        var inventory = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST);
+        var updatedWallet = accountStore.GetCeraWallet(account.Id);
+        var updatedState = accountStore.LoadCharacter(account.Id, character.Id, template, changed).State;
+        Check(result.Body[0] == 1 && BinaryPrimitives.ReadInt32LittleEndian(result.Body.AsSpan(13)) == 24
+            && updatedWallet == (credited with { Cera = 24 })
+            && updatedState.Items.Where(item => item.ItemId == product.Id).Sum(item => item.Count) == 2
+            && inventory.Body.Length > 0,
+            "encrypted CMD21 debits the PVF account-CERA price, returns its remaining balance and publishes the committed item list");
+        await client.Write(frame);
+        var replay = await client.ReadUntil(1, 21);
+        Check(replay.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 17 })
+            && accountStore.GetCeraWallet(account.Id) == updatedWallet
+            && accountStore.LoadCharacter(account.Id, character.Id, template, changed).State.Items
+                .Where(item => item.ItemId == product.Id).Sum(item => item.Count) == 2,
+            "replaying the committed NPC purchase preserves wallet and inventory");
+        using var auditDb = new SqliteConnection($"Data Source={database}");
+        auditDb.Open(); using var audit = auditDb.CreateCommand();
+        audit.CommandText = "SELECT cera_delta FROM native_cera_ledger WHERE account_id=$account AND reason='npc-shop-buy'";
+        audit.Parameters.AddWithValue("$account", account.Id);
+        using var entries = audit.ExecuteReader();
+        Check(entries.Read() && entries.GetInt32(0) == -46 && !entries.Read(),
+            "the original purchase and replay leave one corresponding account-wallet ledger debit");
+        Console.WriteLine("PASS encrypted NPC cash shop purchase, CERA ledger, CMD21 balance, inventory and replay");
+    }
+
+    internal static async Task RunLimitedNpcPurchase(NativePvfArchive archive, string directory,
+        CharacterTemplate template, ChannelDefinition channel)
+    {
+        Directory.CreateDirectory(directory);
+        var shops = NativeNpcShopCatalog.For(archive);
+        int product = shops.CraneProduct;
+        var shop = shops.Shops.Values.Single(row => row.Items.Contains(product));
+        string shopFile = "itemshop/" + NativeCharacterInitialData.Index(archive, "itemshop/itemshop.lst")[shop.Id]
+            .Replace('\\', '/');
+        var tag = NativePvfFixture.AppendTableString(archive, "[sell limit item]");
+        string pvf = Path.Combine(directory, "limited-shop.pvf");
+        NativePvfFixture.Write(archive, pvf, new Dictionary<string, byte[]>
+        {
+            ["stringtable.bin"] = tag.Table,
+            [shopFile] = NativePvfFixture.AppendIntegerSection(archive.Read(shopFile), tag.Index, product)
+        });
+        using var resources = new NativePvfArchive(pvf);
+        string database = Path.Combine(directory, "native85.db");
+        var store = new LocalStore(database);
+        var account = store.Login("limited-wire", 20, 1);
+        Check(store.Create(account, "LimitedBuyer"u8.ToArray(), template) == 0, "create limited-shop TCP buyer");
+        var buyer = store.Characters(account.Id).Single();
+        var state = store.LoadCharacter(account.Id, buyer.Id, template, resources).State;
+        var shopRules = NativeNpcShopCatalog.For(resources);
+        var materials = Enumerable.Range(0, 50).Select(seed => shopRules.CranePrice(seed))
+            .GroupBy(price => price.Id).Select(group => (group.Key, group.Max(price => price.Count))).ToArray();
+        state = LocalStore.InsertNativeItems(state, materials, NativeItemCatalog.For(resources)).State;
+        using (var db = new SqliteConnection($"Data Source={database}"))
+        {
+            db.Open();
+            using var setup = db.CreateCommand();
+            setup.CommandText = """
+                INSERT INTO limit_npc_item VALUES($product,1,0);
+                UPDATE character_world_state SET document=$state WHERE character_id=$buyer;
+                """;
+            setup.Parameters.AddWithValue("$product", product);
+            setup.Parameters.AddWithValue("$state", JsonSerializer.Serialize(state));
+            setup.Parameters.AddWithValue("$buyer", buyer.Id);
+            setup.ExecuteNonQuery();
+        }
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var log = new StringWriter();
+        await using var host = new ServerHost(resources, directory, log);
+        await using var client = await Client.Connect(host, channel, timeout.Token);
+        await client.Login(account.Login);
+        await client.Select();
+        var initial = new PacketReader((await client.ReadUntil(0, 403)).Body);
+        Check(initial.I32() == 1 && initial.I32() == product && initial.U32() == 1,
+            "selection publishes the one available limited item");
+        var price = shopRules.CranePrice((await client.ReadUntil(0, 423)).Body[0]);
+        using var fields = new PacketWriter();
+        fields.I32(product);
+        fields.I32(shop.Id);
+        byte[] frame = client.Encode(462, fields.ToArray());
+        await client.Write(frame);
+        byte[] result = (await client.ReadUntil(1, 462)).Body;
+        Check(result[0] == 1 && result[1] == 0 && BinaryPrimitives.ReadInt32LittleEndian(result.AsSpan(4)) == product,
+            "the native limited purchase reply identifies the delivered item and bag destination");
+        var update = new PacketReader((await client.ReadUntil(0, 401)).Body);
+        Check(update.I32() == product && update.U32() == 0, "the buyer receives the depleted realm stock");
+        await client.Write(frame);
+        var replay = await client.ReadUntil(1, 462);
+        var committed = store.LoadCharacter(account.Id, buyer.Id, template, resources).State;
+        int Quantity(WorldState world, int item) => world.Items.Where(value => value.ItemId == item).Sum(value => value.Count);
+        Check(replay.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 17 })
+            && Quantity(committed, product) == Quantity(state, product) + 1
+            && Quantity(committed, price.Id) == Quantity(state, price.Id) - price.Count,
+            "replayed CMD462 preserves committed stock, delivery and exactly one material debit");
+        Console.WriteLine("PASS encrypted CMD462 purchase and replay, selection NOTI403/423, matching PVF price and NOTI401 sold out");
     }
 
     private static async Task VerifyReadFailureCleanup()
@@ -167,10 +496,16 @@ internal static class NativeNetworkRecoverySelfTest
         internal Task Send(ushort command, byte[] fields) => Write(Encode(command, fields));
         internal async Task Login(string login)
         {
+            var reply = await LoginWithScriptVersion(login, 20080418);
+            Check(reply.Body[0] == 1, "actual local login for recovery client");
+        }
+        internal async Task<NativePacket> LoginWithScriptVersion(string login, uint scriptVersion)
+        {
             using var body = new PacketWriter(); body.U32(0);
             body.Ascii($"1?127.0.0.1?7001?{login}?0?1?0?0?20?1?0?0?0?0?0?47316030");
-            body.Ascii(""); body.Ascii(""); body.Byte(0); body.U32(8); body.Zeros(8); body.U32(20080418); body.U32(0); body.Byte(1); body.U32(0); body.Byte(0);
-            await Send(1, body.ToArray()); Check((await ReadUntil(1, 1)).Body[0] == 1, "actual local login for recovery client");
+            body.Ascii(""); body.Ascii(""); body.Byte(0); body.U32(8); body.Zeros(8); body.U32(scriptVersion); body.U32(0); body.Byte(1); body.U32(0); body.Byte(0);
+            await Send(1, body.ToArray());
+            return await ReadUntil(1, 1);
         }
         internal async Task Select()
         {
@@ -190,7 +525,7 @@ internal static class NativeNetworkRecoverySelfTest
                 Check(GameWire.Crc(encrypted) == BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(7)), "actual recovery server frame CRC");
                 byte packetClass = header[0]; ushort code = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(1));
                 byte[] body = packetClass == 0 && code == 1 ? encrypted : _crypto.Transform(code, encrypted, true);
-                if (packetClass == 0 && code is 2 or 9 or 87)
+                if (code is 2 or 9 or 87)
                 {
                     using var input = new MemoryStream(body); using var zlib = new ZLibStream(input, CompressionMode.Decompress);
                     using var output = new MemoryStream(); zlib.CopyTo(output); body = output.ToArray();

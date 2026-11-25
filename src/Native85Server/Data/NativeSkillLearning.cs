@@ -22,8 +22,7 @@ internal sealed class NativeSkillLearning
 
     internal static NativeSkillLearning Parse(Func<string, ScriptToken[]> row, IReadOnlyList<ScriptToken> tokens, bool special, string resource)
     {
-        int[] Ints(string tag) => row(tag).Select(token => token.Type == 2 ? token.Integer
-            : throw new InvalidDataException($"技能整数表类型错误：{resource} {tag}")).ToArray();
+        int[] Ints(string tag) => row(tag).Select(token => token.ScanInt(tag)).ToArray();
         int Scalar(string tag, int fallback)
         {
             int[] values = Ints(tag);
@@ -61,8 +60,8 @@ internal sealed class NativeSkillLearning
             {
                 if (tokens[at].Type == 5 && tokens[at].Text == "[/fixed level skill]") { closed = true; break; }
                 if (tokens[at].Type != 5 || tokens[at].Text is not ("[interval level]" or "[add level per interval]" or "[is apply contract skillmaster]")
-                    || at + 1 >= tokens.Count || tokens[at + 1].Type != 2
-                    || !fields.TryAdd(tokens[at].Text!, tokens[++at].Integer))
+                    || at + 1 >= tokens.Count
+                    || !fields.TryAdd(tokens[at].Text!, tokens[++at].ScanInt("[fixed level skill]")))
                     throw new InvalidDataException($"技能固定等级规则无效：{resource}");
             }
             if (!closed || fields.Count != 3 || fields["[interval level]"] <= 0 || fields["[add level per interval]"] <= 0

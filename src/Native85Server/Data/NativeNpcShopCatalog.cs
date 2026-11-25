@@ -3,25 +3,62 @@ using System.Runtime.CompilerServices;
 namespace Native85Server.Data;
 
 internal sealed record NativeNpcShopDefinition(int Id, int NpcId, int Type, bool OnlyBuy,
-    bool OneADay, int[] Items)
+    int[] Items, int[] LimitedItems, long RotationStart, int[][] DailyItems)
 {
-    internal bool Sells(int itemId) => !OneADay && Array.BinarySearch(Items, itemId) >= 0;
+    internal bool OneADay => DailyItems.Length != 0;
+    internal int RotationIndex(long now)
+    {
+        long day = (now - RotationStart) / 86400;
+        return day > 0 && day < DailyItems.Length ? (int)day : 0;
+    }
+
+    internal bool Sells(int itemId, long now) =>
+        Array.BinarySearch(OneADay ? DailyItems[RotationIndex(now)] : Items, itemId) >= 0;
+    internal bool Sells(int itemId) => Sells(itemId, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 }
 
 internal sealed class NativeNpcShopCatalog
 {
+    internal const int OneADayEventId = 109;
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeNpcShopCatalog> Catalogs = new();
     internal IReadOnlyDictionary<int, NativeNpcShopDefinition> Shops { get; }
+    internal int CraneProduct { get; }
+    private readonly (int Id, int Count)[] _cranePrices;
+    internal byte CraneIndex(int seed) => unchecked((byte)((uint)seed % (uint)_cranePrices.Length));
+    internal (int Id, int Count) CranePrice(int seed) => _cranePrices[CraneIndex(seed)];
     internal static NativeNpcShopCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
 
     private NativeNpcShopCatalog(NativePvfArchive archive)
     {
         var shops = new Dictionary<int, NativeNpcShopDefinition>();
+        const string cranePath = "etc/craneminigameitem.etc";
+        var crane = archive.Tokens(cranePath);
+        var prices = new List<(int, int)>();
+        for (int i = 0; i < crane.Count; i++)
+        {
+            if (crane[i].Type != 5) continue;
+            if (crane[i].Text == "[material]" && i + 2 < crane.Count)
+                CraneProduct = ReadNumber(crane[i + 1], 0, cranePath);
+            if (crane[i].Text != "[need material]") continue;
+            while (i + 1 < crane.Count && crane[i + 1].Type is 2 or 4)
+            {
+                if (i + 2 >= crane.Count) throw new InvalidDataException(cranePath);
+                int item = ReadNumber(crane[++i], 0, cranePath);
+                int count = ReadNumber(crane[++i], 0, cranePath);
+                prices.Add((item, count));
+            }
+        }
+        if (CraneProduct <= 0 || prices.Count == 0)
+            throw new InvalidDataException($"Missing crane shop material policy in {cranePath}.");
+        _cranePrices = prices.ToArray();
         foreach (var (id, relative) in NativeCharacterInitialData.Index(archive, "itemshop/itemshop.lst"))
         {
             var tokens = archive.Tokens("itemshop/" + relative.Replace('\\', '/'));
-            int npc = -1, type = -1; bool onlyBuy = false, oneADay = false;
-            var items = new SortedSet<int>();
+            int npc = -1, type = -1; bool onlyBuy = false;
+            long rotationStart = 0;
+            var dailyItems = new List<int[]>();
+            int[] items = [];
+            int[] limitedItems = [];
             for (int at = 0; at < tokens.Count;)
             {
                 if (tokens[at].Type != 5) { at++; continue; }
@@ -47,29 +84,48 @@ internal sealed class NativeNpcShopCatalog
                         onlyBuy = ReadOneInt(row, id, tag) != 0;
                         break;
                     case "[sell item]":
-                        items.Clear(); // ImportItemShopScript replaces the list at every section.
-                        foreach (var token in row)
+                        items = ReadItems(row, id, tag);
+                        break;
+                    case "[sell limit item]":
+                        limitedItems = ReadItems(row, id, tag);
+                        break;
+                    case "[one a day start time]":
+                        if (row.Length != 4) throw new InvalidDataException($"NPC 店铺 {id} 的活动日期字段数量无效。");
+                        try
                         {
-                            if (token.Type != 2) break; // native ScanInt stops at the first non-integer row token
-                            if (token.Integer > 0) items.Add(token.Integer);
+                            var localStart = new DateTime(ReadNumber(row[0], id, tag), ReadNumber(row[1], id, tag),
+                                ReadNumber(row[2], id, tag), ReadNumber(row[3], id, tag), 0, 0, DateTimeKind.Unspecified);
+                            rotationStart = new DateTimeOffset(localStart, TimeZoneInfo.Local.GetUtcOffset(localStart)).ToUnixTimeSeconds();
                         }
+                        catch (ArgumentOutOfRangeException error)
+                        { throw new InvalidDataException($"NPC 店铺 {id} 的活动日期无效。", error); }
                         break;
                     case "[one a day item]":
-                        oneADay = true;
+                        dailyItems.Add(ReadItems(row, id, tag));
                         break;
                 }
                 at = end;
             }
             if (npc < 0) throw new InvalidDataException($"原生 NPC 店铺 {id} 缺少 NPC 索引。");
-            shops.Add(id, new(id, npc, type, onlyBuy, oneADay, items.ToArray()));
+            shops.Add(id, new(id, npc, type, onlyBuy, items, limitedItems, rotationStart, dailyItems.ToArray()));
         }
         Shops = shops;
     }
 
+    private static int[] ReadItems(ScriptToken[] row, int id, string tag) =>
+        row.TakeWhile(token => token.Type is 2 or 4).Select(token => ReadNumber(token, id, tag))
+            .Where(value => value > 0).Distinct().Order().ToArray();
+
     private static int ReadOneInt(ScriptToken[] row, int shopId, string tag)
     {
-        if (row.Length != 1 || row[0].Type != 2)
-            throw new InvalidDataException($"NPC 店铺 {shopId} 的 {tag} 记录无效。");
-        return row[0].Integer;
+        if (row.Length != 1) throw new InvalidDataException($"NPC 店铺 {shopId} 的 {tag} 必须有且只有一个数值。");
+        return ReadNumber(row[0], shopId, tag);
     }
+
+    private static int ReadNumber(ScriptToken token, int shopId, string tag) => token.Type switch
+    {
+        2 => token.Integer, // The archive normalizes hexadecimal integers to type 2.
+        4 when (double)token.Float is >= int.MinValue and <= int.MaxValue => (int)token.Float,
+        _ => throw new InvalidDataException($"NPC 店铺 {shopId} 的 {tag} 数值无效。")
+    };
 }

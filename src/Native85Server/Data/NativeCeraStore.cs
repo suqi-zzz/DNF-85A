@@ -8,10 +8,42 @@ namespace Native85Server.Data;
 
 internal sealed record NativeCeraWallet(int Cera = 0, int Mileage = 0, int CeraPoint = 0);
 internal sealed record NativeCeraOutput(int ItemId, int Count);
+internal sealed record NativeCeraCapacity(ushort SpecialType, ushort Capacity)
+{
+    internal static NativeCeraCapacity? Required(int itemId) => itemId switch
+    {
+        // 85A CCeraShop::_CheckBuyingCondition / IsSpecialItem, not goods numbers or prices.
+        50 => new(7, 8),
+        >= 57 and <= 62 => new(7, (ushort)(24 + 16 * (itemId - 57))),
+        2660235 => new(7, 120), 2660236 => new(7, 136),
+        2660296 => new(11, 0), 2660297 => new(11, 8),
+        _ => null
+    };
+    internal ushort Current(WorldState state) => SpecialType == 7 ? state.CargoCapacity : state.InventoryCapacity;
+    internal WorldState Apply(WorldState state) => SpecialType == 7
+        ? state with { CargoCapacity = checked((ushort)(Capacity + 16)) }
+        : state with { InventoryCapacity = checked((ushort)(Capacity + 8)) };
+}
 internal sealed record NativeCeraLineResult(ushort Error, byte Gift, int Group, uint GoodsNo,
-    int Order, int CartCount, NativeCeraOutput[] Outputs);
+    int Order, int CartCount, NativeCeraOutput[] Outputs)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NativeCeraOutput? Bonus { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NativeCeraCapacity? CapacityChange { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public byte? ExpandedCharacterSlots { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? CreatureItemId { get; init; }
+}
 internal sealed record NativeCeraPurchaseResult(LoadedCharacter Loaded, NativeCeraWallet Wallet,
-    NativeCeraLineResult[] Lines, ItemGrant[] Changed, bool Replayed);
+    NativeCeraLineResult[] Lines, ItemGrant[] Changed, bool Replayed)
+{
+    internal bool NewMail { get; init; }
+    internal NativeMailRecipient? GiftDelivery { get; init; }
+    internal ushort RecipientError { get; init; }
+    internal IReadOnlyList<int> CreatureSlots { get; init; } = [];
+}
 internal sealed record NativeCeraAuditAmounts(int Gold = 0, int Coins = 0, int WinPoints = 0,
     int Cera = 0, int Mileage = 0, int CeraPoint = 0);
 internal sealed record NativeCeraCheckoutLine(int Order, uint GoodsNo, int ItemId, int Quantity, ushort Error,
@@ -31,14 +63,39 @@ internal sealed record NativeCeraReceipt(NativeCeraLineResult[] Lines, ItemGrant
 
 internal sealed partial class LocalStore
 {
+    private int? CeraBonusRate { get; }
+
+    private static int? LoadEventParameter(SqliteConnection db, SqliteTransaction migration, int eventType, long? timestamp = null)
+    {
+        using var command = db.CreateCommand();
+        command.Transaction = migration;
+        command.CommandText = """
+            SELECT parameter1, parameter2 FROM dnf_event_log
+            WHERE event_type=$event AND end_time=0 AND server_id IN (0,$realm) AND start_time<=$now
+            ORDER BY start_time,log_id LIMIT 2
+            """;
+        command.Parameters.AddWithValue("$realm", ChannelCatalog.ActiveServerGroup);
+        command.Parameters.AddWithValue("$event", eventType);
+        command.Parameters.AddWithValue("$now", timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        using var rows = command.ExecuteReader();
+        // StartSnapshotRows rejects duplicate active rows and out-of-word parameters.
+        if (!rows.Read() || rows.GetValue(0) is not long first || first is < 0 or > ushort.MaxValue
+            || rows.GetValue(1) is not long second || second is < 0 or > ushort.MaxValue || rows.Read()) return null;
+        return (int)first;
+    }
     private static void InitializeCeraSchema(SqliteConnection db, SqliteTransaction migration)
     {
         using var command = db.CreateCommand();
         command.Transaction = migration;
         command.CommandText = """
+            CREATE TABLE IF NOT EXISTS dnf_event_log(log_id INTEGER PRIMARY KEY,
+              event_type INTEGER NOT NULL, server_id INTEGER NOT NULL, start_time INTEGER NOT NULL,
+              end_time INTEGER NOT NULL, parameter1 INTEGER NOT NULL, parameter2 INTEGER NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS native_cera_wallet(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
               cera INTEGER NOT NULL DEFAULT 0 CHECK(cera>=0), mileage INTEGER NOT NULL DEFAULT 0 CHECK(mileage>=0),
               cera_point INTEGER NOT NULL DEFAULT 0 CHECK(cera_point>=0));
+            CREATE TABLE IF NOT EXISTS native_cera_received_gifts(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+              gift_cnt INTEGER NOT NULL, last_gift_time INTEGER NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS native_cera_ledger(reference TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id),
               cera_delta INTEGER NOT NULL,mileage_delta INTEGER NOT NULL,cera_point_delta INTEGER NOT NULL,
               reason TEXT NOT NULL,created_utc INTEGER NOT NULL);
@@ -69,6 +126,29 @@ internal sealed partial class LocalStore
               ON native_cera_recurring_limit_windows(goods_no,activity_begin_utc);
             """;
         command.ExecuteNonQuery();
+    }
+
+    internal (NativeMailRecipient? Role, byte Count) QueryGiftRecipient(byte[] name, int sender, DateTimeOffset now)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred: false);
+        var role = FindMailRecipient(db, tx, name);
+        if (role == null || role.Character.Id == sender) return (role, 0);
+        using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = "SELECT gift_cnt,last_gift_time FROM native_cera_received_gifts WHERE account_id=$id";
+        cmd.Parameters.AddWithValue("$id", role.Character.AccountId);
+        long count = 0, last = 0;
+        using (var row = cmd.ExecuteReader())
+            if (row.Read()) { count = row.GetInt64(0); last = row.GetInt64(1); }
+        var zone = TimeSpan.FromHours(8);
+        if (count != 0 && DateTimeOffset.FromUnixTimeSeconds(last).ToOffset(zone).Month != now.ToOffset(zone).Month)
+        {
+            cmd.CommandText = "UPDATE native_cera_received_gifts SET gift_cnt=0,last_gift_time=$now WHERE account_id=$id";
+            cmd.Parameters.AddWithValue("$now", now.ToUnixTimeSeconds());
+            RequireCeraWrite(cmd, "gift counter reset");
+            count = 0;
+        }
+        tx.Commit();
+        return (role, unchecked((byte)count));
     }
 
     internal NativeCeraWallet GetCeraWallet(int accountId)
@@ -125,7 +205,8 @@ internal sealed partial class LocalStore
     }
 
     internal NativeCeraPurchaseResult BuyCeraItems(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeCeraBuyRequest request, string reference, DateTimeOffset? now = null, int? resetHour = null)
+        NativePvfArchive archive, NativeCeraBuyRequest request, string reference, DateTimeOffset? now = null,
+        int? resetHour = null)
     {
         ValidateCeraPurchaseInput(accountId, characterId, request, reference);
         if (resetHour is < 0 or > 23) throw new InvalidDataException("Checkout reset hour must be an explicit hour from 0 through 23.");
@@ -163,18 +244,28 @@ internal sealed partial class LocalStore
                     row.Close();
                     if (receipt.Checkout is { } replayCheckout) ValidateCeraPurchaseLedger(db, transaction, replayCheckout);
                     var replayWallet = ReadCeraWallet(db, transaction, accountId);
+                    if (receipt.Lines.Any(line => line.ExpandedCharacterSlots.HasValue))
+                    {
+                        byte current = ReadSlotCounts(db, transaction, accountId).Limit;
+                        for (int i = 0; i < receipt.Lines.Length; i++)
+                            if (receipt.Lines[i].ExpandedCharacterSlots.HasValue)
+                                receipt.Lines[i] = receipt.Lines[i] with { ExpandedCharacterSlots = current };
+                    }
                     transaction.Commit();
                     return new(loaded, replayWallet, receipt.Lines, [], true);
                 }
             var wallet = ReadCeraWallet(db, transaction, accountId); var originalWallet = wallet;
             var catalog = NativeCeraCatalog.For(archive); var items = NativeItemCatalog.For(archive);
-            // Only successful CERA payments contribute. Some lines may fail,
-            // so eligibility must consider any spend from zero to this bound.
-            long maximumCeraSpend = request.BuyType == 0
-                ? Math.Min(wallet.Cera, request.Items.Sum(item =>
-                    (long)Math.Max(0, catalog.Goods.GetValueOrDefault(item.GoodsNo)?.Cera ?? 0)))
-                : 0;
-            bool mayAwardBonus = catalog.MayAwardBonus(maximumCeraSpend);
+            bool newMail = false;
+            NativeMailRecipient? giftRecipient = null;
+            int deliveredGifts = 0;
+            if (request.Gift == 1)
+            {
+                byte recipientError = CheckMailRecipient(db, transaction, characterId, request.Receiver, out giftRecipient);
+                if (recipientError != 0)
+                    return new(loaded, wallet, [], [], false) { RecipientError = recipientError };
+            }
+            var creatureSlots = new HashSet<int>();
             var state = loaded.State; var changes = new Dictionary<int, ItemGrant>();
             var results = new List<NativeCeraLineResult>(); var featured = new HashSet<int>();
             var checkoutLines = new List<NativeCeraCheckoutLine>();
@@ -188,6 +279,10 @@ internal sealed partial class LocalStore
             {
                 var selection = request.Items[index];
                 catalog.Goods.TryGetValue(selection.GoodsNo, out var goods);
+                var expansion = goods?.Group == 2 ? NativeCeraCapacity.Required(goods.ItemId) : null;
+                bool extendCharacterSlots = goods is { Group: 2, ItemId: 2660239 };
+                byte currentSlotLimit = 0;
+                NativeItemDefinition? feed = null;
                 catalog.BuyLimits.TryGetValue(selection.GoodsNo, out var limit);
                 NativeCeraLimitPeriod limitPeriod = default;
                 bool hasLimitSchedule = false, bindLegacyLimit = false;
@@ -211,18 +306,31 @@ internal sealed partial class LocalStore
                 else if (goods.Sticker == 99 || goods.GiftOnly && request.Gift == 0
                     || request.Gift == 1 && goods.GiftDisallowed) error = 8;
                 else if (!goods.StackBuy && duplicates.Contains(goods.GoodsNo) || goods.CartDisallowed && request.Items.Length > 1) error = 1;
-                else if (request.Gift == 1) error = 17; // mail-owner integration must precede charging gifts
+                else if (giftRecipient != null && (goods.Group is not (1 or 2 or 3 or 7 or 9) || expansion != null || extendCharacterSlots))
+                    error = 17;
                 else if (goods.Featured != 0 && featured.Contains(goods.Featured)) error = 20;
                 else if (limit != null
                     && !CeraWithinPurchaseLimit(db, transaction, accountId, characterId, limit, checkoutUtc,
                         resetHour, out limitPeriod, out hasLimitSchedule, out bindLegacyLimit)) error = 113;
                 else if (request.BuyType == 1 && goods.PointDisallowed) error = 5003;
-                else if (selection.Options.Length != 0 || selection.Additional.Length != 0 || mayAwardBonus) error = 17;
+                else if (selection.Options.Length != 0 || selection.Additional.Length != 0) error = 17;
+                else if (extendCharacterSlots)
+                {
+                    currentSlotLimit = ReadSlotCounts(db, transaction, accountId).Limit;
+                    if (!items.Contains(goods.ItemId) || catalog.PremiumItems.Contains(goods.ItemId)) error = 17;
+                    else if (currentSlotLimit > 20) error = 8;
+                }
+                else if (expansion != null)
+                {
+                    if (!items.Contains(goods.ItemId) || catalog.PremiumItems.Contains(goods.ItemId)) error = 17;
+                    else if (expansion.Current(loaded.State) != expansion.Capacity || expansion.Current(state) != expansion.Capacity)
+                        error = 8;
+                }
                 else if (goods.Group == 1 && goods.ItemId == 1)
                 {
-                    if (goods.Count > 100000 - state.Coins) error = 79;
+                    if (giftRecipient == null && goods.Count > 100000 - state.Coins) error = 79;
                 }
-                else if (goods.Group is 2 or 9 or 11)
+                else if (goods.Group is 2 or 3 or 9 or 11 || giftRecipient != null && goods.Group == 7)
                 {
                     if (!items.Contains(goods.ItemId)) error = 17;
                     else
@@ -230,7 +338,21 @@ internal sealed partial class LocalStore
                         try
                         {
                             var definition = items.Get(goods.ItemId);
-                            if (catalog.PremiumItems.Contains(goods.ItemId) || !CanDeliverCeraOrdinary(goods, definition)
+                            if (goods.Group == 3)
+                            {
+                                if (definition.StackableType == "[feed]" && definition.Id != 26
+                                    && goods.Count <= definition.StackLimit
+                                    && (giftRecipient != null || !HasConflictingItemKind(state.Items, definition)))
+                                    feed = definition;
+                                else error = 17;
+                            }
+                            else if (giftRecipient != null)
+                            {
+                                if (catalog.PremiumItems.Contains(goods.ItemId) || goods.Expiry != 0
+                                    || !CanDeliverCeraItem(definition) || goods.Count > definition.StackLimit)
+                                    error = 17;
+                            }
+                            else if (catalog.PremiumItems.Contains(goods.ItemId) || !CanDeliverCeraOrdinary(goods, definition)
                                 || HasConflictingItemKind(state.Items, definition)) error = 17;
                         }
                         catch (Exception errorReadingProduct) when (errorReadingProduct is InvalidDataException or FileNotFoundException)
@@ -254,7 +376,40 @@ internal sealed partial class LocalStore
                     continue;
                 }
                 WorldState delivered;
-                if (goods.Group == 1) delivered = state with { Coins = checked(state.Coins + goods.Count) };
+                if (giftRecipient != null)
+                {
+                    // _processCoinGift carries the paid-coin kind in avatar_select and quantity in add_info.
+                    var gift = goods.Group == 1 ? new WorldItem("mail", 0, 1, goods.Count, 2, true, ushort.MaxValue)
+                        : NativeItemFactory.Standalone.CreateDefault(items.Get(goods.ItemId), goods.Count, 0, goods.Count);
+                    InsertMail(db, transaction, giftRecipient.Character.Id, characterId, loaded.Character.Name,
+                        CashShopMailText(archive, loaded.Character.Name), 0,
+                        gift with { Location = feed == null ? "mail" : "creature" }, checkoutUtc, 0);
+                    deliveredGifts++;
+                    delivered = state;
+                }
+                else if (goods.Group == 1) delivered = state.CreditPaidCoins(goods.Count);
+                else if (extendCharacterSlots)
+                {
+                    using var extend = db.CreateCommand();
+                    extend.Transaction = transaction;
+                    extend.CommandText = "UPDATE accounts SET slot_limit=slot_limit+1 WHERE id=$account AND slot_limit=$limit";
+                    extend.Parameters.AddWithValue("$account", accountId);
+                    extend.Parameters.AddWithValue("$limit", currentSlotLimit);
+                    RequireCeraWrite(extend, "character slot expansion");
+                    delivered = state;
+                }
+                else if (expansion != null) delivered = expansion.Apply(state);
+                else if (feed != null)
+                {
+                    var food = NativeItemFactory.Standalone.CreateDefault(feed, goods.Count, 0);
+                    if (TryInsertCreatureFeed(state, food, feed, out delivered, out int slot)) creatureSlots.Add(slot);
+                    else
+                    {
+                        InsertMail(db, transaction, characterId, characterId, loaded.Character.Name, CashShopMailText(archive),
+                            0, food with { Location = "creature" }, checkoutUtc, 0);
+                        newMail = true;
+                    }
+                }
                 else
                 {
                     if (!TryInsertNativeItems(state, [(goods.ItemId, goods.Count)], items, out var inserted,
@@ -277,11 +432,41 @@ internal sealed partial class LocalStore
                 }
                 if (limit != null)
                     CommitCeraLimit(db, transaction, accountId, characterId, limit, limitPeriod, hasLimitSchedule, bindLegacyLimit);
+                NativeCeraOutput? bonus = null;
+                if (index + 1 == request.Items.Length && CeraBonusRate is int rate)
+                {
+                    // ProcessBuyRequestEx resets used CERA at the start of each cart.
+                    bonus = catalog.DrawBonus(originalWallet.Cera - wallet.Cera, rate, Runtime.NativeLibcRandom.Shared.GetRandInt);
+                    if (bonus != null)
+                    {
+                        state = DeliverCeraBonus(db, transaction, loaded.Character, state, changes, archive, catalog,
+                            bonus, checkoutUtc, out bool mailedBonus);
+                        newMail |= mailedBonus;
+                    }
+                }
                 CompleteLine(0);
+                if (extendCharacterSlots)
+                    results[index] = results[index] with { ExpandedCharacterSlots = checked((byte)(currentSlotLimit + 1)) };
+                if (bonus != null || expansion != null || feed != null)
+                    results[index] = results[index] with { Bonus = bonus, CreatureItemId = giftRecipient == null ? feed?.Id : null,
+                        CapacityChange = expansion == null ? null : expansion with { Capacity = expansion.Current(state) } };
             }
             ValidateWorldState(loaded.Character, state);
             SaveWorldAndItems(db, transaction, characterId, state);
             WriteCeraWallet(db, transaction, accountId, wallet);
+            if (deliveredGifts > 0)
+            {
+                using var gifts = db.CreateCommand();
+                gifts.Transaction = transaction;
+                gifts.CommandText = """
+                    INSERT INTO native_cera_received_gifts(account_id,gift_cnt,last_gift_time) VALUES($owner,$count,$now)
+                    ON CONFLICT(account_id) DO UPDATE SET gift_cnt=gift_cnt+excluded.gift_cnt,last_gift_time=excluded.last_gift_time
+                    """;
+                gifts.Parameters.AddWithValue("$owner", giftRecipient!.Character.AccountId);
+                gifts.Parameters.AddWithValue("$count", deliveredGifts);
+                gifts.Parameters.AddWithValue("$now", checkoutUtc);
+                RequireCeraWrite(gifts, "gift count");
+            }
             AddCeraLedger(db, transaction, accountId, $"purchase:{accountId}:{reference}",
                 new(wallet.Cera - originalWallet.Cera, wallet.Mileage - originalWallet.Mileage,
                     wallet.CeraPoint - originalWallet.CeraPoint), $"character={characterId};pvf={archive.ContentHash};cart={fingerprint}",
@@ -303,7 +488,9 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(committedReceipt));
             command.Parameters.AddWithValue("$now", committedUtc);
             RequireCeraWrite(command, "purchase receipt");
-            transaction.Commit(); return new(loaded with { State = state }, wallet, lines, changed, false);
+            transaction.Commit();
+            return new(loaded with { State = state }, wallet, lines, changed, false)
+            { NewMail = newMail, CreatureSlots = creatureSlots.Order().ToArray(), GiftDelivery = deliveredGifts > 0 ? giftRecipient : null };
         }
     }
 
@@ -359,7 +546,10 @@ internal sealed partial class LocalStore
             var result = receipt.Lines[index];
             if (result == null || result.Order != index + 1 || result.CartCount != receipt.Lines.Length
                 || result.Gift != request.Gift || result.GoodsNo != request.Items[index].GoodsNo
-                || result.Outputs == null || result.Outputs.Length > ushort.MaxValue || result.Outputs.Any(output => output == null))
+                || result.Outputs == null || result.Outputs.Length > ushort.MaxValue || result.Outputs.Any(output => output == null)
+                || result.ExpandedCharacterSlots.HasValue && (result.Error != 0 || result.Group != 2 || result.ExpandedCharacterSlots is 0 or > 21)
+                || result.Bonus is { } bonus && (result.Error != 0 || result.Order != result.CartCount || bonus.ItemId <= 0
+                    || bonus.Count is <= 0 or > ushort.MaxValue))
                 throw new InvalidDataException($"CERA receipt line {index + 1} is corrupt.");
         }
         var checkout = receipt.Checkout;
@@ -419,14 +609,87 @@ internal sealed partial class LocalStore
         }
     }
 
-    private static bool CanDeliverCeraOrdinary(NativeCeraGoods goods, NativeItemDefinition item)
+    private static WorldState DeliverCeraBonus(SqliteConnection db, SqliteTransaction transaction,
+        LocalCharacter character, WorldState state, Dictionary<int, ItemGrant> changes, NativePvfArchive archive,
+        NativeCeraCatalog catalog, NativeCeraOutput bonus, long checkoutUtc, out bool newMail)
+    {
+        newMail = false;
+        if (bonus.ItemId <= 0 || bonus.Count is <= 0 or > ushort.MaxValue)
+            throw new InvalidDataException("商城活动赠品的物品或数量无效。");
+        if (bonus.ItemId == 1)
+        {
+            if (state.Coins > int.MaxValue - bonus.Count) throw new InvalidDataException("活动复活币超出存档范围。");
+            return state.CreditPaidCoins(bonus.Count);
+        }
+        var items = NativeItemCatalog.For(archive);
+        var item = items.Get(bonus.ItemId);
+        bool directStack = item.Stackable && item.StackableType is "[booster]" or "[booster selection]";
+        if (!directStack && (catalog.PremiumItems.Contains(item.Id) || !CanDeliverCeraItem(item)))
+            throw new InvalidDataException($"商城活动赠品 {item.Id} 需要专用发放流程。");
+        if (item.Id is 29147 or 29392 or 29741 or 30038 or 30305)
+            throw new InvalidDataException($"商城活动赠品 {item.Id} 需要强化装备发放流程。");
+
+        int remaining = bonus.Count;
+        byte[]? mailText = null;
+        while (remaining > 0)
+        {
+            int count = Math.Min(remaining, item.StackLimit);
+            if (count <= 0) throw new InvalidDataException($"商城活动赠品 {item.Id} 的堆叠上限无效。");
+            if (TryInsertNativeItems(state, [(item.Id, count)], items, out var inserted, equipAddInfo: bonus.Count))
+            {
+                state = inserted.State;
+                foreach (var change in inserted.Changed)
+                    changes[change.Slot] = change with { Count = change.Count + (changes.GetValueOrDefault(change.Slot)?.Count ?? 0) };
+            }
+            else
+            {
+                mailText ??= directStack ? [] : CashShopMailText(archive);
+                var attachment = NativeItemFactory.Standalone.CreateDefault(item, count, 0, bonus.Count) with { Location = "mail" };
+                InsertMail(db, transaction, character.Id, character.Id, character.Name, mailText, 0, attachment, checkoutUtc, 0);
+                newMail = true;
+            }
+            remaining -= count;
+        }
+        return state;
+    }
+
+    private static byte[] CashShopMailText(NativePvfArchive archive, byte[]? giftSender = null)
+    {
+        if (!NativeCharacterInitialData.Index(archive, "n_string.lst").TryGetValue(4, out var resource))
+            throw new InvalidDataException("PVF 缺少商城邮件文本索引。");
+        ReadOnlySpan<byte> text = archive.Read(resource);
+        ReadOnlySpan<byte> key = giftSender == null ? "game_server_msg_104>"u8 : "game_server_msg_02>"u8;
+        foreach (var range in text.Split((byte)'\n'))
+        {
+            var line = text[range].TrimEnd((byte)'\r');
+            if (line.StartsWith(key))
+            {
+                var message = line[key.Length..];
+                if (giftSender != null)
+                {
+                    int at = message.IndexOf("%s"u8);
+                    if (at < 0 || message[(at + 2)..].IndexOf("%s"u8) >= 0 || message.Length - 2 + giftSender.Length > 255)
+                        throw new InvalidDataException($"PVF {resource} 的商城赠礼正文格式无效。");
+                    return [..message[..at], ..giftSender, ..message[(at + 2)..]];
+                }
+                if (message.Length > 511) throw new InvalidDataException($"PVF {resource} 的商城邮件文本超出协议范围。");
+                return message.ToArray();
+            }
+        }
+        throw new InvalidDataException($"PVF {resource} 缺少商城邮件文本。");
+    }
+
+    private static bool CanDeliverCeraOrdinary(NativeCeraGoods goods, NativeItemDefinition item) =>
+        goods.Group != 9 && goods.Expiry == 0 && (item.Stackable || goods.Count == 1) && CanDeliverCeraItem(item);
+
+    private static bool CanDeliverCeraItem(NativeItemDefinition item)
     {
         // The original IsSpecialItem table below is executable business dispatch,
         // not a product/price override. Those IDs must never be inserted as plain items.
-        if (goods.Group == 9 || goods.Expiry != 0 || item.RandomOption || NativeCeraSpecialIds.Contains(item.Id)
+        if (item.RandomOption || NativeCeraSpecialIds.Contains(item.Id)
             || item.Id is >= 57 and <= 62 || item.InventoryCategory is not (1 or 2 or 3 or 4 or 9 or 10)
             || item.StackableType is "[cera package]" or "[cera booster]" or "[booster]" or "[booster random]"
-                or "[booster selection]" or "[contract]" || !item.Stackable && goods.Count != 1) return false;
+                or "[booster selection]" or "[contract]") return false;
         return true;
     }
 

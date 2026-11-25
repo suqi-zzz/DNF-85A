@@ -78,7 +78,7 @@ internal sealed class NativeInitialQuestCatalog
         if (quest.MinimumLevel != 1 || quest.MaximumLevel != 99) return false;
         if (quest.TriggerType != "[meet npc]") return false;
         if (quest.QuestType != 3 || !quest.Exposed) return false;
-        if (quest.PvpRank > 0 || quest.RequiresExternalEligibility) return false;
+        if (quest.PvpRank > 0 || quest.RequiresExternalEligibility || quest.RequiresExpertJob) return false;
         if (quest.Prerequisites.Length != 0) return false;
         if (quest.Targets.Length == 0) return false;
         if (quest.IsClassAdvance) return false;

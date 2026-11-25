@@ -41,12 +41,16 @@ internal sealed class NativeCharacterSkillGrants
                 else if (tag is "[skill]" or "[awakening skill]")
                 {
                     var values = new List<(byte, int)>(); int cursor = at + 1;
-                    while (cursor < tokens.Count && tokens[cursor].Type == 2)
+                    while (cursor < tokens.Count && tokens[cursor].Type != 5)
                     {
-                        if (cursor + 1 >= tokens.Count || tokens[cursor + 1].Type != 2
-                            || tokens[cursor].Integer is <= 0 or > byte.MaxValue || tokens[cursor + 1].Integer < 0)
+                        if (cursor + 1 >= tokens.Count)
                             throw new InvalidDataException($"{path} 的 {tag} 技能赠送记录无效（token {cursor}）。");
-                        values.Add(((byte)tokens[cursor].Integer, tokens[cursor + 1].Integer)); cursor += 2;
+                        int id = tokens[cursor].ScanInt(tag);
+                        int level = tokens[cursor + 1].ScanInt(tag);
+                        if (id is <= 0 or > byte.MaxValue || level < 0)
+                            throw new InvalidDataException($"{path} 的 {tag} 技能赠送记录无效（token {cursor}）。");
+                        values.Add(((byte)id, level));
+                        cursor += 2;
                     }
                     string closing = tag == "[skill]" ? "[/skill]" : "[/awakening skill]";
                     if (cursor >= tokens.Count || tokens[cursor].Type != 5 || tokens[cursor].Text != closing)
@@ -57,6 +61,26 @@ internal sealed class NativeCharacterSkillGrants
             _grants.Add(job, groups);
             return groups;
         }
+    }
+
+    internal IReadOnlyList<InitialSkill> StartingSkills(byte job, string resource)
+    {
+        var grants = GetGroups(job).GetValueOrDefault((0, 0));
+        if (grants is not { Length: > 0 })
+            throw new InvalidDataException($"{resource} 的职业 {job} 未读取到初始技能。");
+        var catalog = NativeSkillCatalog.For(_archive);
+        var seen = new HashSet<byte>();
+        var result = new List<InitialSkill>(grants.Length);
+        foreach (var (id, level) in grants)
+        {
+            if (level is <= 0 or > byte.MaxValue)
+                throw new InvalidDataException($"{resource} 的 [skill] 技能 {id} 等级 {level} 超出1..255范围。");
+            if (!seen.Add(id))
+                throw new InvalidDataException($"{resource} 的 [skill] 初始技能ID {id} 重复。");
+            var definition = catalog.Get(job, id);
+            result.Add(new InitialSkill(id, (byte)level, definition.Active, definition.Group, definition.Resource));
+        }
+        return result;
     }
 
     internal IReadOnlyDictionary<byte, int> Mandatory(LoadedCharacter loaded)

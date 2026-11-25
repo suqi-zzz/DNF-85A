@@ -9,8 +9,9 @@ internal sealed record NativeGameInput(NativeRawGameFrame? Frame, NativeDungeonP
 
 /// <summary>One outstanding raw TCP read survives timer/publication wakeups.
 /// GameWire decoding and all sends remain on the caller's single event loop.</summary>
-internal sealed class NativeGameInbox(Stream stream, CancellationToken token) : IAsyncDisposable
+internal sealed class NativeGameInbox(Stream stream, CancellationToken token, TimeProvider? timeProvider = null) : IAsyncDisposable
 {
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     private readonly Channel<NativeDungeonPublication> _publications = Channel.CreateUnbounded<NativeDungeonPublication>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
@@ -34,7 +35,7 @@ internal sealed class NativeGameInbox(Stream stream, CancellationToken token) : 
             Task<NativeRawGameFrame> frame = _frame ??= ReadFrame();
             Task<bool> available = _available ??= _publications.Reader.WaitToReadAsync(_stop.Token).AsTask();
             using var delayStop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-            Task delay = Task.Delay(tickDelay ?? Timeout.InfiniteTimeSpan, delayStop.Token);
+            Task delay = Task.Delay(tickDelay ?? Timeout.InfiniteTimeSpan, _timeProvider, delayStop.Token);
             Task winner = await Task.WhenAny(frame, available, delay);
             if (winner == delay) { await delay; return new(null, null); }
             delayStop.Cancel();

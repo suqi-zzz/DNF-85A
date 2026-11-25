@@ -5,10 +5,22 @@ using System.Text.Json;
 namespace Native85Server.Data;
 
 internal sealed record LocalAccount(int Id, string Login, byte Age, byte Sex, byte SlotLimit,
-    long CreatedUtc);
+    long CreatedUtc)
+{
+    internal byte SlotEffectCount { get; init; } = SlotLimit;
+    internal bool RestingUser { get; init; }
+    internal int SchoolId { get; init; }
+}
+internal readonly record struct EquipmentAppearance(int Slot, int ItemId, byte Attributes, bool Amplified = false);
 internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Name, byte Job, byte GrowType, byte Level)
 {
-    internal IReadOnlyList<StartingItem> EquipmentView { get; init; } = [];
+    internal IReadOnlyList<EquipmentAppearance> EquipmentView { get; init; } = [];
+    internal bool NameRestricted { get; init; }
+    internal long MercenaryFinishTime { get; init; }
+    internal bool RosterGrowAvatarVisible { get; init; }
+    internal int BlacklistPoints { get; init; }
+    internal uint BlacklistSince { get; init; }
+    internal NativePvpRecord PvpRecord { get; init; }
     internal int FirstGrowType => unchecked((sbyte)(GrowType << 4)) >> 4;
     internal int SecondGrowType => unchecked((sbyte)(GrowType * 2)) >> 5;
 }
@@ -21,7 +33,13 @@ internal sealed partial class LocalStore
     private readonly string _connection;
     private readonly NativePvfHistory _pvfHistory;
     private readonly object _gate = new();
+    private readonly HashSet<string> _restrictedWords = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _mailWords = new(StringComparer.Ordinal);
     internal NativeMonsterRewardTable MonsterRewards { get; }
+    internal NativeClearRewardEvents ClearRewardEvents { get; }
+    internal bool WeekendFatigueEvent { get; }
+    internal int MaximumFatigueFactor { get; }
+    internal int? SchoolMatchParameter { get; }
     internal LocalStore(string path)
     {
         _pvfHistory = new(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "Pvf", "History"));
@@ -60,6 +78,22 @@ internal sealed partial class LocalStore
             CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE,
               age INTEGER NOT NULL, sex INTEGER NOT NULL, slot_limit INTEGER NOT NULL DEFAULT 18,
               created_utc INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS allow_proxy_user(m_id INTEGER PRIMARY KEY REFERENCES accounts(id));
+            CREATE TABLE IF NOT EXISTS member_login(m_id INTEGER PRIMARY KEY REFERENCES accounts(id), school_id INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE TABLE IF NOT EXISTS login_common(m_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+              inform_notice BLOB NOT NULL CHECK(length(inform_notice)=16)) STRICT;
+            CREATE TABLE IF NOT EXISTS member_punish_info(
+              m_id INTEGER NOT NULL REFERENCES accounts(id), punish_type INTEGER NOT NULL,
+              occ_time INTEGER NOT NULL, punish_value INTEGER NOT NULL,
+              apply_flag INTEGER NOT NULL, start_time INTEGER NOT NULL, end_time INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS member_punish_account ON member_punish_info(m_id);
+            CREATE TABLE IF NOT EXISTS gm_manifest(m_id INTEGER PRIMARY KEY REFERENCES accounts(id), level INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS limit_npc_item(item_index INTEGER PRIMARY KEY CHECK(item_index > 0),
+              max_count INTEGER NOT NULL CHECK(max_count BETWEEN 0 AND 4294967295),
+              sell_count INTEGER NOT NULL CHECK(sell_count BETWEEN 0 AND 4294967295)) STRICT;
+            CREATE TABLE IF NOT EXISTS slang_list(slang TEXT PRIMARY KEY NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS slang_list_name(slang TEXT PRIMARY KEY NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS account_game_etc_options(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
               option BLOB NOT NULL CHECK(length(option)=76));
             CREATE TABLE IF NOT EXISTS account_quick_chat_options(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
@@ -80,8 +114,33 @@ internal sealed partial class LocalStore
               original_slot INTEGER NOT NULL, deleted_utc INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS character_world_state(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               format TEXT NOT NULL, document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS character_pvp_result(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+              result BLOB NOT NULL CHECK(length(result)=132)) STRICT;
+            CREATE TABLE IF NOT EXISTS integrated_match_pvp_score_0828(
+              charac_no INTEGER PRIMARY KEY REFERENCES characters(id),
+              one_on_one_wins INTEGER NOT NULL DEFAULT 0 CHECK(one_on_one_wins BETWEEN 0 AND 4294967295),
+              one_on_one_current_streak INTEGER NOT NULL DEFAULT 0 CHECK(one_on_one_current_streak BETWEEN 0 AND 4294967295),
+              one_on_one_max_streak INTEGER NOT NULL DEFAULT 0 CHECK(one_on_one_max_streak BETWEEN 0 AND 4294967295),
+              one_on_one_perfect_wins INTEGER NOT NULL DEFAULT 0 CHECK(one_on_one_perfect_wins BETWEEN 0 AND 4294967295),
+              leader_battle_wins INTEGER NOT NULL DEFAULT 0 CHECK(leader_battle_wins BETWEEN 0 AND 4294967295),
+              leader_battle_kills INTEGER NOT NULL DEFAULT 0 CHECK(leader_battle_kills BETWEEN 0 AND 4294967295),
+              leader_battle_double_kills INTEGER NOT NULL DEFAULT 0 CHECK(leader_battle_double_kills BETWEEN 0 AND 4294967295),
+              team_battle_wins INTEGER NOT NULL DEFAULT 0 CHECK(team_battle_wins BETWEEN 0 AND 4294967295),
+              team_battle_kills INTEGER NOT NULL DEFAULT 0 CHECK(team_battle_kills BETWEEN 0 AND 4294967295),
+              team_battle_double_kills INTEGER NOT NULL DEFAULT 0 CHECK(team_battle_double_kills BETWEEN 0 AND 4294967295),
+              individual_battle_wins INTEGER NOT NULL DEFAULT 0 CHECK(individual_battle_wins BETWEEN 0 AND 4294967295),
+              individual_battle_kills INTEGER NOT NULL DEFAULT 0 CHECK(individual_battle_kills BETWEEN 0 AND 4294967295),
+              individual_battle_multi_kills INTEGER NOT NULL DEFAULT 0 CHECK(individual_battle_multi_kills BETWEEN 0 AND 4294967295),
+              legacy_accumulated_wins INTEGER NOT NULL DEFAULT 0 CHECK(legacy_accumulated_wins BETWEEN 0 AND 4294967295)) STRICT;
             CREATE TABLE IF NOT EXISTS character_options(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               option BLOB NOT NULL CHECK(length(option)=512));
+            CREATE TABLE IF NOT EXISTS character_inform_notice(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+              flags BLOB NOT NULL CHECK(length(flags)=16)) STRICT;
+            CREATE TABLE IF NOT EXISTS charac_link_bonus(charac_no INTEGER PRIMARY KEY REFERENCES characters(id),
+              mercenary_start_time INTEGER NOT NULL DEFAULT 0, mercenary_finish_time INTEGER NOT NULL DEFAULT 0,
+              mercenary_area INTEGER NOT NULL DEFAULT -1, mercenary_period INTEGER NOT NULL DEFAULT -1) STRICT;
+            CREATE TABLE IF NOT EXISTS character_view_options(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+              grow_avatar_visible INTEGER NOT NULL CHECK(grow_avatar_visible IN (0,1)));
             CREATE TABLE IF NOT EXISTS character_tutorial_rewards(character_id INTEGER NOT NULL REFERENCES characters(id),
               flag INTEGER NOT NULL, granted_utc INTEGER NOT NULL, PRIMARY KEY(character_id,flag));
             CREATE TABLE IF NOT EXISTS native_dungeon_rounds(run_id TEXT PRIMARY KEY, dungeon_id INTEGER NOT NULL,
@@ -97,7 +156,25 @@ internal sealed partial class LocalStore
             """;
         command.ExecuteNonQuery();
         CreateMailSchema(db, migration);
+        CreateAuctionSchema(db, migration);
+        command.CommandText = "SELECT CAST(slang AS BLOB),1 FROM slang_list UNION ALL SELECT CAST(slang AS BLOB),0 FROM slang_list_name";
+        using (var words = command.ExecuteReader())
+            while (words.Read())
+            {
+                var bytes = (byte[])words.GetValue(0);
+                if (bytes.Length is 0 or > 50 || bytes.Contains((byte)0)) continue;
+                string word = Encoding.Latin1.GetString(bytes);
+                if (bytes.Length <= 18) _restrictedWords.Add(word);
+                if (words.GetBoolean(1)) _mailWords.Add(word);
+            }
         InitializeCeraSchema(db, migration);
+        var ceraParameter = LoadEventParameter(db, migration, 17);
+        CeraBonusRate = ceraParameter is > 1000 ? 0 : ceraParameter;
+        ClearRewardEvents = new(LoadEventParameter(db, migration, 16).HasValue,
+            LoadEventParameter(db, migration, 19).HasValue, LoadEventParameter(db, migration, 3) ?? 0);
+        WeekendFatigueEvent = LoadEventParameter(db, migration, 87).HasValue;
+        SchoolMatchParameter = LoadEventParameter(db, migration, 9);
+        MaximumFatigueFactor = LoadEventParameter(db, migration, 2) ?? 100;
         NativeMonsterRewardTable.CreateLocalTable(db, migration, seedA21Values: !hasMonsterRewardTable);
         MonsterRewards = NativeMonsterRewardTable.LoadSqlite(db, migration);
         command.CommandText = "SELECT server_group,group_name FROM native_realm WHERE id=1";
@@ -128,11 +205,34 @@ internal sealed partial class LocalStore
             command.ExecuteNonQuery();
             command.Parameters.Clear();
         }
+        if (!accountColumns.Contains("slot_effect_count"))
+        {
+            command.CommandText = """
+                ALTER TABLE accounts ADD COLUMN slot_effect_count INTEGER NOT NULL DEFAULT 18;
+                UPDATE accounts SET slot_effect_count=slot_limit;
+                """;
+            command.ExecuteNonQuery();
+        }
         command.CommandText = "SELECT baseline FROM native_metadata WHERE id=1";
         if (!Equals(command.ExecuteScalar(), "native85-local-v1")) throw new InvalidDataException("不是独立 85A 本地数据库。");
         migration.Commit();
     }
     private SqliteConnection Open() { var db = new SqliteConnection(_connection); db.Open(); return db; }
+    internal int? GameMasterLevel(int accountId)
+    {
+        using var db = Open(); using var command = db.CreateCommand();
+        command.CommandText = "SELECT level FROM gm_manifest WHERE m_id=$id";
+        command.Parameters.AddWithValue("$id", accountId);
+        return command.ExecuteScalar() is long level && level is >= int.MinValue and <= int.MaxValue
+            ? (int)level : null;
+    }
+    internal bool AllowsProxy(int accountId)
+    {
+        using var db = Open(); using var command = db.CreateCommand();
+        command.CommandText = "SELECT 1 FROM allow_proxy_user WHERE m_id=$id";
+        command.Parameters.AddWithValue("$id", accountId);
+        return command.ExecuteScalar() != null;
+    }
     internal LocalAccount Login(string login, byte age, byte sex)
     {
         lock (_gate)
@@ -147,26 +247,94 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$login", login); command.Parameters.AddWithValue("$age", age); command.Parameters.AddWithValue("$sex", sex);
             command.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             command.ExecuteNonQuery();
-            command.CommandText = "SELECT id,login,age,sex,slot_limit,created_utc FROM accounts WHERE login=$login";
+            // DB_Login::GetPunishUserInfo examines up to 50 applied rows; type 10
+            // stays in force until its apply flag is cleared, including past its end time.
+            command.CommandText = """
+                SELECT a.id,a.login,a.age,a.sex,a.slot_limit,a.created_utc,a.slot_effect_count,
+                       EXISTS(SELECT 1 FROM (
+                           SELECT p.punish_type FROM member_punish_info p
+                           WHERE p.m_id=a.id AND p.apply_flag>=1 ORDER BY p.rowid LIMIT 50
+                       ) WHERE punish_type=10),COALESCE((SELECT school_id FROM member_login WHERE m_id=a.id),0)
+                FROM accounts a WHERE a.login=$login
+                """;
             using var reader = command.ExecuteReader();
             if (!reader.Read()) throw new InvalidDataException("本地账号绑定失败。");
             if (reader.GetValue(5) is not long created || created <= 0)
                 throw new InvalidDataException("本地账号缺少合法注册时间。");
-            return new LocalAccount(reader.GetInt32(0), reader.GetString(1), reader.GetByte(2), reader.GetByte(3), reader.GetByte(4), created);
+            return new LocalAccount(reader.GetInt32(0), reader.GetString(1), reader.GetByte(2), reader.GetByte(3), reader.GetByte(4), created)
+                { SlotEffectCount = reader.GetByte(6), RestingUser = reader.GetBoolean(7), SchoolId = reader.GetInt32(8) };
         }
+    }
+    private static (byte Limit, byte Effect) ReadSlotCounts(SqliteConnection db, SqliteTransaction tx, int accountId)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT slot_limit,slot_effect_count FROM accounts WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", accountId);
+        using var row = cmd.ExecuteReader();
+        if (!row.Read()) throw new InvalidDataException("缺少角色槽位所属账号。");
+        return (row.GetByte(0), row.GetByte(1));
+    }
+    internal (LocalAccount Account, IReadOnlyList<LocalCharacter> Roles) LobbyRoster(LocalAccount account)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred: true);
+        var slots = ReadSlotCounts(db, tx, account.Id);
+        var roles = Characters(db, tx, account.Id);
+        tx.Commit();
+        return (account with { SlotLimit = slots.Limit, SlotEffectCount = slots.Effect }, roles);
+    }
+    internal byte[] ConfirmSlotExpansion(int accountId)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred: false);
+        var slots = ReadSlotCounts(db, tx, accountId);
+        if (slots.Effect >= slots.Limit) return [0, 18];
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE accounts SET slot_effect_count=slot_limit WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", accountId);
+        if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("角色槽位确认写入失败。");
+        tx.Commit();
+        return [1, slots.Limit, slots.Limit];
     }
     internal IReadOnlyList<LocalCharacter> Characters(int accountId)
     {
-        using var db = Open(); using var command = db.CreateCommand();
+        using var db = Open();
+        return Characters(db, null, accountId);
+    }
+    internal CharacterManageInfo CharacterManage(int accountId, NativeCharacterManageRules rules)
+    {
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT level FROM characters WHERE account_id=$id AND slot>=0";
+        command.Parameters.AddWithValue("$id", accountId);
+        using var reader = command.ExecuteReader();
+        var levels = new List<byte>();
+        while (reader.Read()) levels.Add(reader.GetByte(0));
+        return rules.Calculate(levels);
+    }
+    private List<LocalCharacter> Characters(SqliteConnection db, SqliteTransaction? transaction, int accountId)
+    {
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
-            SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,i.slot,i.item_id
-            FROM characters c LEFT JOIN character_items i
-              ON i.character_id=c.id AND i.location='equipment' AND i.slot BETWEEN 0 AND 12
-            WHERE c.account_id=$id AND c.slot>=0 ORDER BY c.slot,i.slot
+            SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,
+                   COALESCE(i.slot,e.value->>'Slot') AS equip_slot,COALESCE(i.item_id,e.value->>'ItemId'),
+                   COALESCE(v.grow_avatar_visible,0),COALESCE(m.mercenary_finish_time,0),COALESCE(e.value->>'Attributes',0),
+                   COALESCE(e.value->>'AmplifyType',0)<>0
+            FROM characters c
+            LEFT JOIN character_world_state w ON w.character_id=c.id AND w.format='native85-world-v1'
+              AND typeof(w.document)='text' AND json_valid(w.document)
+            LEFT JOIN character_items i ON w.character_id IS NULL AND i.character_id=c.id
+              AND i.location='equipment' AND i.slot BETWEEN 0 AND 12
+            LEFT JOIN json_each(w.document,'$.Items') e ON CASE WHEN e.type='object' THEN e.value->>'Location' END='equipment'
+              AND e.value->>'Slot' BETWEEN 0 AND 12
+            LEFT JOIN character_view_options v ON v.character_id=c.id
+            LEFT JOIN charac_link_bonus m ON m.charac_no=c.id
+            WHERE c.account_id=$id AND c.slot>=0 ORDER BY c.slot,equip_slot
             """;
         command.Parameters.AddWithValue("$id", accountId);
         var result = new List<LocalCharacter>();
-        List<StartingItem>? appearance = null;
+        List<EquipmentAppearance>? appearance = null;
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
@@ -174,12 +342,51 @@ internal sealed partial class LocalStore
             if (appearance == null || result[^1].Id != characterId)
             {
                 appearance = [];
+                var name = (byte[])reader[3];
                 result.Add(new LocalCharacter(characterId, reader.GetInt32(1), reader.GetInt32(2),
-                    (byte[])reader[3], reader.GetByte(4), reader.GetByte(5), reader.GetByte(6)) { EquipmentView = appearance });
+                    name, reader.GetByte(4), reader.GetByte(5), reader.GetByte(6))
+                    { EquipmentView = appearance, NameRestricted = HasRestrictedWord(name), RosterGrowAvatarVisible = reader.GetBoolean(9),
+                        MercenaryFinishTime = reader.GetInt64(10) });
             }
-            if (!reader.IsDBNull(7)) appearance.Add(new StartingItem("equipment", reader.GetInt32(7), reader.GetInt32(8)));
+            if (!reader.IsDBNull(7)) appearance.Add(new(reader.GetInt32(7), reader.GetInt32(8), reader.GetByte(11), reader.GetBoolean(12)));
         }
         return result;
+    }
+    internal IReadOnlyList<LocalCharacter>? MoveRosterSlot(int accountId, IReadOnlyList<LocalCharacter> displayed, uint from, uint to)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction(deferred: false);
+            var current = Characters(db, tx, accountId);
+            if (!current.Select(c => c.Id).SequenceEqual(displayed.Select(c => c.Id))) return null;
+            if (from >= current.Count || to >= current.Count || from == to) return current;
+            var slots = current.Select(c => c.Slot).ToArray();
+            var moved = current[(int)from];
+            current.RemoveAt((int)from);
+            current.Insert((int)to, moved);
+            using var update = db.CreateCommand();
+            update.Transaction = tx;
+            update.CommandText = "UPDATE characters SET slot=$dest WHERE id=$id AND account_id=$account AND slot=$source";
+            update.Parameters.AddWithValue("$account", accountId);
+            var id = update.Parameters.Add("$id", SqliteType.Integer);
+            var source = update.Parameters.Add("$source", SqliteType.Integer);
+            var dest = update.Parameters.Add("$dest", SqliteType.Integer);
+            void Move(int characterId, int oldSlot, int newSlot)
+            {
+                id.Value = characterId; source.Value = oldSlot; dest.Value = newSlot;
+                if (update.ExecuteNonQuery() != 1) throw new InvalidDataException("角色排序写入失败。");
+            }
+            // One free slot lets the shift preserve UNIQUE(account_id,slot) at every step.
+            int spare = checked(slots[^1] + 1);
+            Move(moved.Id, moved.Slot, spare);
+            int step = from < to ? 1 : -1;
+            for (int i = (int)from; i != (int)to; i += step)
+                Move(current[i].Id, current[i].Slot, slots[i]);
+            Move(moved.Id, spare, slots[(int)to]);
+            var ordered = Characters(db, tx, accountId);
+            tx.Commit();
+            return ordered;
+        }
     }
     internal TutorialFlagUpdate SetTutorialFlag(int accountId, int characterId, uint flag,
         NativeTutorialRewards? rewards = null, byte reward = 0, bool recoverReward = false)
@@ -280,6 +487,7 @@ internal sealed partial class LocalStore
     }
     internal byte Create(LocalAccount account, byte[] name, CharacterTemplate template)
     {
+        if (HasRestrictedWord(name)) return 159;
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand();
@@ -290,7 +498,7 @@ internal sealed partial class LocalStore
             command.CommandText = "SELECT slot FROM characters WHERE account_id=$account AND slot>=0";
             command.Parameters.AddWithValue("$account", account.Id);
             var used = new HashSet<int>(); using (var rows = command.ExecuteReader()) while (rows.Read()) used.Add(rows.GetInt32(0));
-            int slot = Enumerable.Range(0, account.SlotLimit).FirstOrDefault(x => !used.Contains(x), -1);
+            int slot = Enumerable.Range(0, ReadSlotCounts(db, transaction, account.Id).Limit).FirstOrDefault(x => !used.Contains(x), -1);
             if (slot < 0) return 4;
             command.CommandText = """
                 INSERT INTO characters(account_id,slot,name,job,grow_type,level,start_town,initial_stats,created_utc)
@@ -299,7 +507,8 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$slot", slot); command.Parameters.AddWithValue("$job", template.Job);
             command.Parameters.AddWithValue("$town", template.StartTown);
             command.Parameters.AddWithValue("$stats", JsonSerializer.Serialize(template.InitialStats));
-            command.Parameters.AddWithValue("$time", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            command.Parameters.AddWithValue("$time", created);
             if (command.ExecuteScalar() is not long characterId || characterId is <= 0 or > int.MaxValue) return 19;
             command.CommandText = "INSERT INTO character_items(character_id,location,slot,item_id,count) VALUES($character,$location,$itemslot,$item,1)";
             command.Parameters.Clear(); command.Parameters.AddWithValue("$character", characterId);
@@ -311,8 +520,24 @@ internal sealed partial class LocalStore
                 location.Value = item.Location; itemSlot.Value = item.Slot; itemId.Value = item.ItemId;
                 if (command.ExecuteNonQuery() != 1) return 19;
             }
+            var state = InitialWorld(template, template.Town, created, template.StartingItems.ToArray()) with { InventoryRevision = 1 };
+            ValidateWorldState(state, account.Id);
+            if (!InsertWorldDocument(db, transaction, checked((int)characterId), state)) return 19;
             transaction.Commit(); return 0;
         }
+    }
+    // Latin1 provides a lossless one-byte key. Match each native UTF-8 byte substring
+    // exactly, even for an existing role whose original wire bytes cannot be decoded.
+    private bool HasRestrictedWord(byte[] name) => HasRestrictedWord(name, _restrictedWords);
+    private static bool HasRestrictedWord(byte[] bytes, HashSet<string> words)
+    {
+        if (words.Count == 0) return false;
+        var text = Encoding.Latin1.GetString(bytes);
+        var lookup = words.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (int start = 0; start < text.Length; start++)
+            for (int length = 1; length <= Math.Min(50, text.Length - start); length++)
+                if (lookup.Contains(text.AsSpan(start, length))) return true;
+        return false;
     }
     internal byte Delete(int accountId, int characterId, byte[] name, DateTimeOffset now)
     {
@@ -340,19 +565,9 @@ internal sealed partial class LocalStore
             if (command.ExecuteNonQuery() != 1) return 2;
             command.CommandText = "UPDATE characters SET slot=-id WHERE id=$id AND account_id=$account AND slot>=0";
             if (command.ExecuteNonQuery() != 1) return 21;
+            command.CommandText = "DELETE FROM charac_black_list WHERE charac_no=$id; DELETE FROM charac_black_info WHERE charac_no=$id";
+            command.ExecuteNonQuery();
             transaction.Commit(); return 0;
         }
-    }
-    internal static bool ValidName(byte[] name)
-    {
-        if (name.Length is < 4 or > 18 || name.Any(b => b < 32)) return false;
-        try
-        {
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            var encoding = Encoding.GetEncoding(950, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
-            string text = encoding.GetString(name);
-            return text.All(c => char.IsLetterOrDigit(c) || c is '_' or '-') && encoding.GetBytes(text).AsSpan().SequenceEqual(name);
-        }
-        catch (ArgumentException) { return false; }
     }
 }

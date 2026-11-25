@@ -6,6 +6,13 @@ namespace Native85Server.Protocol;
 
 internal static class LobbyPackets
 {
+    internal static (uint From, uint To) ReadRosterMove(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var move = (reader.U32(), reader.U32());
+        reader.EndWithCipherTail();
+        return move;
+    }
     internal static (byte Slot, byte[] Name) ReadDelete(byte[] body)
     {
         // DisPatcher_DeleteCharac::read: u8 list index + u32 byte length + name.
@@ -22,7 +29,7 @@ internal static class LobbyPackets
     // character, inventory and ETC signals have completed.  The 140828
     // client reads the complete 170-byte record in sub_55E2F0; sending only
     // [1] leaves its global packet cursor pointed at the next notification.
-    internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid)
+    internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid, int cera)
     {
         var state = loaded.State;
         using var writer = new PacketWriter();
@@ -35,7 +42,7 @@ internal static class LobbyPackets
         writer.U16(state.MaximumFatigue); // total maximum fatigue
         writer.U16(state.UsedFatigue);
         writer.Byte(0); // premium row count
-        writer.I32(0); // cera
+        writer.I32(cera);
         for (int index = 0; index < 20; index++)
         {
             var quest = state.ActiveQuests.SingleOrDefault(quest => quest.Slot == index);
@@ -93,7 +100,8 @@ internal static class LobbyPackets
         return unchecked((uint)(30 * (taiwan.Month - 1) + 365 * (taiwan.Year - 1900) + taiwan.Day));
     }
 
-    internal static byte[] Hello(ChannelDefinition channel, DateTimeOffset utcNow, uint equipmentSeed)
+    internal static byte[] Hello(ChannelDefinition channel, DateTimeOffset utcNow, uint equipmentSeed,
+        IReadOnlyList<System.Net.IPEndPoint>? stun = null)
     {
         using var writer = new PacketWriter();
         writer.Bytes(GameWire.KeyMaterial); writer.Ascii($"ch.{channel.ChannelId}");
@@ -101,13 +109,14 @@ internal static class LobbyPackets
         writer.I32(RandomNumberGenerator.GetInt32(int.MaxValue));
         writer.Byte((byte)channel.ServerGroup); writer.Byte((byte)channel.ChannelId); writer.Byte(0);
         writer.I32((int)utcNow.ToUnixTimeSeconds());
-        writer.I32(0); // no external SK address list for the local endpoint
-        writer.I32(0); writer.I32(0); // client reads both SK ports even with count 0
+        writer.I32(stun?.Count ?? 0);
+        if (stun != null) foreach (var endpoint in stun) writer.Ascii(endpoint.Address.ToString());
+        writer.I32(stun?[0].Port ?? 0); writer.I32(stun?[1].Port ?? 0);
         writer.I32((int)CommandType.ENUM_CMDPACKET_END);
         writer.I32((int)NotificationType.ENUM_NOTIPACKET_END);
         return writer.ToArray();
     }
-    internal static byte[] Login(LocalAccount account, ChannelDefinition channel)
+    internal static byte[] Login(LocalAccount account, ChannelDefinition channel, bool isGameMaster = false, byte pvpUpgradeRevision = 0)
     {
         using var writer = new PacketWriter(); writer.Byte(1);
         // Original login_user_id/get_acc_name is NumberToString(auth UID).
@@ -120,37 +129,81 @@ internal static class LobbyPackets
         // exemption. Other realms use their real Garena authentication data.
         writer.Byte(channel.ServerGroup == ChannelCatalog.ActiveServerGroup ? (byte)1 : (byte)0);
         writer.Byte(account.Age); writer.Byte(0); writer.Byte((byte)channel.Environment);
-        writer.Byte(0); writer.Byte(0); writer.I32(account.Id);
+        writer.Byte(pvpUpgradeRevision); writer.Byte(0); writer.I32(account.Id);
         writer.Ascii("127.0.0.1"); // current consumer uses variable DSTR, not fixed storage
         writer.I32(0); writer.I32(0); // no party relay configured for this lobby milestone
-        writer.Byte(account.Sex); writer.Zeros(6);
-        writer.Zeros(4); writer.U16(0);
+        writer.Byte(account.Sex); writer.Zeros(5); writer.Byte(account.RestingUser ? (byte)1 : (byte)0);
+        writer.Zeros(3); writer.Byte(isGameMaster ? (byte)1 : (byte)0); writer.U16(0);
         return writer.ToArray();
     }
-    internal static byte[] Roster(LocalAccount account, IReadOnlyList<LocalCharacter> characters)
+    internal static (ushort Target, byte Mode) ReadUserInfo(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var request = (reader.U16(), reader.Byte());
+        reader.EndWithCipherTail();
+        return request;
+    }
+    internal static byte[] Roster(LocalAccount account, IReadOnlyList<LocalCharacter> characters, NativeCharacterNames names,
+        CharacterManageInfo manage, bool suppressUpgrades = false)
     {
         using var writer = new PacketWriter();
-        writer.Byte(2); writer.Byte(account.SlotLimit); writer.Byte(account.SlotLimit);
-        writer.Byte(0); writer.I32(0); writer.U16(checked((ushort)characters.Count));
+        writer.Byte(2); writer.Byte(account.SlotLimit); writer.Byte(account.SlotEffectCount);
+        writer.Byte(manage.Level); writer.I32(manage.Points); writer.U16(checked((ushort)characters.Count));
         for (int index = 0; index < characters.Count; index++)
         {
             var c = characters[index];
             if (c.AccountId != account.Id) throw new InvalidDataException("角色列表归属不符。");
-            writer.U16((ushort)index); writer.Dstr(c.Name); writer.Byte(0);
+            writer.U16((ushort)index); writer.Dstr(c.Name);
+            writer.Byte(c.NameRestricted || names.HasInvalidByte(c.Name) ? (byte)1 : (byte)0);
             writer.Byte(c.Job); writer.Byte(c.GrowType); writer.Byte(c.Level);
             writer.Byte(0); writer.Byte(0);
-            InventoryPackets.CompactEquipment(writer, c.EquipmentView, false);
+            InventoryPackets.CompactEquipment(writer, c.EquipmentView, false, suppressUpgrades);
             writer.I32(0); writer.Byte(0); writer.Byte(0); writer.I32(0);
-            writer.Byte(0); writer.Byte(0); writer.I32(0);
+            writer.Byte((byte)(NativeGameOptionPackets.CharacterBaseVisible |
+                (c.RosterGrowAvatarVisible ? NativeGameOptionPackets.GrowAvatarVisibleFlag : 0)));
+            writer.Byte(0); writer.I32(0);
             writer.Zeros(3); writer.I32(0);
         }
         return writer.ToArray();
     }
-    internal static byte[] Mercenary()
+    internal static byte[] Mercenary(CharacterManageInfo manage)
     {
-        // Fresh native account state has no dispatch records/manage points.
         using var writer = new PacketWriter();
-        writer.Byte(1); writer.Byte(0); writer.I32(0); writer.Byte(0);
+        writer.Byte(1); writer.Byte(manage.Level); writer.I32(manage.Points); writer.Byte(0);
+        return writer.ToArray();
+    }
+    internal static byte[] Blacklist(IReadOnlyList<NativeBlacklistEntry> rows)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(1);
+        writer.Byte(checked((byte)rows.Count));
+        foreach (var row in rows)
+        {
+            var date = DateTimeOffset.FromUnixTimeSeconds(row.RegisteredUtc).ToOffset(TimeSpan.FromHours(8));
+            writer.Dstr(row.Name);
+            writer.Byte(unchecked((byte)(date.Year - 1900)));
+            writer.Byte((byte)(date.Month - 1));
+            writer.Byte((byte)date.Day);
+        }
+        return writer.ToArray();
+    }
+
+    internal static byte[] BlacklistChange(byte error, byte[] name)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(error == 0 ? (byte)1 : (byte)0);
+        if (error != 0) writer.I32(error);
+        writer.Dstr(name);
+        return writer.ToArray();
+    }
+    internal static byte[] SchoolPvpChannels(int schoolId, IReadOnlyList<(int Channel, int Members, int TeamSize)> channels)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(1); writer.I32(schoolId); writer.Byte(checked((byte)channels.Count));
+        foreach (var row in channels)
+        {
+            writer.I32(row.Channel); writer.I32(row.Members); writer.I32(row.TeamSize);
+        }
         return writer.ToArray();
     }
     internal static byte[] Advertisement(byte[] body)

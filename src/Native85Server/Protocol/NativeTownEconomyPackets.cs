@@ -8,9 +8,45 @@ internal readonly record struct NativeRepairRequest(byte Space, short Slot, usho
 internal readonly record struct NativeCeraPurchaseRequest(byte Gift, uint FirstGoodsNo);
 internal readonly record struct NativeUpgradeRequest(byte Mode, short TargetSlot, uint TargetItemId,
     short MaterialSlot, ushort TicketSlot, byte[] GuildItemName);
+internal readonly record struct NativeAmplifyRequest(byte? InvestMode, ushort TargetSlot, uint TargetId,
+    ushort MaterialSlot, uint MaterialId, byte SelectedAbility);
 
 internal static class NativeTownEconomyPackets
 {
+    internal static NativeAmplifyRequest ReadPurify(byte[] body) => ReadAmplify(body, false);
+    internal static NativeAmplifyRequest ReadInvest(byte[] body) => ReadAmplify(body, true);
+    private static NativeAmplifyRequest ReadAmplify(byte[] body, bool invest)
+    {
+        var reader = new PacketReader(body);
+        byte? mode = invest ? reader.Byte() : null;
+        var request = new NativeAmplifyRequest(mode, reader.U16(), reader.U32(), reader.U16(), reader.U32(),
+            invest ? reader.Byte() : (byte)0);
+        if (mode > 2 || request.SelectedAbility > 4) throw new InvalidDataException("增幅选项无效。");
+        if (mode == 2) _ = reader.Dstr(128);
+        reader.EndWithCipherTail();
+        return request;
+    }
+
+    internal static byte[] AmplifyResult(NativeAmplifyRequest request, NativeAmplifyResult result)
+    {
+        if (result.Error != 0) return [0, result.Error];
+        var item = result.Target ?? throw new InvalidDataException("增幅结果缺少目标物品。");
+        using var writer = new PacketWriter();
+        writer.Byte(1);
+        if (request.InvestMode is byte mode) writer.Byte(mode);
+        writer.U16(request.MaterialSlot); writer.I32(result.Remaining);
+        writer.U16(request.TargetSlot); writer.Byte(item.DisplayAmplifyType); writer.U16(item.DisplayAmplifyValue);
+        if (request.InvestMode == 2) writer.Byte((byte)(item.Attributes & 31));
+        return writer.ToArray();
+    }
+    internal static NativeShopBuyRequest ReadLimitedBuy(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var request = new NativeShopBuyRequest(reader.U32(), 1, reader.U32());
+        reader.EndWithCipherTail();
+        return request;
+    }
+
     internal static NativeShopBuyRequest ReadBuy(byte[] body)
     {
         var reader = new PacketReader(body);
@@ -81,25 +117,56 @@ internal static class NativeTownEconomyPackets
         return new(mode, targetSlot, targetItemId, materialSlot, ticketSlot, name);
     }
 
-    internal static byte[] BuyResult(NativeShopBuyResult result)
+    internal static byte[] BuyResult(NativeShopBuyResult result, bool limited = false)
     {
         if (result.Error != 0) return [0, result.Error];
         if (result.Purchased == null) throw new InvalidDataException("NPC 店铺购买结果缺少已提交物品。");
         var item = result.Purchased;
         using var writer = new PacketWriter();
         writer.Byte(1);
-        writer.I32(result.Loaded.State.Money);
-        writer.I32(result.Loaded.State.WinPoints);
-        writer.I32(0); // the local profile has no separate finish-point wallet
-        writer.I32(0); // no external CERA wallet is configured
+        if (limited) writer.Byte(0); // direct delivery to inventory
+        else
+        {
+            writer.I32(result.Loaded.State.Money);
+            writer.I32(result.Loaded.State.WinPoints);
+            writer.I32(0); // the local profile has no separate finish-point wallet
+            writer.I32(result.CeraBalance);
+        }
         writer.U16(checked((ushort)result.Slot));
         writer.I32(item.ItemId);
         writer.I32(item.WireAddInfo);
         writer.U16(checked((ushort)item.Durability));
-        writer.Byte(0); writer.U16(0);
+        writer.Byte(item.DisplayAmplifyType); writer.U16(item.DisplayAmplifyValue);
         WriteItem(writer, item);
-        writer.I32(-1); writer.I32(0);
+        writer.I32(result.MaterialId); writer.I32(result.RemainingMaterial);
         return writer.ToArray();
+    }
+
+    internal static byte[] SaleMoneyFull()
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(3); writer.U32(0); writer.U32(0);
+        return writer.ToArray();
+    }
+
+    internal static byte[] RedeemList(WorldRedeemItem[] rows)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(checked((byte)rows.Length));
+        foreach (var row in rows)
+        {
+            writer.I32(row.Price);
+            WriteItem(writer, row.Item);
+        }
+        return writer.ToArray();
+    }
+
+    internal static byte ReadRedeemIndex(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        byte index = reader.Byte();
+        reader.EndWithCipherTail();
+        return index;
     }
 
     internal static byte[] SellResult(NativeSellRequest request, LoadedCharacter loaded, byte error)
@@ -127,13 +194,48 @@ internal static class NativeTownEconomyPackets
          (byte)(request.FirstGoodsNo >> 16), (byte)(request.FirstGoodsNo >> 24),
          1, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
 
-    internal static byte[] UpgradeUnavailable(byte error) => [0, 0, error, 0];
+    // The common failure reader consumes two bytes before CMD80 reads the detailed error.
+    internal static byte[] UpgradeUnavailable(ushort error) => [0, 0, (byte)error, (byte)(error >> 8)];
+
+    internal static byte[] UpgradeResult(NativeEquipmentUpgradeResult result, NativeUpgradeRequest request)
+    {
+        if (result.Error != 0) return UpgradeUnavailable(result.Error);
+        using var writer = new PacketWriter();
+        writer.Byte(1);
+        writer.Byte(request.Mode);
+        writer.U16(checked((ushort)result.MaterialSlot));
+        writer.I32(result.RemainingMaterial);
+        writer.U16(unchecked((ushort)result.TicketSlot));
+        writer.Byte(result.FixedLevelTicket ? (byte)1 : (byte)0);
+        writer.Byte(checked((byte)result.OldUpgrade));
+        if (!result.Destroyed || result.Penalty != 3)
+        {
+            writer.Byte(checked((byte)result.Penalty));
+            writer.Byte(checked((byte)result.NewUpgrade));
+            writer.U16(checked((ushort)request.TargetSlot));
+        }
+        else
+        {
+            writer.Byte(3); // _ProcPenalty penalty type for equipment destruction.
+            writer.Byte(0);
+            writer.U16(checked((ushort)request.TargetSlot));
+            var rewards = result.Rewards ?? [];
+            writer.Byte(checked((byte)rewards.Count));
+            foreach (var reward in rewards)
+            {
+                writer.U16(checked((ushort)reward.Slot));
+                writer.I32(reward.ItemId);
+                writer.I32(reward.Count);
+            }
+        }
+        return writer.ToArray();
+    }
 
     private static void WriteItem(PacketWriter writer, WorldItem item)
     {
         writer.I32(item.ItemId); writer.I32(item.WireAddInfo); writer.Byte(item.Attributes);
         writer.U16(checked((ushort)item.Durability)); writer.Byte(item.SealState);
-        writer.I32(0); writer.Byte(0); writer.U16(0); writer.Byte(0);
+        writer.I32(0); writer.Byte(item.DisplayAmplifyType); writer.U16(item.DisplayAmplifyValue); writer.Byte(0);
         writer.I32(0); writer.Byte(0); writer.Byte(0); writer.Byte(0); writer.U16(0); writer.Byte(0);
     }
 }

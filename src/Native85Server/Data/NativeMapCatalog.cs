@@ -14,6 +14,10 @@ internal sealed class NativeMapCatalog
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeMapCatalog> Catalogs = new();
     private readonly IReadOnlyDictionary<int, NativeMapDefinition> _maps;
     private NativeMapCatalog(IReadOnlyDictionary<int, NativeMapDefinition> maps) => _maps = maps;
+    internal bool BelongsToDungeon(int mapId, int dungeonId) =>
+        _maps.TryGetValue(mapId, out var map) && map.Dungeons.Contains(dungeonId);
+    internal IReadOnlyList<int> DungeonIds(int mapId) =>
+        _maps.TryGetValue(mapId, out var map) ? map.Dungeons : [];
     internal IReadOnlyList<int> StartMaps(int dungeon, int area) => _maps.Values.Where(map => map.CanStart
         && map.Dungeons.Contains(dungeon) && (map.Entrances.Length == 0 ? area == 15 : map.Entrances.Any(pair => pair.Area == area)))
         .Select(map => map.Id).Order().ToArray();
@@ -73,6 +77,7 @@ internal sealed class NativeMapCatalog
                 }
                 else if (tokens[at].Text == "[dungeon]")
                 {
+                    dungeons.Clear();
                     while (at + 1 < tokens.Count && tokens[at + 1].Type == 2) dungeons.Add(tokens[++at].Integer);
                 }
                 else if (tokens[at].Text == "[dungeon start area]")
@@ -83,6 +88,7 @@ internal sealed class NativeMapCatalog
                 }
                 else if (tokens[at].Text == "[greed]")
                 {
+                    entrances.Clear();
                     if (++at >= tokens.Count || tokens[at].Type != 7) throw new InvalidDataException($"地图入口标签缺少字符串：{relative}");
                     string compact = new(archive.String(tokens[at].Raw).Where(value => !char.IsWhiteSpace(value)).ToArray());
                     if (compact.Length % 4 != 0) throw new InvalidDataException($"地图入口方向记录截断：{relative}");

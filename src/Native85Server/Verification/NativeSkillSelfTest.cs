@@ -23,6 +23,16 @@ internal static class NativeSkillSelfTest
             store.MoveSkillSlots(account.Id, role.Character.Id, templates[role.Character.Job], archive, new(tree, source, destination));
         var role = Create(11, "SkillGirl");
         Check(role.State.SkillTreeIndex == -1, "fresh role retains the native current skill-tree sentinel");
+        var channel = ChannelCatalog.Enabled(archive).First(c => !c.IsPvp);
+        foreach (sbyte tree in new sbyte[] { -1, 0, 1 })
+        {
+            var selected = role with { State=role.State with { SkillTreeIndex=tree } };
+            byte[] minimum=WorldPackets.Minimum(selected,1,channel,account);
+            byte[] detail=WorldPackets.Detail(selected,1);
+            int afterSelection = 7 + 2 * (1 + 2 * role.State.Skills.Length);
+            Check(minimum[^5]==unchecked((byte)tree) && detail[detail.Length-afterSelection-1]==unchecked((byte)tree),
+                "lobby-to-world appearance and detailed skill trees publish the same saved selection");
+        }
         var active = role.State.Skills.First(skill => catalog.Get(11, skill.Id).Active);
         byte extension = checked((byte)Enumerable.Range(198, 6).First(slot => !role.State.Skills.Any(skill => skill.Slot == slot)));
         var moved = Move(role, active.Slot, extension);

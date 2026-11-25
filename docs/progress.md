@@ -1,5 +1,9 @@
 # 85A 主线进度
 
+## 当前续做入口
+
+2026-11-19 起的持续静态修复以 [本地续做记录](static-repair-2026-11-19.md) 为准。该记录包含当前工作范围、已核对的参考、修改文件、回归结果和剩余缺口。历史部署记录保留在下方。
+
 ## 最新状态：2026-11-07
 
 23:00 后按用户要求改为系统静态复核，详见 [完整流程审查与实施](systematic-repair-2026-11-07.md)。已纠正IDA包注册opcode的char截断并刷新调用方缓存，导出745命令定义、282响应reader、392通知reader及原生owner/实现缺口对照。源码新增只开放真实希罗克及大区归属、组3登录免认证位、奖励回调/库存顺序与增量修正、终点清房NOTI31、CMD117、flag31/CMD42原生回城、耐久扣减和会话统计。继续补齐通用物品目录、真实任务20槽与CMD31/32/33/34基础物品领奖事务、前置解锁、QP/EXP/等级/SP/SFP同事务、满包回滚，以及城镇CMD35位置持久化。十二职业初始装备、真实女剑前两个任务、八房通关/跳过/返回等独立数据库和加密回环验证通过，构建0warning/0error。新修改尚未部署，服务端保持停止，运行角色库摘要未变，未要求用户重跑测试。暂停仍未修复；已进一步确认旧bit4观察属于动画，正在追真正活动角色/AI/输入 owner，不能误报暂停成功。下文PID15480和20:54运行版为本轮之前状态。
@@ -328,3 +332,61 @@ NOTI3 字段宽度也已由 IDA 包装器补证：`sub_5AC950` 的计数和状�
 - 继续核对共享对象的所有权：全局 `dword_1F41D0C` 在 `sub_13C9140` 初始化；它调用 `sub_1483760(this)` 初始化底层缓冲区/critical sections，`sub_1482BB0` 执行 `WSAStartup`，`sub_13C77C0(this,host,port)` 再通过 `sub_1483990` 在同一对象上创建并连接 TCP socket。writer 和 socket ownership 因而已闭合到同一具体对象实例；尚缺的是 VM 状态机把 `this+1434136` staging bytes 转交给 `this+717304` send-ring 的具体分支/调用。
 - 当前服务再次只读检查：PID6476仍运行，运行/Release DLL SHA256均为 `E4EF3B99BDD8D28E73358FFCD71A4718866C9DE51F39B8F665D2287DFEDE832B`，没有 established 客户端连接；日志仍仅 READY/PVF_ACTIVE；正式 `native85.db` 时间戳 2026-11-10 13:51:59。静态任务协议与新 CMD481通知缺陷均已有加密回归；剩余 CMD33 点击是否 enqueue 只能由同会话客户端点击+服务接收日志或后续 socket probe 判定。
 - 当前可静态闭合的 Seria 服务端链为 PVF NOTI21候选→CMD31接取→CMD33 meet-NPC trigger→CMD34原生奖励事务/NOTI21刷新；实际客户端 NPC事件经 trampoline 是否到 shared writer/socket queue仍无静态桥接。下一步需要同会话实机点击一次 Seria，并观察当前服务是否收到 CMD33；若未收到，再围绕用户侧 client event/writer tracer定位，不应继续改服务端 quest ACK 或伪造 CMD34。
+
+2026-11-17 教程结束黑屏：修正原生选择阶段与 CMD132 回城
+
+- 实机新建 job0 角色完成教程后，CMD117 的32字节解密体被旧尾长检查拒绝；flag31回城后，客户端继续请求CMD15/CMD16(3506)，最后发CMD132。旧实现错误拒绝已完成教程角色的CMD15，并在CMD16失败时抢先回城，CMD132完全未实现。现场保留在 `_tmp/tutorial-completion-20261117/`；依据和剩余缺口见 [本轮分析](tutorial-completion-2026-11-17.md)。
+- 按85A原生owner恢复通用CMD15选择阶段，CMD16失败只回错误并保留选择状态；新增CMD132，仅选择阶段/EPLP0回城，战斗中/城镇中/重放静默且不发ACK。首次教程依然按职业从PVF读取。CMD117只按原生read消费8字节前缀，不猜测未知后缀，保留截断与真实死亡BOSS ID/UID校验。
+- Release构建0警告0错误；完整 `--selftest runtime85/Data/Pvf/Script.pvf` 退出0（239行PASS），包括全12职业真实加密TCP选图/返回、战斗中132拒绝、3506失败后132回城、城镇移动持久化及32字节非零后缀BOSS确认。隔离目录已自动清理；正式角色库验证前后逻辑SHA256相同：`f09b60bfbaf6a48ac095053a105b2dd8078152d2aea25b5655f9d3f7355758ce`。
+- 确认客户端已退出且旧服务PID23424无连接后，在同一证据目录 `before-deploy/` 备份旧运行文件、会话/日志和SQLite一致性快照，只重启此服务并部署。新服务PID8896、客户端PID924、兼容层PID11436已就绪，36频道/12职业、7001/30011监听正常；运行与Release DLL SHA256均为 `915E7AAD67F7EE6B1AFD6567B4EE81F1C3F0F929C5F1E40E37D64813DF54489A`。本轮未清档，客户端留给用户操作；黑屏修正尚待实机验收。
+- GlobalTutorial3506完整内容仍未开放：PVF只列job0–8；地图25206缺少当前loader要求的全部门坐标，且临时装备/技能/物品覆盖与恢复的客户端owner未核清。本次没有把后续教学伪造为已实现，修正的是失败后的真实回城流程。
+
+2026-11-17 第二轮仍黑屏后的根因推进与GlobalTutorial正常链路
+
+- 用户复测仍黑屏；20:20:46 CMD132已经执行完整回城，因此上一轮回城握手修复不足。真实CMD117前缀首u16=1/UID40790仍因错误模板比较被拒。对照原生process，首u16不是准入模板，实际只按map_order UID消费；现修为真实死亡UID归属/消费一次/多Boss depleted，0xffff只审计，并允许清房前确认。全12职业及非零32字节后缀/重放回归通过。
+- IDA闭合后续教学客户端owner：Global runtime在入场请求后等待NOTI29，选图错误不会自动取消，故仅拒绝3506并发回城无法可靠退出。已按原生PVF配置接通GlobalTutorial的正常选择、三房加载/换房、17怪死亡、NOTI31/115通关、CMD42与特殊CMD72回城。临时85级/转职/装备/技能/物品由客户端PVF owner应用并恢复，不写入真实角色。详细函数与证据见 [当日分析](tutorial-completion-2026-11-17.md)。
+- 新增GlobalTutorial目录reader，读取实际characterlist、职业段和dungeonindex，按archive代际缓存；当前PVF配置job0–8，job9/10/11缺项时不套用。代际fixture真实加密修改列表/职业/地下城，验证未来PVF变更及旧代隔离。修正门坐标owner为原生固定8次ScanInt消费（非数值/EOF0），解除25206仅四整数导致的错误拒绝。首次教程scene缓存同时增加archive hash，避免跨代误用。
+- 兼容层窄加真实CMD16/72 ACK原reader放行；新增外层gate、class1分派、CMD16 reader、Global runtime进入/房间phase/临时preview/退出和NOTI115 consumer纯观测，所有新增hook入口均有实际EXE字节校验。此前未采到CMD16 gate原值，不能声称该ACK被吞是已证明的根因。
+- Release构建0警告0错误；最终完整 `--selftest runtime85/Data/Pvf/Script.pvf` 退出0（243行PASS），新增全配置职业真实加密TCP三房/17怪/首字段1 BOSS确认/重放/清关/42回城、72提前回城、无配置职业拒绝与132回城；逐角色比较真实等级/转职及完整WorldState，仅归一化原生疲劳后完全一致，无临时装备技能或虚假普通结算落库。隔离库已清理。正式库前后逻辑SHA256均 `a7990d642716c8cfe258affd95a2affa686f14158f5e480a9bd6fa9b761013b8`。
+- 确认客户端已退出、旧服务PID8896无连接后，备份运行文件、日志/会话和SQLite一致性快照到同一证据树 `before-global-deploy/`，只停止该服务并部署。运行/Release DLL SHA256均 `7911533A770AD1921D5F9DAE6878607CF212B35330875774794C610BF26DAA72`；新服务PID11516、客户端PID10624、兼容层PID9296已READY，36频道/12职业及7001/30011正常。未清档、未操作游戏窗口。该正常GlobalTutorial版本尚待本轮客户端实机验收，不能把两次旧版回城修正视为黑屏已解决。
+
+2026-11-17 后续教学流心覆盖修正；开场显示/手动退出继续定位
+
+- 用户复测流心后临时装备/时装/人物属性恢复初始。实包CMD48成功后额外全Detail确认为直接来源；按native删该刷新，保留真实耐久事务。Global期间技能/物品操作也只用原生差量ACK，非城镇CMD29学习silent拒绝，窄补28/29原ACK分派。完整245行PASS/退出0、Release0警告0错误，含12职业首次与九职业Global扣耐久至耗尽、真实库存/技能变更及无预览覆盖回归。正式库验证前后摘要相同，未清档。
+- 开场漫画/视频资源和职业分支静态完整，但此次没有UI实际显示证据；手动回城在确认构42后缺提交→socket证据。两项尚未修复，增加普通入口观测继续定位。一次临时保护CALL探针可能干扰返回地址导致客户端崩溃，已向用户说明、撤除并将脚本入口禁用；不能将其当原有游戏崩溃。完整owner、资源、退役探针和证据见 [当日记录](tutorial-completion-2026-11-17.md)。
+- 客户端已退出且无连接后备份到 `_tmp/tutorial-completion-20261117/before-overlay-deploy/` 并部署；运行/Release DLL SHA256均 `5E9E62B0D9F63E22627BF6D0523F90F2CBAAB5BCF532F386B8583B7B645DED1F`。服务PID23176、客户端PID17216、兼容层PID23044已就绪，7001/30011正常，留用户操作，测试中保持运行。
+
+2026-11-17 第二段BOSS自动退出与“流心：升”锁定继续推进
+
+- 实机Global17怪清完、NOTI31/115成功、客户端自动/手动42 writer皆命中但服务端无42。定位普通DPROTOwrapper13DF0B0，743可能承载完整业务，原模拟端误当无业务忽略；源码现显式记录checker缺失。仅CMD42的本地普通发包兼容已加载到当前client17216(helper25792)，保留原加密/CRC/序号，不重放/伪造，仍待一次真实确认看到42与回城，未重启现有测试。证据与未闭合边界见 [CMD42记录](transport42-2026-11-17.md)。
+- “流心：升”job0 skill109当前原getter锁1、vector1，而两树选项锁表为空，排除vector空的猜测。已补缺失的445无ACK保存和390选角后初始化/恢复，512bytes全FF默认、两树各64short锁表，独立角色选项表不改临时技能等级。6F81C0会同步所有PVF技能缓存对象，Global授予复用对象；constructor并非默认锁1，不夸大未经实测的flag1来源。
+- 新增12职业/双角色真实TCP选项保存/异常/重放/重选/持久化/预览隔离，完整247PASS退出0、Release0警告0错误。正式库逻辑SHA256前后均7079c0ea5cd3b816760726a6977098e0f336a838ce4dce84df0d01c2f07e092a。待部署构建DLL6F6166F64830404E7F4867AE3DE4A4D2E5AE8091DE5B48AB3571FD938051C901；运行仍5E9E62B0D9F63E22627BF6D0523F90F2CBAAB5BCF532F386B8583B7B645DED1F。当前client17216/server23176仍人工测试，按AGENTS不擅自重启，已请求用户退出后部署；不能报告技能锁定已实机修好。
+
+2026-11-17 22:51 用户确认回城成功并授权部署；保持客户端关闭
+
+- 用户确认当前窗口手动回城成功。真实trace闭合：return-compat-live.jsonl的CMD42 normal carrier sequence480，与旧服务22:48:37 RECV42 seq480及TUTORIAL_RETURN reason=giveup42一致；用户看到城镇。证明本地普通发包路径兼容有效，自动回城尚待新会话自然触发验收。
+- 用户随后明确“已完全退出，可以部署”，并改为不打开客户端、先解决初始赛丽亚任务。确认原client17216/两helper均退出、服务23176无连接后，独立备份DLL/会话/日志/完整SQLite一致性快照到 `_tmp/tutorial-completion-20261117/before-option42-deploy/`，仅重启已验证PID服务并部署已247PASS构建。新服务PID23444于22:51:47 READY，7001/30011正常；运行与Release DLL SHA256均6F6166F64830404E7F4867AE3DE4A4D2E5AE8091DE5B48AB3571FD938051C901。session将client/compat/returnCompat PID与ticks清0避免遗留身份。未启动客户端、未清档。技能选项初始化/持久化已部署，但UI锁定尚待之后验收。
+- 初始任务只读核查：当前角色5(job0 level2)真实active1016 trigger1，PVF目标NPC2 Seria，非女剑4634；点击后的22:48:43/45只有743，无33/34。现在沿已证实42carrier路线核对NPC事件→33与领奖34的普通发送，严禁改成NPC靠近/自动清trigger或伪领奖。
+
+2026-11-17 23:06 初始赛丽亚任务发送与本地完成状态修正版，仅服务端运行
+
+- 用户要求部署后不打开客户端，先修初始赛丽亚任务。只读核对角色5(job0 level2)已接1016 trigger1/完成位0；原生NPC2、PVF点击标记及城镇地图一致，服务端触发/领奖事务没有女剑专属限制。实际点击后只有743无33/34，不能伪改trigger或自动领奖。
+- 将已实测42的本地普通carrier窄扩展为CMD33 flags0总长18/echo33，以及CMD34总长21/echo34；原字节/序号/加密/CRC/socket和服务器业务检查保留，其它请求调用原wrapper。另重新核清EXE注册：57EA40的完整33reader566580被93EBC0赋值覆盖为RET空函数FF9EF0。现在仅已验证class1/33接收帧的完整键33、且原descriptor确为空stub时，返回自有desc指向原566580并复制原参数；不改全局表、不直接写trigger。原consumer真实应用server trigger并更新完成UI，增加返回观测。详见 [初始任务链](seria-quest-carrier-2026-11-17.md) 与 [reader证据](seria-trigger-reader-2026-11-17.md)。
+- 新增全部12职业在合法教程升2级后按PVF初始任务执行真实加密TCP31→33→34、未满足条件拒领、重放不重复发奖、重选/重开库完成不复活。Release0警告0错误、完整248PASS退出0；Python兼容回调测试（nested frame/完整键/stub条件/desc保活/参数复制/注册表不写）和Node实际carriercallback边界测试均通过。正式库验证前后及部署后逻辑SHA256均a748e8c1fd04e4ed8a137890f9c72ada1502607e00c7d754c294eb8c01d971f4，quick_check正常，未改任务存档。
+- 备份 `_tmp/tutorial-completion-20261117/before-seria-deploy/` 后仅重启已验证服务23444，新服务PID23660于23:06:51 READY，7001/30011正常。运行与ReleaseDLL均9DF3A8F94A5B71F9979D32EEA898468C611D24EB0802B5C2C2538363E1EEF340，client/compat状态为0，未启动客户端。完整NPC点击/F2/领奖仍待下一次实机，不将离线请求等同真实客户端验收。
+
+2026-11-19 用户授权清档并启动实测
+
+- 确认旧任务服务/客户端均未运行后，SQLite一致性备份至 `_tmp/save-reset-20261119/before-reset/native85.db`，旧会话与日志同目录保留。单事务清空14张账号/角色/物品/教程/角色选项/副本奖励业务表，仅重置对应3张自增表序号；基础native_metadata、native_realm和100条monster_reward_ref完整比对保留。清档瞬间accounts/characters均0，foreign_key_check与quick_check通过；详见同目录上层reset-report.json。
+- 使用现有最新运行版9DF3A8F94A5B71F9979D32EEA898468C611D24EB0802B5C2C2538363E1EEF340启动，无重新构建/部署。新服务PID26480、客户端PID26828、兼容层PID6652就绪，7001/30011及36频道/12职业正常。窗口留用户操作，测试期间保持服务运行；后续核验已观察到用户建立的新账号/角色，不能误判为清档未生效。
+
+2026-11-19 五项教程/城镇复测审查与新参考
+
+- 本轮真实初始赛丽亚任务已完成：19:43:45 CMD33/1016 trigger0，19:43:46 CMD34奖励事务成功/EXP156，原CMD33reader返回观测与正常carrier都命中；随后接受下一任务101。新女剑角色同会话也已进入下一任务4635。此证据不再只靠离线假设。
+- 用户第1项掉落已按85A源码/PVF核对36张10000–10003/3506地图、CMD39 suppress、instance request_flag、地图random/specific次数及MakeDropItems调用链，当前资料允许普通掉落，未发现教程ID统一禁掉落。未硬改零掉落，详见 [掉落核对](tutorial-drop-parity-2026-11-19.md)。这不将其它年代/地区的教程印象当本85A证据。
+- 第5项赛丽亚房间出不去已抓真实普通加密入口请求：dest1/0、785/158、direction5、gate1/1。native set_position保存完整char字节，模拟端WorldState/TownStore错误只允许0/1；现已移除人为布尔限制，区域存在/职业level与任务权限保留。新增PVF TownTravel目录动态读取town引用地图的可移动矩形、目标、virtual区域、quest条件和精确f/r变体，按archive代际刷新，真实落点属于PVF虚拟区域。原生server不按矩形钳制坐标，故本地读取用于路线/落点诊断而不新增未核的门禁或写死坐标。
+- 第4项退出技能栏残留已静态闭合：EXE Global退出恢复等级，但快捷槽仍由教学已改写向量重建；仅Global真回城、原24/3/疲劳/Minimum序列后补一次真实存档NOTI19。原19consumer会清两树所有技能对象/快捷输入后重建，能清除临时流心而保留真实学习和自定义槽，不重置创建模板、不落库临时等级。详见 [退出恢复](global-tutorial-2026-11-19.md)。
+- 第2/3项尚未改行为：当前Global剑魂PVF没有UpperSlash46，EXE preview会将旧快捷槽46等级清0；Flow107/108/109的原动作gate F14BB0实际存在，idle不允许，state62才开放。已排除遗漏active表注册、F102F0被保护吞掉、初始技能槽分配不符合原生三项猜测；F102F0原来只是未建IDA函数，不能把反编译失败说成保护代码。现在加入仅Global/job0/local actor的普通gate与指令匹配只读观测，不NativeFunction/不写等级、锁表或动作状态；相同状态最多1秒取详细快照，状态变化即时采样。详见 [Z与流心](global-tutorial-skill-actions-2026-11-19.md)。用户20:16自行退出前没有取得男剑Global实际gate数据，不能声称这两项已修好。
+- Release0警告0错误；完整selftest250行PASS退出0，新增全12职业dir5出房/方向字节保存与重选/unknownarea拒绝、PVF加密代际变更、Global42/72退出恢复真实自定义技能槽且只补一次19。两套实际compat callback/carrier离线测试通过；技能观察另测Global范围、无游戏状态写入和退出后不再观察，Python编译/完整JS语法通过。
+- 用户已退出、旧服务26480无连接后，备份DLL/会话/日志/兼容脚本和SQLite一致性快照到 `_tmp/tutorial-review-20261119/before-deploy/`，仅重启该服务。新服务PID5028于20:23:07 READY/36频道12职业/7001和30011正常；客户端未启动。运行/Release DLL SHA256均28A25F9A6C0CC744673A6B5699C639D23F56EC66076F4295C82B02F2215960D4。部署前后正式库逻辑SHA256均474f7d3355fd4c0e94084cce7f1858138eb1e9b618fb597fc51871d5f42f653a，2个用户角色保留，quick_check正常。第4/5项新行为尚待此版本实机。
+- 用户新增 `D:\BaiduNetdiskDownload\dnf-winport\` 已只读审查并登记reference-sources：README为rednf台服1031重建源码的Windows派生，70原ELF路线和重编默认85不能当85A协议兼容证据。可交叉参考PVF/方向/城镇/双树skill owner，新增价值为真实Windows TSS/DPInterface解包adapter供后续743研究。未编译/运行或复制其DB/PVF，Native85仍为主线；当前该目录无runtime/build/.origin_1031。

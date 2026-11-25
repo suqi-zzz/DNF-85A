@@ -5,6 +5,8 @@ namespace Native85Server.Data;
 internal sealed record NativeSkillDefinition(byte Id, string Resource, bool Active, int Group)
 {
     internal NativeSkillLearning Learning { get; init; } = new();
+    internal bool CanCustomizeCommand { get; init; }
+    internal byte[] DefaultCommand { get; init; } = [];
 }
 
 internal sealed class NativeSkillCatalog
@@ -12,12 +14,40 @@ internal sealed class NativeSkillCatalog
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeSkillCatalog> Catalogs = new();
     private readonly NativePvfArchive _archive;
     private readonly IReadOnlyDictionary<int, string> _jobLists;
+    private readonly Dictionary<string, int> _keyCodes = new(StringComparer.Ordinal);
     private readonly Dictionary<int, IReadOnlyDictionary<int, string>> _indices = [];
     private readonly Dictionary<(byte Job, byte Id), NativeSkillDefinition> _definitions = [];
     private readonly object _gate = new();
     internal static NativeSkillCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
     private NativeSkillCatalog(NativePvfArchive archive)
-    { _archive = archive; _jobLists = NativeCharacterInitialData.Index(archive, "skill/skilllist.lst"); }
+    {
+        _archive = archive;
+        _jobLists = NativeCharacterInitialData.Index(archive, "skill/skilllist.lst");
+        int code = 0;
+        foreach (var token in archive.Tokens("skill/rdarkeyindex.dat"))
+        {
+            if (token.EncodedType == 2) code = token.Integer;
+            else if (token.Type == 6) _keyCodes[token.Text!] = code;
+        }
+    }
+
+    private byte[] DefaultCommand(ScriptToken[] row)
+    {
+        var units = new List<byte>();
+        int? firstKey = null;
+        foreach (var token in row)
+        {
+            if (token.Type == 6 && firstKey == null && _keyCodes.TryGetValue(token.Text!, out int code))
+                firstKey = code;
+            else if (token.Type == 8)
+            {
+                if (firstKey.HasValue && !token.Text!.StartsWith('&')) units.Add(unchecked((byte)firstKey.Value));
+                firstKey = null;
+            }
+        }
+        if (firstKey.HasValue) units.Add(unchecked((byte)firstKey.Value));
+        return units.Count <= 5 ? units.ToArray() : [];
+    }
 
     internal void ValidateJobs(IEnumerable<byte> jobs)
     {
@@ -77,14 +107,20 @@ internal sealed class NativeSkillCatalog
                 return [];
             }
             string? type = Row("[type]").FirstOrDefault(token => token.Type == 7)?.Text;
-            int skillClass = Row("[skill class]").FirstOrDefault(token => token.Type == 2)?.Integer ?? 0;
-            int fitnessCount = Row("[skill fitness growtype]").Count(token => token.Type == 2);
-            bool special = (Row("[feature skill type]").FirstOrDefault(token => token.Type == 2)?.Integer ?? 0) != 0;
+            int Scalar(string tag, int fallback) => Row(tag).FirstOrDefault()?.ScanInt(tag) ?? fallback;
+            int skillClass = Scalar("[skill class]", 0);
+            bool special = Scalar("[feature skill type]", 0) != 0;
+            var learning = NativeSkillLearning.Parse(Row, tokens, special, path);
+            int fitnessCount = learning.GrowTypes.Length;
             if (type is not ("[active]" or "[passive]") || skillClass is < 0 or > 4)
                 throw new InvalidDataException($"技能 {path} 的原生类型或分组无效。");
             int group = special ? 3 : skillClass == 4 ? 2 : fitnessCount <= 2 ? 1 : 0;
             var definition = new NativeSkillDefinition(id, path, type == "[active]", group)
-            { Learning = NativeSkillLearning.Parse(Row, tokens, special, path) };
+            {
+                Learning = learning,
+                CanCustomizeCommand = Scalar("[command customizing]", 1) != 0,
+                DefaultCommand = DefaultCommand(Row("[command]"))
+            };
             _definitions.Add((job, id), definition); return definition;
         }
     }

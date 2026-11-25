@@ -1,3 +1,8 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+
 namespace Native85Server.Protocol;
 
 internal readonly record struct CharacterStatistics(int HpConsumed, int Hits, int AverageDamage,
@@ -5,11 +10,51 @@ internal readonly record struct CharacterStatistics(int HpConsumed, int Hits, in
 internal sealed record PlayResultReport(byte ReportKind, ushort ShotCount, (ushort Shots, uint Value, byte Auxiliary)[] Members,
     byte RankPoint, int ClaimedBossClear, int ReportValue, int[] Integrity, byte Mode);
 internal readonly record struct TownPositionRequest(ushort X, ushort Y, byte Direction, ushort Context);
+internal readonly record struct NativeUdpReport(byte NatType, uint InnerIp, uint ExternalIp, ushort Port, uint Mtu);
 internal readonly record struct TownAreaRequest(byte Village, byte Area, ushort X, ushort Y, byte Direction,
     ushort GateVillage, ushort GateArea);
 
 internal static class SessionReports
 {
+    internal static NativeUdpReport ReadUdpAddress(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var reported = new NativeUdpReport(reader.Byte(), reader.U32(), reader.U32(), reader.U16(), reader.U32());
+        _ = reader.Dstr(64);
+        reader.EndWithCipherTail();
+        return reported;
+    }
+
+    internal static bool RequiresProxyLookup(uint reported, IPAddress peer)
+    {
+        if (peer.IsIPv4MappedToIPv6) peer = peer.MapToIPv4();
+        if (peer.AddressFamily != AddressFamily.InterNetwork) return true;
+        uint remote = BinaryPrimitives.ReadUInt32BigEndian(peer.GetAddressBytes());
+        // Native checkDenyIP compares the first three octets and exempts first octet zero.
+        if ((reported >> 24) == 0 || (remote >> 24) == 0 || (reported >> 8) == (remote >> 8))
+            return false;
+        if (!IPAddress.IsLoopback(peer)) return true;
+
+        // In the standalone setup the TCP peer is loopback, but the same client's
+        // UDP socket can be bound to a unicast address on another local adapter.
+        try
+        {
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up) continue;
+                foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
+                {
+                    var address = unicast.Address;
+                    if (address.AddressFamily == AddressFamily.InterNetwork
+                        && BinaryPrimitives.ReadUInt32BigEndian(address.GetAddressBytes()) == reported)
+                        return false;
+                }
+            }
+        }
+        catch (NetworkInformationException) { return true; }
+        return true;
+    }
+
     internal static uint[] ReadQuestNotify(byte[] body)
     {
         var reader = new PacketReader(body);

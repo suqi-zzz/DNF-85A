@@ -58,14 +58,20 @@ internal static class NativeDungeonClearStoreSelfTest
         }
 
         var prepareFailure = Create("PrepareFail", 1000); var prepareInput = Input(prepareFailure, levelTwoExperience);
-        Sql(prepareFailure.Path, "CREATE TRIGGER fixture_prepare_abort BEFORE INSERT ON native_dungeon_rounds BEGIN SELECT RAISE(ABORT,'isolated prepare failure'); END");
+        Sql(prepareFailure.Path, "CREATE TRIGGER fixture_prepare_abort BEFORE INSERT ON native_dungeon_round_members BEGIN SELECT RAISE(ABORT,'isolated prepare failure'); END");
         Check(SqlRejected(() => Prepare(prepareFailure, prepareInput)), "inject preparation write failure after real EXP planning");
         Check(Reload(prepareFailure).State.Experience == 0 && Reload(prepareFailure).Character.Level == 1
-            && Scalar(prepareFailure.Path, "SELECT COUNT(*) FROM native_dungeon_rounds") == 0,
+            && Reload(prepareFailure).State.DungeonBestTimes.Length == 0
+            && Scalar(prepareFailure.Path, "SELECT COUNT(*) FROM native_dungeon_rounds") == 0
+            && Scalar(prepareFailure.Path, "SELECT COUNT(*) FROM native_dungeon_round_members") == 0,
             "preparation SQL failure rolls back EXP, level and all round records together");
         Sql(prepareFailure.Path, "DROP TRIGGER fixture_prepare_abort");
         var retryPrepared = Prepare(prepareFailure, prepareInput);
-        Check(retryPrepared.Created && Reload(prepareFailure).Character.Level == 2, "failed preparation is retryable without partial progress");
+        Check(retryPrepared.Created && Reload(prepareFailure).Character.Level == 2
+            && retryPrepared.BestTimes.Single().NewRecord
+            && Reload(prepareFailure).State.DungeonBestTimes.Single().Milliseconds == result.ClearMilliseconds
+            && retryPrepared.Stored.Document.Members[0]!.Paid == prepareInput[0]!.Paid,
+            "retry commits the same prepared card, best time and EXP together");
 
         var unmigrated = Create("Unmigrated", 0);
         Sql(unmigrated.Path, "DELETE FROM character_world_state");

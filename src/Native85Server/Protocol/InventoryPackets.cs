@@ -10,6 +10,48 @@ internal sealed record InventoryConsumeRequest(byte Space, InventoryConsumeItem[
 
 internal static class InventoryPackets
 {
+    internal static (byte Space, ushort Slot) ReadLock(byte[] body)
+    {
+        var r = new PacketReader(body);
+        var result = (r.Byte(), r.U16());
+        r.EndWithCipherTail();
+        return result;
+    }
+
+    internal static byte[] LockResult(CommandType action, byte space, ushort slot, byte error)
+    {
+        using var w = new PacketWriter();
+        w.Byte(error == 0 ? (byte)1 : (byte)0);
+        if (error != 0) w.Byte(error);
+        else { w.Byte(space); w.U16(slot); }
+        if (action == CommandType.ENUM_CMDPACKET_REQUEST_ITEM_UNLOCK)
+            w.I32(error == 0 ? LocalStore.UnlockWaitSeconds : 0);
+        return w.ToArray();
+    }
+
+    internal static byte ReadSortSpace(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        byte space = reader.Byte();
+        reader.EndWithCipherTail();
+        return space;
+    }
+
+    internal static byte[] LockList(WorldState state, long now, byte? space = null)
+    {
+        var locked = state.Items.Where(i => i.UnlockAtUtc.HasValue && (space == null || i.ItemSpace == space))
+            .OrderBy(i => i.ItemSpace).ThenBy(i => i.Slot).ToArray();
+        using var w = new PacketWriter();
+        w.U16(checked((ushort)locked.Length));
+        foreach (var item in locked)
+        {
+            w.Byte(item.ItemSpace); w.U16(checked((ushort)item.Slot));
+            bool pending = item.UnlockAtUtc > 0;
+            w.Byte(pending ? (byte)2 : (byte)1);
+            if (pending) w.I32((int)Math.Clamp(item.UnlockAtUtc!.Value - now, 0, LocalStore.UnlockWaitSeconds));
+        }
+        return w.ToArray();
+    }
     internal static byte[] UpdatedSlot(WorldState state, NativeItemRemoval change)
     {
         if (change.Space is not (0 or 3)) throw new InvalidDataException("未核验的原生物品更新空间。");
@@ -22,7 +64,7 @@ internal static class InventoryPackets
         }
         using var w = new PacketWriter(); w.Byte(change.Space); w.U16(1); w.U16(checked((ushort)change.Slot));
         w.I32(id); w.I32(add); w.Byte(item?.Attributes ?? 0); w.U16(checked((ushort)durability));
-        w.Byte(item?.SealState ?? 0); w.I32(0); w.Byte(0); w.U16(0);
+        w.Byte(item?.SealState ?? 0); w.I32(0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
         w.Byte(0); // no Chronicle/random options on the supported ordinary items
         w.I32(0); w.Byte(0); w.Byte(0); w.Byte(0); w.U16(0); w.Byte(0);
         return w.ToArray();
@@ -84,15 +126,19 @@ internal static class InventoryPackets
         return w.ToArray();
     }
 
-    internal static void CompactEquipment(PacketWriter w, IEnumerable<StartingItem> source, bool minimum)
+    internal static byte AppearanceAttributes(int slot, byte attributes, bool suppressUpgrades) =>
+        suppressUpgrades && (slot == 11 || slot is >= 13 and <= 22) ? (byte)(attributes & 0xe0) : attributes;
+
+    internal static void CompactEquipment(PacketWriter w, IEnumerable<EquipmentAppearance> source, bool minimum, bool suppressUpgrades)
     {
-        var equipment = source.Where(item => item.Location == "equipment" && item.Slot <= 12).OrderBy(item => item.Slot).ToArray();
+        var equipment = source.Where(item => item.Slot is >= 0 and <= 12).OrderBy(item => item.Slot).ToArray();
         w.Byte(checked((byte)equipment.Length));
         foreach (var item in equipment)
         {
             // Native MakeEquipList(false, USERINFO 0/2): 22-byte record.
             w.Byte(checked((byte)item.Slot)); w.I32(item.ItemId); w.I32(4); w.I32(0);
-            w.Byte(0); w.I32(0); w.I32(0);
+            int upgrade = AppearanceAttributes(item.Slot, item.Attributes, suppressUpgrades) & 0x1f;
+            w.Byte((byte)((upgrade << 1) | (item.Amplified ? 1 : 0))); w.I32(0); w.I32(0);
         }
         if (minimum) { w.I32(0); w.Byte(0); }
     }

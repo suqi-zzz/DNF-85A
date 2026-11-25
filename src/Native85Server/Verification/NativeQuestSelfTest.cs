@@ -27,10 +27,42 @@ internal static class NativeQuestSelfTest
         Check(store.Create(account, "QuestGirl"u8.ToArray(), templates[11]) == 0, "create quest fixture");
         var role = store.Characters(account.Id).Single();
         var initial = store.LoadCharacter(account.Id, role.Id, templates[11], archive);
+        var itemIndexQuest = catalog.Find(4805)
+            ?? throw new InvalidDataException("The PVF item-index quest is missing.");
+        var indexedItem = itemIndexQuest.Conditions.First();
+        var indexItems = NativeItemCatalog.For(archive);
+        Check(itemIndexQuest.ChecksOwnedItemIndex
+            && LocalStore.OwnsQuestItemCandidate(initial.State with
+                { Items = [..initial.State.Items, new WorldItem("main", 9, indexedItem, 1, 0)] },
+                itemIndexQuest.Conditions, indexItems)
+            && LocalStore.OwnsQuestItemCandidate(initial.State with
+                { Items = [..initial.State.Items, new WorldItem("main", 3, indexedItem, 1, 0)] },
+                itemIndexQuest.Conditions, indexItems)
+            && !LocalStore.OwnsQuestItemCandidate(initial.State with
+                { Items = [..initial.State.Items, new WorldItem("main", 49, indexedItem, 1, 0)] },
+                itemIndexQuest.Conditions, indexItems)
+            && !LocalStore.OwnsQuestItemCandidate(initial.State with
+                { Items = [..initial.State.Items, new WorldItem("creature", 189, indexedItem, 1, 0, true, 9999999)] },
+                itemIndexQuest.Conditions, indexItems)
+            && !LocalStore.OwnsQuestItemCandidate(initial.State with
+                { Items = [..initial.State.Items, new WorldItem("main", 9, indexedItem, 1, 0)] },
+                [indexedItem, int.MaxValue], indexItems),
+            "the PVF get-item-check-index condition requires a valid candidate in its native equipment, quick-slot, or owned inventory range");
         var initialCandidates = ReadAcceptable(QuestPackets.AcceptableList(initial, catalog));
         Check(initialCandidates.Contains(4634) && !initialCandidates.Contains(4635),
             "fresh slayer receives the PVF-owned first NPC quest while its prerequisite-locked successor stays hidden");
         var openingQuest = catalog.Find(4634)!;
+        foreach (byte job in templates.Keys)
+        {
+            var actor = initial with { Character = initial.Character with { Job = job, GrowType = 0x11 } };
+            var targetQuest = openingQuest with { Targets = [new(job, 1, -1)] };
+            Check(targetQuest.CanAccept(actor) && !(targetQuest with { JobChangeQuest = 1 }).CanAccept(actor)
+                && !(targetQuest with { Targets = [new(job, 1, 1)] }).CanAccept(actor)
+                && (targetQuest with { Targets = [new(job, -1, 1)] }).CanAccept(actor)
+                && (targetQuest with { JobChangeQuest = 10, Targets = [new(job, 2, 1)] }).CanAccept(actor)
+                && !(targetQuest with { JobChangeQuest = 20, Targets = [new((job + 1) % 12, 2, 1)] }).CanAccept(actor),
+                $"job {job}: native job-change modes and wildcard targets use the quest eligibility reader");
+        }
         Check(openingQuest.NpcIndex == 2 && catalog.Available(initial).All(quest => quest.Grade is >= 0 and <= 6)
             && catalog.Available(initial).Any(quest => quest.Id == 4634),
             "NOTI21 candidates follow the native NPC-index and grade-selector set for Seria");
@@ -67,7 +99,7 @@ internal static class NativeQuestSelfTest
             && BinaryPrimitives.ReadInt32LittleEndian(ack.AsSpan(3)) == 1 && ack[7] == 0, "native accept ACK field layout");
         Check(Change(31, 4634).Error == 18, "active quest cannot be accepted twice");
         var reopened = new LocalStore(path).LoadCharacter(account.Id, role.Id, templates[11], archive);
-        byte[] selected = LobbyPackets.SelectResult(reopened, account.CreatedUtc, 42);
+        byte[] selected = LobbyPackets.SelectResult(reopened, account.CreatedUtc, 42, 0);
         Check(BinaryPrimitives.ReadUInt16LittleEndian(selected.AsSpan(22)) == 4634
             && BinaryPrimitives.ReadInt32LittleEndian(selected.AsSpan(24)) == 1
             && BinaryPrimitives.ReadUInt16LittleEndian(selected.AsSpan(28)) == ushort.MaxValue,
@@ -102,8 +134,11 @@ internal static class NativeQuestSelfTest
         Check(store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4634)).Error == 22,
             "unmet quest condition cannot award any items or experience");
         store.UpdateQuestTrigger(account.Id, role.Id, templates[11], archive, catalog, new(33, 4634));
+        var beforeFirstReward = store.LoadCharacter(account.Id, role.Id, templates[11], archive);
+        PersistRepeatState(role.Id, beforeFirstReward.State with { Stamina = 25 });
         var finished = store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4634));
-        Check(finished.Error == 0 && finished.Experience == 156 && finished.Loaded.State.ClearedQuests[4634] == 1
+        Check(finished.Error == 0 && finished.Experience == 156 && finished.Loaded.State.Stamina == 25
+            && finished.Loaded.State.ClearedQuests[4634] == 1
             && finished.Loaded.State.ActiveQuests.Length == 0 && finished.Loaded.State.Items.Count(item => item.ItemId == 100260012) == 1
             && finished.Loaded.State.Items.Single(item => item.ItemId == 1055).Count == 3
             && finished.Loaded.State.Items.Single(item => item.ItemId == 1004).Count == 3,
@@ -136,13 +171,41 @@ internal static class NativeQuestSelfTest
         VerifyRewardRange(archive, directory, store, account, role, templates[11], catalog.Find(4635)!);
         var nextFinished = store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4635));
         Check(nextFinished.Error == 0 && nextFinished.Loaded.Character.Level == 2 && nextFinished.Loaded.State.Experience == 1092
+            && store.LoadCharacter(account.Id, role.Id, templates[11], archive).State.Stamina == 100
             && nextFinished.Loaded.State.Money == 10 && nextFinished.Loaded.State.QuestPoints == 10
             && nextFinished.Loaded.State.ClearedQuests[4635] == 1,
             "next quest uses PVF difficulty/EXP/gold tables and commits level, SP, QP and completion together");
+        var slayerFollowup = catalog.Find(4637) ?? throw new InvalidDataException("Missing female Slayer follow-up quest");
+        Check(slayerFollowup.NpcIndex == 150 && slayerFollowup.TriggerType == "[hunt enemy]"
+            && ReadAcceptable(QuestPackets.AcceptableList(nextFinished.Loaded, catalog)).Contains(4637)
+            && !ReadAcceptable(QuestPackets.AcceptableList(nextFinished.Loaded, catalog)).Contains(102),
+            "female Slayer receives the NPC 150 hunting quest after finishing 4635");
+        var acceptedFollowup = Change(31, 4637);
+        var reloadedFollowup = new LocalStore(path).LoadCharacter(account.Id, role.Id, templates[11], archive);
+        Check(acceptedFollowup.Error == 0 && reloadedFollowup.State.ActiveQuests.Any(q => q.QuestId == 4637
+            && q.Trigger == slayerFollowup.InitialTrigger()) && reloadedFollowup.State.ClearedQuests[4635] == 1,
+            "female Slayer follow-up survives reopening the character store with its PVF hunt counter");
         Check(store.Create(account, "QuestSword"u8.ToArray(), templates[0]) == 0, "create different job fixture");
         var other = store.Characters(account.Id).Last();
         Check(store.ChangeQuest(account.Id, other.Id, templates[0], archive, catalog, new(31, 4634)).Error == 1,
             "female-slayer quest rejects another actual job");
+        var sword = store.LoadCharacter(account.Id, other.Id, templates[0], archive);
+        var indexState = sword.State with { ActiveQuests = [new WorldQuest(0, itemIndexQuest.Id, 1)] };
+        PersistRepeatState(other.Id, indexState);
+        var indexTrigger = new QuestActionRequest(33, checked((ushort)itemIndexQuest.Id));
+        Check(store.UpdateQuestTrigger(account.Id, other.Id, templates[0], archive, catalog, indexTrigger).Error == 22,
+            "missing all candidate items preserves the pending type-18 trigger");
+        var ownedWeapon = new WorldItem("equipment", 11, indexedItem, 1, 7);
+        PersistRepeatState(other.Id, indexState with
+            { Items = [..indexState.Items.Where(item => item.Location != "equipment" || item.Slot != 11), ownedWeapon] });
+        var indexedProgress = store.UpdateQuestTrigger(account.Id, other.Id, templates[0], archive, catalog, indexTrigger);
+        Check(indexedProgress.Error == 0 && indexedProgress.Trigger == 0, "equipped PVF candidate completes type-18 trigger");
+        var indexReward = store.FinishQuest(account.Id, other.Id, templates[0], archive, catalog, rules,
+            new(34, checked((ushort)itemIndexQuest.Id)));
+        Check(indexReward.Error == 0 && indexReward.Consumed.Count == 0
+            && indexReward.Loaded.State.Items.Contains(ownedWeapon) && indexReward.Loaded.State.ClearedQuests[itemIndexQuest.Id] == 1
+            && QuestPackets.FinishResult(checked((ushort)itemIndexQuest.Id), indexReward)[3] == 18,
+            "item-index quest grants its PVF reward once without taking the qualifying weapon");
         Check(store.Create(account, "FullQuest"u8.ToArray(), templates[11]) == 0, "create full-inventory quest fixture");
         var fullRole = store.Characters(account.Id).Last();
         var fullLoaded = store.LoadCharacter(account.Id, fullRole.Id, templates[11], archive);
@@ -402,6 +465,24 @@ internal static class NativeQuestSelfTest
                 && finishedClassQuest.Error == 0 && finishedClassQuest.Loaded.State.ClearedQuests[questId] == 1
                 && finishedClassQuest.Loaded.State.ActiveQuests.All(quest => quest.QuestId != questId),
                 $"profession-{job} completes its own native CMD31/CMD33/CMD34 opening quest workflow");
+            if (questId == 1016)
+            {
+                Check(store.ChangeQuest(account.Id, classRole.Id, classTemplate, archive, catalog, new(31, 101)).Error == 0
+                    && store.UpdateQuestTrigger(account.Id, classRole.Id, classTemplate, archive, catalog, new(33, 101)).Trigger == 0,
+                    $"profession-{job} accepts and meets Linus");
+                var linus = store.FinishQuest(account.Id, classRole.Id, classTemplate, archive, catalog, rules, new(34, 101));
+                var reader = new PacketReader(QuestPackets.AcceptableList(linus.Loaded, catalog));
+                _ = reader.Byte();
+                int count = reader.U16();
+                var offered = Enumerable.Range(0, count).Select(_ => (int)reader.U16()).ToArray();
+                int[] selectorOrder = [0, 5, 4, 3, 1, 2, 6];
+                var selectors = offered.Select(id => Array.IndexOf(selectorOrder, catalog.Find(id)!.Grade)).ToArray();
+                Check(linus.Error == 0 && offered.Contains(102) && !offered.Contains(101)
+                    && selectors.SequenceEqual(selectors.Order()),
+                    $"profession-{job} receives Adventure Begins after Linus among offers in native selector order");
+                Check(store.ChangeQuest(account.Id, classRole.Id, classTemplate, archive, catalog, new(31, 102)).Error == 0,
+                    $"profession-{job} can accept the offered dungeon quest");
+            }
         }
         int[] urgentPrerequisites = catalog.Quests.Values.Where(quest => quest.Grade == 8)
             .SelectMany(quest => quest.Prerequisites).SelectMany(group => group).Distinct().ToArray();

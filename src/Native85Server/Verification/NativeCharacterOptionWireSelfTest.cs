@@ -29,6 +29,7 @@ internal static class NativeCharacterOptionWireSelfTest
                 Check(store.Create(account, System.Text.Encoding.ASCII.GetBytes($"OptionJ{job}{suffix}"), templates[job]) == 0,
                     $"job {job}: create isolated per-character option fixture {suffix}");
             var roles = store.Characters(account.Id).OrderBy(role => role.Slot).ToArray();
+            store.SaveGameEtcOptions(account.Id, NativeGameOptionPackets.Defaults(), roles[0].Id);
             foreach (var role in roles) _ = store.LoadCharacter(account.Id, role.Id, templates[job], archive);
             bool global = globals.TryGet(job, out var globalDefinition);
             if (global) _ = store.SetTutorialFlag(account.Id, roles[0].Id, 31);
@@ -112,6 +113,15 @@ internal static class NativeCharacterOptionWireSelfTest
                     && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_CHARACTER_OPTION);
                 Check(ack >= 0 && entry > ack && restore > entry,
                     $"job {job}: CMD4/world entry completes before NOTI390");
+                int qp = Array.FindIndex(selected, packet => packet.Class == 0 && packet.Id == 348);
+                int grow = Array.FindIndex(selected, packet => packet.Class == 0 && packet.Id == 446);
+                int visible = Array.FindIndex(selected, packet => packet.Class == 0 && packet.Id == 356);
+                ushort uid = BinaryPrimitives.ReadUInt16LittleEndian(selected[ack].Body.AsSpan(9));
+                Check(qp > entry && grow == qp + 1 && visible == grow + 1 && visible < restore
+                    && selected[grow].Body[0] == (slot == 0 ? 1 : 0)
+                    && BinaryPrimitives.ReadUInt16LittleEndian(selected[visible].Body) == uid
+                    && selected[visible].Body[2] == (slot == 0 ? 3 : 1),
+                    $"job {job}: entry restores the selected character's QP and appearance in native order");
                 var notification = selected[restore];
                 Check(BinaryPrimitives.ReadUInt32LittleEndian(notification.Body) == NativeCharacterOptionPackets.Capacity
                     && notification.Body.AsSpan(4, NativeCharacterOptionPackets.Capacity).SequenceEqual(option),

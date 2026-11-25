@@ -191,9 +191,9 @@ internal sealed class NativeTutorialMonsterDropGenerator
         if (definition.Stackable)
             return _itemFactory.CreateMonsterStackable(definition, 1).Item;
         if (!_items.Definitions.TryGetValue(itemId, out var dropDefinition)
-            || dropDefinition.Rarity > 1 || dropDefinition.SpecialMonsterDrop || dropDefinition.RandomOption)
-            throw new NotSupportedException($"Native assigned object equipment {itemId} needs its rarity/amplifier/random-option owner.");
-        return _itemFactory.CreateObjectSpecificEquipment(definition, _itemFarming.DamagedEquipmentRatio);
+            || dropDefinition.SpecialMonsterDrop || dropDefinition.RandomOption)
+            throw new NotSupportedException($"Native assigned object equipment {itemId} requires special drop or random-option generation.");
+        return _itemFactory.CreateObjectSpecificEquipment(definition, _itemFarming.DamagedEquipmentRatio, _archive);
     }
 
     internal static int? SelectStrictWeighted(IReadOnlyList<NativeDungeonItemRate> items, uint draw)

@@ -14,10 +14,13 @@ internal static class ChannelScript
         {
             var token = tokens[at++];
             if (token.Type != 5) throw new InvalidDataException("频道脚本缺少段落标签。");
+            if (token.Text == "[server]" && (at >= tokens.Count || tokens[at].Type != 2))
+                throw new InvalidDataException("频道脚本缺少大区编号。");
             if (token.Text == "[server]" && serverGroup.HasValue && tokens[at].Integer != serverGroup.Value)
             {
                 at++;
                 while (at < tokens.Count && tokens[at].Type != 5) at++;
+                if (at < tokens.Count && tokens[at].Text == "[/server]") at++;
                 continue;
             }
             text.AppendLine().AppendLine(token.Text);

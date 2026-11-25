@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using Native85Server.Data;
@@ -29,6 +30,11 @@ internal static class NativeMailSelfTest
             Set(path, sender.Id, inserted with { Money = 100000 });
             var item = inserted.Items.Single(item => item.ItemId == candidate.Id);
             NativeMailSendRequest request = new(receiverName, 1000, 0, checked((short)item.Slot), (uint)item.ItemId, 3, Encoding.ASCII.GetBytes("mail contents"), 0);
+            var stale = request with { ItemId = (uint)item.ItemId + 1 };
+            Check(store.SendMail(account.Id, sender.Id, templates[job], archive, stale, now, "stale-item").Error == 17
+                && store.SendMail(account.Id, sender.Id, templates[job], archive, stale with { Money = 100000 }, now, "no-postage").Error == 10
+                && store.MailPage(target.Id, receiver.Id, now.ToUnixTimeSeconds(), new NativeMailCursor(), false).Rows.Count == 0,
+                $"job {job}: insufficient postage takes precedence over a stale attachment and neither sends a package");
             var sent = store.SendMail(account.Id, sender.Id, templates[job], archive, request, now, "send-1");
             Check(sent.Error == 0 && sent.PostalId > 0 && sent.Loaded.State.Money == 97950
                 && sent.Loaded.State.Items.Single(x => x.ItemId == candidate.Id).Count == 7, $"job{job} atomic debit");
@@ -107,6 +113,8 @@ internal static class NativeMailSelfTest
             Console.WriteLine($"PASS profession-{job} native mail atomic send/claim/replay/expiry/capacity");
         }
         VerifyAttachmentMetadata(archive, Path.Combine(directory, "metadata.db"), templates, candidate, now);
+        VerifyBlacklistMigration(Path.Combine(directory, "legacy-blacklist.db"), templates[0]);
+        VerifyAuctionReturnMail(archive, Path.Combine(directory, "auction-returns.db"), templates[0], now);
         VerifyDamagedAttachments(archive, Path.Combine(directory, "damaged.db"), templates[0], candidate, now);
         VerifyUnavailableAttachmentDefinition(archive, directory, templates[0], candidate, now);
         VerifyLongExpiry(Path.Combine(directory, "long-expiry.db"), templates[0], now.ToUnixTimeSeconds());
@@ -115,6 +123,168 @@ internal static class NativeMailSelfTest
         VerifySendReceiptOwnership(archive, Path.Combine(directory, "send-receipt.db"), templates[0], now);
         VerifySkippedSendReceipt(archive, Path.Combine(directory, "skipped-receipt.db"), templates[0], candidate, now);
         VerifySavedLetterPagination(Path.Combine(directory, "saved-letters.db"), templates[0], now.ToUnixTimeSeconds());
+    }
+
+    private static void VerifyBlacklistMigration(string path, CharacterTemplate template)
+    {
+        var store = new LocalStore(path);
+        var owner = store.Login("legacy-list-owner", 20, 1);
+        var targets = store.Login("legacy-list-targets", 20, 1);
+        foreach (string name in new[] { "OldActive", "OldDeleted" })
+            Check(store.Create(targets, Encoding.ASCII.GetBytes(name), template) == 0, "create legacy blacklist target");
+        var roles = store.Characters(targets.Id);
+        var active = roles[0];
+        var deleted = roles[1];
+        var tomorrow = DateTimeOffset.UtcNow.AddDays(2);
+        Check(store.Delete(targets.Id, deleted.Id, deleted.Name, tomorrow) == 0, "soft-delete legacy blacklist target");
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            ALTER TABLE charac_black_list DROP COLUMN occ_time;
+            INSERT INTO charac_black_list VALUES ($owner,$active),($owner,$deleted);
+            """;
+        cmd.Parameters.AddWithValue("$owner", owner.Id);
+        cmd.Parameters.AddWithValue("$active", active.Id);
+        cmd.Parameters.AddWithValue("$deleted", deleted.Id);
+        cmd.ExecuteNonQuery();
+        for (int startup = 0; startup < 2; startup++)
+        {
+            store = new LocalStore(path);
+            var list = store.ReadBlacklist(owner.Id);
+            cmd.CommandText = "SELECT sum(black_point) FROM charac_black_info";
+            Check(list.Count == 1 && list[0].Name.SequenceEqual(active.Name) && list[0].RegisteredUtc == 0
+                && Convert.ToInt32(cmd.ExecuteScalar()) == 1, "legacy list migration preserves only the live target and its point across restart");
+        }
+        Check(store.Delete(targets.Id, active.Id, active.Name, tomorrow) == 0 && store.ReadBlacklist(owner.Id).Count == 0,
+            "deleting the remaining target removes the migrated relationship");
+        cmd.CommandText = "SELECT count(*) FROM charac_black_info";
+        Check(Convert.ToInt32(cmd.ExecuteScalar()) == 0, "deletion cleans the migrated target's points");
+    }
+
+    private static void VerifyAuctionReturnMail(NativePvfArchive archive, string path, CharacterTemplate template, DateTimeOffset now)
+    {
+        var store = new LocalStore(path);
+        var account = store.Login("auction-mail-owner", 20, 1);
+        Check(store.Create(account, "AuctionOwner"u8.ToArray(), template) == 0, "create isolated auction recipient");
+        var role = store.Characters(account.Id).Single();
+        var initial = store.LoadCharacter(account.Id, role.Id, template, archive).State;
+        const int bootsId = 100260012;
+        var boots = NativeItemCatalog.For(archive).Get(bootsId);
+        var itemName = NativeAuctionCatalog.For(archive).Items[bootsId].Name;
+        var attachment = NativeItemFactory.Standalone.CreateDefault(boots, 1, 0) with
+        {
+            Location = "mail", Attributes = 7, Durability = 3, SealState = 1,
+            Identity = new NativeItemIdentity(1, checked((int)now.ToUnixTimeSeconds()), 317)
+        };
+        int[] slots = boots.StorageSlots(initial.InventoryCapacity).ToArray();
+        long created = now.ToUnixTimeSeconds();
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open();
+        // Use the VM's twn locale entries 5, 3 and 100 for the expected letters.
+        foreach (bool expired in new[] { false, true })
+        {
+            int credit = expired ? NativeAuctionCatalog.RegistrationDeposit : 0;
+            byte[] letter = Encoding.UTF8.GetBytes(expired ? $"[拍賣已到期]\n{itemName}的拍賣期已經結束。"
+                : $"[物品已經取消登錄] \n{itemName}的拍賣已經取消。將退還物品. ");
+            int id;
+            if (expired)
+            {
+                id = ExpireGoldListing(store, db, account.Id, role.Id, attachment, letter, credit, created);
+            }
+            else
+            {
+                using var tx = db.BeginTransaction();
+                id = LocalStore.InsertMail(db, tx, role.Id, 0, "拍賣場"u8.ToArray(), letter, credit, attachment, created, 0);
+                tx.Commit();
+            }
+            var page = store.MailPage(account.Id, role.Id, created, new NativeMailCursor(), false);
+            var row = page.Rows.Single(r => r.Id == id);
+            Check(row.SenderId == 0 && row.SenderName.AsSpan().SequenceEqual("拍賣場"u8) && row.Text.SequenceEqual(letter)
+                && row.Item == attachment && row.Money == credit &&
+                NativeMailPackets.List(page, created).AsSpan().IndexOf(letter) >= 0, "auction return attachment and native letter");
+            var filled = slots.Select(s => NativeItemFactory.Standalone.CreateDefault(boots, 1, s));
+            var before = initial with { Money = 500, Items = [..initial.Items.Where(i => i.Location != "main" || !slots.Contains(i.Slot)), ..filled] };
+            NativeMailClaimResult Claim() => store.ClaimMail(account.Id, role.Id, template, archive, (uint)id, created);
+            Set(path, role.Id, before);
+            var full = Claim();
+            Check(full.Error == 4 && full.Loaded.State.Money == before.Money && !PostalClaimed(path, id),
+                "full inventory leaves both auction attachments available");
+            int cap = NativeGoldLimits.Load(archive).AtLevel(role.Level);
+            Set(path, role.Id, initial with { Money = cap });
+            if (expired)
+            {
+                var capped = Claim();
+                Check(capped.Error == 10 && capped.Loaded.State.Money == cap && !PostalClaimed(path, id)
+                    && !capped.Loaded.State.Items.Any(i => i.Identity == attachment.Identity),
+                    "gold cap leaves the expired listing's item and deposit together");
+                Set(path, role.Id, initial with { Money = cap - credit });
+            }
+            var claimed = Claim();
+            var received = claimed.Loaded.State.Items.Single(i => i.Identity == attachment.Identity);
+            Check(claimed.Error == 0 && claimed.Loaded.State.Money == cap && received == (attachment with
+                { Location = "main", Slot = received.Slot }), "auction return preserves the complete equipment instance");
+            var replay = Claim();
+            Check(replay.Error == 21 && JsonSerializer.Serialize(replay.Loaded.State) == JsonSerializer.Serialize(claimed.Loaded.State),
+                "replayed auction mail cannot grant the item or deposit twice");
+        }
+        Console.WriteLine("PASS auction cancellation and expiry mail: item identity, native letter, deposit, cap, full bag and replay");
+    }
+
+    private static int ExpireGoldListing(LocalStore store, SqliteConnection db, int accountId, int characterId,
+        WorldItem attachment, byte[] letter, int deposit, long now)
+    {
+        byte[] key = Convert.FromHexString("89674523010000FF");
+        byte[] display = new byte[87];
+        display[0] = attachment.SealState;
+        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(1), attachment.ItemId);
+        display[5] = attachment.Attributes;
+        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(6), attachment.WireAddInfo);
+        BinaryPrimitives.WriteUInt16LittleEndian(display.AsSpan(10), checked((ushort)attachment.Durability));
+        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(19), attachment.Identity!.ServerId);
+        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(23), attachment.Identity.CreatedUtc);
+        BinaryPrimitives.WriteUInt16LittleEndian(display.AsSpan(27), attachment.Identity.Sequence);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO native_gold_auction_listings(auction_id,seller_id,price,instant_price,expires_utc,item_data)
+              VALUES($key,$owner,-1,1900,$now,$display);
+            INSERT INTO native_gold_auction_escrow(auction_id,seller_id,item_document,deposit,sender_name,expiry_text)
+              VALUES($key,$owner,$item,$deposit,$sender,$letter);
+            CREATE TRIGGER hold_fixture_listing BEFORE DELETE ON native_gold_auction_listings
+              BEGIN SELECT RAISE(IGNORE); END;
+            """;
+        cmd.Parameters.AddWithValue("$key", key);
+        cmd.Parameters.AddWithValue("$owner", characterId);
+        cmd.Parameters.AddWithValue("$now", now);
+        cmd.Parameters.AddWithValue("$display", display);
+        cmd.Parameters.AddWithValue("$item", JsonSerializer.Serialize(attachment));
+        cmd.Parameters.AddWithValue("$deposit", deposit);
+        cmd.Parameters.AddWithValue("$sender", "拍賣場"u8.ToArray());
+        cmd.Parameters.AddWithValue("$letter", letter);
+        cmd.ExecuteNonQuery();
+        Check(store.DueUnbidGoldAuctions(now).Count == 0 && store.ReturnExpiredGoldAuction(key, now) == null,
+            "listing remains open at its exact expiry second");
+        long due = now + 1;
+        Check(store.DueUnbidGoldAuctions(due).Single().SequenceEqual(key), "unbid escrow becomes due");
+        bool rejected = false;
+        try { store.ReturnExpiredGoldAuction(key, due); }
+        catch (InvalidDataException) { rejected = true; }
+        cmd.CommandText = "SELECT (SELECT COUNT(*) FROM native_mail WHERE text=$letter) + (SELECT COUNT(*) FROM native_gold_auction_expirations)";
+        Check(rejected && Equals(cmd.ExecuteScalar(), 0L), "failed listing removal rolls back its return letter");
+        cmd.CommandText = "DROP TRIGGER hold_fixture_listing";
+        cmd.ExecuteNonQuery();
+        var delivery = store.ReturnExpiredGoldAuction(key, due);
+        Check(delivery?.Account == accountId && delivery?.Character == characterId, "expiry notifies the seller");
+        cmd.CommandText = "SELECT COUNT(*) FROM native_gold_auction_escrow WHERE auction_id=$key";
+        Check(Equals(cmd.ExecuteScalar(), 0L) && store.DueUnbidGoldAuctions(due).Count == 0
+            && store.ReturnExpiredGoldAuction(key, due) == null, "expiry consumes escrow once");
+        cmd.CommandText = """
+            SELECT seller_postal_id FROM native_gold_auction_expirations WHERE auction_id=$key AND seller_id=$owner
+            AND expires_utc=$now AND settled_utc=$now+1 AND final_price=-1 AND item_data=$display
+            AND item_document=$item AND deposit=$deposit
+            """;
+        Check(Equals(cmd.ExecuteScalar(), (long)delivery!.Value.PostalId), "expiry history identifies its original item and return letter");
+        return delivery!.Value.PostalId;
     }
 
     private static void VerifySkippedSendReceipt(NativePvfArchive archive, string path,
@@ -447,9 +617,14 @@ internal static class NativeMailSelfTest
         }
 
         string changedStoragePath = Path.Combine(directory, "mail-attachment-changed-storage.pvf");
+        byte[] feedScript = NativePvfFixture.ChangeStringAfter(archive, item.Resource, "[stackable type]", 1, "[feed]");
+        var (table, tagIndex) = NativePvfFixture.AppendTableString(archive, "[packagable]");
+        feedScript = NativePvfFixture.AppendNumericSetting(feedScript, tagIndex, 2, 0);
+        feedScript = NativePvfFixture.AppendNumericSetting(feedScript, tagIndex, 4, BitConverter.SingleToUInt32Bits(1.75f));
         NativePvfFixture.Write(archive, changedStoragePath, new Dictionary<string, byte[]>
         {
-            [item.Resource] = NativePvfFixture.ChangeStringAfter(archive, item.Resource, "[stackable type]", 1, "[feed]")
+            [item.Resource] = feedScript,
+            ["stringtable.bin"] = table
         });
         var storedSender = store.LoadCharacter(sender.Id, senderRole.Id, template, archive).State;
         var storedReceiver = store.LoadCharacter(receiver.Id, receiverRole.Id, template, archive).State;
@@ -469,6 +644,122 @@ internal static class NativeMailSelfTest
                 && issue.PostalId == sent.PostalId && !PostalClaimed(path, sent.PostalId)
                 && JsonSerializer.Serialize(deniedClaim.Loaded.State) == JsonSerializer.Serialize(storedReceiver),
                 "changed storage preserves the original package and reports a distinct cause from an invalid definition");
+            var feedSender = store.Login("feed-sender", 20, 1);
+            var feedReceiver = store.Login("feed-receiver", 20, 1);
+            var feedName = "FeedReceiver"u8.ToArray();
+            Check(store.Create(feedSender, "FeedSender"u8.ToArray(), template) == 0
+                && store.Create(feedReceiver, feedName, template) == 0, "create owners of the isolated feed shipment");
+            int from = store.Characters(feedSender.Id).Single().Id, to = store.Characters(feedReceiver.Id).Single().Id;
+            var bag = store.LoadCharacter(feedSender.Id, from, template, changedStorage).State;
+            Check(LocalStore.TryInsertCreatureFeed(bag, source with { Count = 5 }, definition, out bag, out int feedSlot),
+                "stage a packagable feed in the creature inventory selected by the new PVF");
+            Set(path, from, bag with { Money = 5000 });
+            var singleFeed = new NativeMailSendRequest(feedName, 0, 7, checked((short)feedSlot), (uint)item.Id, 2, [], 0);
+            var mailed = store.SendMail(feedSender.Id, from, template, changedStorage, singleFeed, now, "partial-feed");
+            Check(mailed.Error == 0 && mailed.Loaded.State.Money == 4000 &&
+                mailed.Loaded.State.Items.Single(i => i.Location == "creature").Count == 3, "send part of a creature stack");
+            var batchFeed = new NativeMultiMailSendRequest(feedName, 0, [new(7, (short)feedSlot, (uint)item.Id, 3)], []);
+            var emptied = store.SendMultiMail(feedSender.Id, from, template, changedStorage, batchFeed, now, "remaining-feed");
+            Check(emptied.Error == 0 && emptied.ChangedSlots.Single() == ((byte)7, (short)feedSlot)
+                && emptied.Loaded.State.Money == 3000 && !emptied.Loaded.State.Items.Any(i => i.Location == "creature"),
+                "batch mail debits the remaining stack and retains its source space for the inventory update");
+            var packages = store.MailPage(feedReceiver.Id, to, second, new NativeMailCursor(), false)
+                .Rows.Where(m => m.Item != null).ToArray();
+            Check(packages.Length == 2 && packages.All(m => m.Item!.Location == "creature"), "both feed shipments retain their destination space");
+            foreach (var mail in packages)
+                Check(store.ClaimMail(feedReceiver.Id, to, template, changedStorage, (uint)mail.Id, second).CreatureSlot == 189,
+                    "claim the feed into the native creature inventory");
+            Check(store.LoadCharacter(feedReceiver.Id, to, template, changedStorage).State.Items.Single(i => i.Location == "creature").Count == 5,
+                "single and batch feed claims merge into the same persisted stack");
+            using var resources = new NativePvfResources(changedStoragePath, 1);
+            var letters = new NativeAuctionLetters(directory);
+            var sellerBag = store.LoadCharacter(feedReceiver.Id, to, template, changedStorage).State;
+            Set(path, to, sellerBag with { Money = 22000 });
+            NativeGoldListingRequest listing = new(7, 189, item.Id, 4, -1, 200, 50, new byte[9]);
+            var wrongSpace = store.RegisterGoldAuction(feedReceiver.Id, to, listing with { Space = 0 }, template,
+                resources, letters, second, "wrong-feed-page");
+            Check(wrongSpace.Error == 145 && wrongSpace.Loaded.State.Money == 22000,
+                "a pet-page lot cannot be listed from the ordinary inventory");
+            var posted = store.RegisterGoldAuction(feedReceiver.Id, to, listing, template, resources, letters, second, "feed-lot");
+            Check(posted.Error == 0 && posted.Loaded.State.Money == 12000 &&
+                posted.Loaded.State.Items.Single(i => i.Location == "creature").Count == 1,
+                "the auction takes feed and its deposit atomically");
+            var key = store.GoldAuctionListings(feedReceiver.Id, to).Single().AuctionId;
+            const string auctionIndex = "etc/iteminfo.dat";
+            var removedIndex = changedStorage.Read(auctionIndex);
+            foreach (var token in changedStorage.Tokens(auctionIndex).Where((token, index) =>
+                         index % 6 == 0 && token.Integer == item.Id))
+                removedIndex = NativePvfFixture.ChangeToken(changedStorage, auctionIndex, token, 0, removedIndex);
+            var delistedPath = Path.Combine(directory, "feed-delisted.pvf");
+            NativePvfFixture.Write(changedStorage, delistedPath, new Dictionary<string, byte[]> { [auctionIndex] = removedIndex });
+            using var delisted = new NativePvfResources(delistedPath, 2);
+            var reopened = new LocalStore(path);
+            var refused = reopened.RegisterGoldAuction(feedReceiver.Id, to, listing with { Count = 1 }, template,
+                delisted, letters, second, "delisted-feed");
+            Check(!delisted.Auction.Items.ContainsKey(item.Id) && !delisted.Auction.Items.ContainsKey(0) &&
+                refused.Error == 145 && refused.Loaded.State.Money == 12000,
+                "new registrations immediately respect removal from the auction index");
+            NativeGoldPartialRequest oneFeed = new(50, 1, key, feedName);
+            var refusedPurchase = reopened.BuyGoldAuctionQuantity(feedSender.Id, from, oneFeed, template,
+                delisted, letters, second, "one-feed");
+            Check(refusedPurchase.Error == 154 && refusedPurchase.Loaded.State.Money == 3000,
+                "a new purchase uses the active item index and takes no money when the item is missing");
+            var bought = reopened.BuyGoldAuctionQuantity(feedSender.Id, from, oneFeed, template,
+                resources, letters, second, "one-feed");
+            Check(bought.Error == 0 && bought.Loaded.State.Money == 2950, "purchase part of the pet-page lot");
+            Check(reopened.CancelGoldAuction(feedReceiver.Id, to, key, delisted.Auction, letters, second).Error == 0,
+                "the seller can recover the remaining escrow after removal from the auction index and store reopen");
+            foreach (var (owner, character, count) in new[] { (feedSender, from, 1), (feedReceiver, to, 4) })
+            {
+                var parcel = store.MailPage(owner.Id, character, second + 3600, new NativeMailCursor(), false).Rows
+                    .Single(m => m.Item != null && !m.Claimed);
+                var delivered = store.ClaimMail(owner.Id, character, template, changedStorage, (uint)parcel.Id, second + 3600);
+                Check(parcel.Item!.Location == "creature" && delivered.CreatureSlot == 189 &&
+                    delivered.Loaded.State.Items.Single(i => i.Location == "creature").Count == count,
+                    "the sale and cancellation each deliver their exact quantity to the pet page");
+            }
+            var bidListing = listing with { Count = 1, Price = 30, InstantPrice = 100 };
+            Check(store.RegisterGoldAuction(feedReceiver.Id, to, bidListing, template, resources, letters,
+                second, "legacy-feed").Error == 0, "register a lot for migration and timed settlement");
+            var bidKey = store.GoldAuctionListings(feedReceiver.Id, to).Single().AuctionId;
+            var bid = reopened.BidGoldAuction(feedSender.Id, from, new(40, bidKey, feedName), template,
+                resources, letters, second, "legacy-bid");
+            Check(bid.Error == 0 && bid.Loaded.State.Money == 2910, "accept and reserve an active bid");
+            void RestoreOldEscrowFormat(byte[] lotKey)
+            {
+                using var db = new SqliteConnection($"Data Source={path}");
+                db.Open();
+                using var legacy = db.CreateCommand();
+                legacy.CommandText = "DELETE FROM native_gold_auction_terms WHERE auction_id=$key";
+                legacy.Parameters.AddWithValue("$key", lotKey);
+                Check(legacy.ExecuteNonQuery() == 1, "recreate the pre-migration escrow");
+            }
+            RestoreOldEscrowFormat(bidKey);
+            reopened.BindLegacyGoldAuctionTerms(resources, Console.WriteLine);
+            reopened.BindLegacyGoldAuctionTerms(delisted, Console.WriteLine);
+            var deniedBuyout = reopened.BidGoldAuction(feedSender.Id, from, new(100, bidKey, feedName), template,
+                delisted, letters, second, "delisted-buyout");
+            long end = second + NativeAuctionCatalog.LifetimeSeconds;
+            Check(deniedBuyout.Error == 154 && deniedBuyout.Loaded.State.Money == 2910 &&
+                reopened.SettleExpiredGoldBid(bidKey, end, delisted, letters).Count == 0 &&
+                reopened.SettleExpiredGoldBid(bidKey, end + 1, delisted, letters).Count == 2 &&
+                reopened.SettleExpiredGoldBid(bidKey, end + 1, delisted, letters).Count == 0,
+                "migrated terms survive relisting rules changing and deliver the committed sale exactly once");
+            var sellerMail = reopened.MailPage(feedReceiver.Id, to, end + 3600, new NativeMailCursor(), false);
+            var payment = sellerMail.Rows.Single(mail => mail.Money == 10038);
+            string registeredName = resources.Auction.Items[item.Id].Name;
+            Check(payment.Text.AsSpan().SequenceEqual(letters.Sold(registeredName, 40, 10000, 2, 10038)) &&
+                reopened.ClaimMail(feedReceiver.Id, to, template, changedStorage, (uint)payment.Id, end + 3600).Error == 0,
+                "timed settlement returns the original name, proceeds and deposit in the seller's claimable letter");
+            Check(reopened.RegisterGoldAuction(feedReceiver.Id, to, bidListing, template, resources, letters,
+                end + 3600, "unmigrated-feed").Error == 0, "register a pre-migration cancellation sample");
+            byte[] legacyKey = reopened.GoldAuctionListings(feedReceiver.Id, to).Single().AuctionId;
+            RestoreOldEscrowFormat(legacyKey);
+            reopened.BindLegacyGoldAuctionTerms(delisted, Console.WriteLine);
+            Check(reopened.CancelGoldAuction(feedReceiver.Id, to, legacyKey, delisted.Auction, letters, end + 3600).Error == 0 &&
+                reopened.MailPage(feedReceiver.Id, to, end + 7200, new NativeMailCursor(), false).Rows.Any(mail =>
+                    mail.Item?.ItemId == item.Id && !mail.Claimed && mail.Text.AsSpan().SequenceEqual(letters.ItemLetter(5, registeredName))),
+                "a legacy escrow missing from the current catalog retains the cancellation name in its saved expiry letter");
         }
 
         int oldSlot = Enumerable.Range(9, 40).First(slot => storedReceiver.Items.All(entry => entry.Location != "main" || entry.Slot != slot));

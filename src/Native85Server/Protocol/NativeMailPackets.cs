@@ -4,6 +4,9 @@ namespace Native85Server.Protocol;
 
 internal sealed record NativeMailSendRequest(byte[] Name, uint Money, byte Space, short Slot,
     uint ItemId, int AddInfo, byte[] Text, uint Guild);
+internal sealed record NativeMultiMailItem(byte Space, short Slot, uint ItemId, int AddInfo);
+internal sealed record NativeMultiMailSendRequest(byte[] Name, uint Money,
+    IReadOnlyList<NativeMultiMailItem> Items, byte[] Text);
 internal static class NativeMailPackets
 {
     internal static NativeMailSendRequest ReadSend(byte[] body)
@@ -12,6 +15,20 @@ internal static class NativeMailPackets
         var result = new NativeMailSendRequest(r.Dstr(29), r.U32(), r.Byte(),
             unchecked((short)r.U16()), r.U32(), r.I32(), r.Dstr(511), r.U32());
         r.EndWithCipherTail(); return result;
+    }
+    internal static NativeMultiMailSendRequest ReadMultiSend(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        byte[] name = reader.Dstr(29);
+        uint money = reader.U32();
+        int count = reader.Byte();
+        if (count > 10) throw new InvalidDataException("批量邮件物品数量超出原生范围。");
+        var items = new NativeMultiMailItem[count];
+        for (int index = 0; index < count; index++)
+            items[index] = new(reader.Byte(), unchecked((short)reader.U16()), reader.U32(), reader.I32());
+        byte[] text = reader.Dstr(255);
+        reader.EndWithCipherTail();
+        return new(name, money, items, text);
     }
     internal static uint ReadId(byte[] body)
     { var r = new PacketReader(body); uint id = r.U32(); r.EndWithCipherTail(); return id; }
@@ -45,15 +62,15 @@ internal static class NativeMailPackets
             w.I32(row.Id); w.Dstr(row.SenderName); w.I32(row.Money); w.I32(item?.ItemId ?? 0);
             w.Byte(item?.SealState is > 0 ? (byte)1 : (byte)0); w.I32(item?.WireAddInfo ?? 0);
             w.U16(checked((ushort)(item?.Durability ?? 0))); w.Byte(item?.Attributes ?? 0);
-            w.I32(0); w.Byte(0); w.U16(0); // ordinary item extend/amplification
+            w.I32(0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
             w.I32(0); w.Byte(0); // Chronicle, empty random-option vector
             w.Byte(0); w.Byte(0); w.U16(0); w.Byte(0); // current EXE's ordinary detail tail
             // The database keeps the exact expiration. Bound only the display duration.
             w.I32(row.ExpiresUtc == 0 ? 0 : (int)Int128.Clamp((Int128)row.ExpiresUtc - now, 1, int.MaxValue));
-            w.I32(row.Id);
+            w.I32(row.LetterId);
         }
         w.U16(checked((ushort)Math.Min(ushort.MaxValue, page.Pending)));
-        var packageIds = packages.Select(row => row.Id).ToHashSet();
+        var packageIds = packages.Select(row => row.LetterId).ToHashSet();
         var letters = page.Rows.Where(row => row.LetterState is 1 or 2)
             .OrderBy(row => !packageIds.Contains(row.Id)).Concat(page.SavedLetters).ToArray();
         w.U16(checked((ushort)letters.Length));

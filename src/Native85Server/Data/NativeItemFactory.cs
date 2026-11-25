@@ -43,17 +43,19 @@ internal sealed class NativeItemFactory
         return new(item, AmplifierResolved: true);
     }
 
-    internal WorldItem CreateObjectSpecificEquipment(NativeItemDefinition definition, int damagedEquipmentRatio)
+    internal WorldItem CreateObjectSpecificEquipment(NativeItemDefinition definition, int damagedEquipmentRatio, NativePvfArchive archive)
     {
         if (definition.Stackable || definition.InventoryCategory != 1 || definition.RandomOption
-            || definition.AttachType != "[free]"
+            || definition.AttachType is not ("[free]" or "[trade]" or "[trade delete]" or "[account]")
             || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22)
             || definition.Durability <= 0)
-            throw new InvalidDataException("Native type1 object factory only supports ordinary free equipment.");
+            throw new InvalidDataException("Native type1 object factory requires ordinary unsealed equipment.");
 
         // CObjectDrop's assigned/dungeon routes call create_item(1, item, 1):
         // seed add_info before make_item, then consume only the type1 endurance draw.
         var item = CreateDefault(definition, 1, 0, addInfo: 1);
+        item = NativeAmplificationCatalog.For(archive).GenerateDropOption(definition, item,
+            NativeEquipmentUpgradeRules.For(archive, amplified: true), _random.GetRandInt);
         int randomValue = _random.GetRandInt(100);
         return item with { Durability = DamagedEndurance(definition.Durability, damagedEquipmentRatio, randomValue) };
     }
@@ -99,7 +101,8 @@ internal sealed class NativeItemFactory
     {
         if (count <= 0 || enforceStackLimit && count > definition.StackLimit || !definition.Stackable && count != 1)
             throw new InvalidDataException("原生物品创建数量与类型不符。");
-        if (definition.InventoryCategory is 5 or 6 or 7 or 8 || definition.RandomOption)
+        if (definition.InventoryCategory is 5 or 6 or 8
+            || definition.InventoryCategory == 7 && definition.StackableType != "[feed]" || definition.RandomOption)
             throw new InvalidDataException("该物品须由独立宠物、时装或随机词条创建 owner 处理。");
         lock (_gate)
         {

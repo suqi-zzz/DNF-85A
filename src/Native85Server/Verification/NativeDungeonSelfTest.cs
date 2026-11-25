@@ -25,6 +25,11 @@ internal static class NativeDungeonSelfTest
             && worlds.AtArea(towns, 17, 0) == null && worlds.Maps[1].HasDungeon(1500) && !worlds.Maps[1].HasDungeon(3),
             "actual town dungeon gates resolve their own world map and membership");
         var catalog = NativeDungeonCatalog.For(archive); var lorien = catalog.Get(1);
+        var lorienOwner = fixture with { State = fixture.State with { Village = 1, Area = 2 } };
+        Check(NativeSoloDungeon.CheckEntry(archive, lorienOwner, lorien, 0) == 0
+            && NativeSoloDungeon.CheckEntry(archive, lorienOwner with { State = lorienOwner.State with { Area = 0 } }, lorien, 0) == 8
+            && NativeSoloDungeon.CheckEntry(archive, lorienOwner, lorien, 1) == 19,
+            "ordinary Lorien admission binds the character gate, world-map membership, level and PVF fixed difficulty");
         var rewardRules = NativeClearRewardRules.Load(archive); var rankRules = NativeDungeonRankRules.Load(archive);
         Check(rewardRules.DropProbabilities.Count == 6 && rewardRules.DropProbabilities["default"][0] == new NativeClearDropProbability(1, 15, 9000)
             && rewardRules.ItemTypeProbabilities.SequenceEqual(new[] { 0, 9500, 0, 500 })
@@ -83,7 +88,8 @@ internal static class NativeDungeonSelfTest
         foreach (var start in maze.Starts)
         foreach (var boss in maze.Bosses)
         {
-            var scene = NativeDungeonSceneLoader.Load(archive, fixture.Character.Job, lorien, maze, start, boss, maps);
+            var scene = NativeDungeonSceneLoader.Load(archive, fixture.Character.Job, lorien, maze, start, boss, maps)
+                with { OrdinaryDungeon = true };
             Check(scene.DungeonId == 1 && scene.StartX == start.X && scene.StartY == start.Y
                 && scene.BossX == boss.X && scene.BossY == boss.Y && scene.Monsters.Count > 0,
                 $"build real ordinary map and monster candidates for start {start} / boss {boss}");

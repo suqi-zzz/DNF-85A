@@ -69,7 +69,7 @@ internal sealed partial class LocalStore
                 || request.Multiplier <= 0 || (definition.Grade != 4 && request.Multiplier != 1)) return Reject(22);
             int multiplier = request.Multiplier;
             if (definition.RewardType != "[item]" || definition.HasComplexReward
-                || definition.TriggerType is not ("[seeking]" or "[seek n meet npc]" or "[condition under clear]" or "[hunt monster]" or "[clear map]" or "[meet npc]"
+                || !definition.ChecksOwnedItemIndex && definition.TriggerType is not ("[seeking]" or "[seek n meet npc]" or "[condition under clear]" or "[hunt monster]" or "[clear map]" or "[meet npc]"
                     or "[hunt enemy]" or "[use item]" or "[amplify item]"))
                 throw new InvalidDataException("该任务的条件扣物或选择/特殊奖励尚待对应原生 owner，本次未领奖。");
             var deliver = definition.RewardsFor(loaded).Select(item => item.ItemId == 0
@@ -94,8 +94,11 @@ internal sealed partial class LocalStore
                 if (!removed.Complete || removed.Removed.Count is 0 or > byte.MaxValue) return Reject(17);
                 beforeReward = removed.State; consumed = removed.Removed;
             }
-            var reward = rules.Calculate(definition, loaded.Character.Level);
+            var reward = rules.Calculate(definition, loaded.Character.Level, loaded.State.HelpControlRatio);
             var upgraded = NativeExperience.Add(loaded with { State = beforeReward }, reward.Experience, template, archive);
+            // CUser::quest_reward restores stamina before sending the level-up USERINFO.
+            if (upgraded.Character.Level > loaded.Character.Level && upgraded.State.Stamina < 100)
+                upgraded = upgraded with { State = upgraded.State with { Stamina = 100 } };
             var requested = new List<(int ItemId, int Count)>();
             foreach (var item in deliver)
             {
@@ -113,8 +116,8 @@ internal sealed partial class LocalStore
                 moneyAdded = checked(moneyAdded + amount); grants.Add(new(0, 0, amount));
             }
             if (grants.Count > byte.MaxValue) throw new InvalidDataException("任务插入物品记录超出原生回调数量范围。");
-            long questPoints = (long)inserted.State.QuestPoints + definition.QuestPoint;
-            long questPieces = (long)inserted.State.QuestPieces + definition.QuestPiece;
+            long questPoints = (long)inserted.State.QuestPoints + Math.Max(0, definition.QuestPoint);
+            long questPieces = (long)inserted.State.QuestPieces + Math.Max(0, definition.QuestPiece);
             if (questPoints is < 0 or > int.MaxValue || questPieces is < 0 or > int.MaxValue)
                 throw new InvalidDataException($"任务 {definition.Id} 的点数或碎片奖励超出本地保存范围。");
             byte[] cleared = (byte[])inserted.State.ClearedQuests.Clone();
@@ -165,9 +168,15 @@ internal sealed partial class LocalStore
             // Native check_quest_type_condition permits these ordinary
             // trigger families directly. Other families require inventory,
             // map/authentication or event context and are not made true here.
-            if (request.Command != 33 || quest == null || definition == null || definition.TriggerType is not
-                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]" or "[seek n meet npc]")
-                || quest.AcceptedTrigger?.Matches(definition) == false)
+            if (request.Command != 33 || quest == null || definition == null || quest.AcceptedTrigger?.Matches(definition) == false)
+                return new(loaded, 22, 0);
+            if (definition.ChecksOwnedItemIndex)
+            {
+                if (request.TriggerFlags != 1 && !OwnsQuestItemCandidate(loaded.State, definition.Conditions, NativeItemCatalog.For(archive)))
+                    return new(loaded, 22, 0);
+            }
+            else if (definition.TriggerType is not
+                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]" or "[seek n meet npc]"))
                 return new(loaded, 22, 0);
             int packed = ApplyQuestTrigger(quest.Trigger, request.TriggerFlags, request.Add);
             var updated = loaded.State with { ActiveQuests = loaded.State.ActiveQuests.Select(entry =>
@@ -176,6 +185,18 @@ internal sealed partial class LocalStore
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0, packed);
         }
+    }
+    internal static bool OwnsQuestItemCandidate(WorldState state, int[] candidates, NativeItemCatalog catalog)
+    {
+        if (candidates.Length == 0 || candidates.Any(id => id <= 0 || !catalog.Contains(id))) return false;
+        foreach (var item in state.Items)
+        {
+            if (!candidates.Contains(item.ItemId)) continue;
+            if (item.Location == "equipment" && item.Slot is >= 0 and < 27) return true;
+            if (item.Location == "main" && (item.Slot is >= 3 and <= 8 ||
+                catalog.Get(item.ItemId).StorageSlots(state.InventoryCapacity).Contains(item.Slot))) return true;
+        }
+        return false;
     }
     internal static int ApplyQuestTrigger(int packed, byte flags, bool add)
     {

@@ -6,6 +6,39 @@ internal sealed record TownAreaMoveResult(LoadedCharacter Loaded, byte Error, by
 
 internal sealed partial class LocalStore
 {
+    internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
+        NativeBlacklistRules blacklist, long now)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var transaction = db.BeginTransaction();
+            RefreshBlacklistPoints(db, transaction, characterId, blacklist, now);
+            var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            var state = loaded.State.AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+            if (!towns.Towns.TryGetValue(state.Village, out var town))
+                throw new InvalidDataException($"角色所在城镇 {state.Village} 不在当前 PVF 中。");
+            if (town.Areas.TryGetValue(town.GateArea, out var gate))
+            {
+                state = state with { Area = gate.Id };
+                if (gate.Type == "[gate]")
+                {
+                    if (gate.Arguments.Length < 2)
+                        throw new InvalidDataException($"城镇入口缺少出生坐标：{town.Resource} area={gate.Id}");
+                    state = state with { X = gate.Arguments[0], Y = gate.Arguments[1] };
+                }
+            }
+            if (state != loaded.State)
+            {
+                ValidateWorldState(loaded.Character, state);
+                SaveWorldDocument(db, transaction, characterId, state);
+                loaded = loaded with { State = state };
+            }
+            transaction.Commit();
+            return loaded;
+        }
+    }
+
     internal TownAreaMoveResult MoveTownArea(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, TownAreaRequest request, bool pvpChannel)
     {

@@ -113,9 +113,17 @@ internal static class NativeTownDirectionWireSelfTest
                 await client.Send(7, []); await client.ReadUntil(1, 7);
                 first = client.Seen.Count;
                 await client.Select(); await Barrier(client);
-                CheckArea(client.Seen.Skip(first).ToArray(), WorldUid(client.Seen), 786, 160, 8, job);
-                Check(new LocalStore(database).LoadCharacter(account.Id, role.Id, templates[job], archive).State.Direction == 8,
-                    $"job {job}: reselection and a reopened store retain direction8 rather than normalizing it");
+                var gate = town.Areas[town.GateArea];
+                var entry = client.Seen.Skip(first).Single(packet => packet.Class == 0
+                    && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS);
+                var restored = new LocalStore(database).LoadCharacter(account.Id, role.Id, templates[job], archive);
+                Check(entry.Body[0] == town.Id && entry.Body[1] == gate.Id
+                    && BinaryPrimitives.ReadUInt16LittleEndian(entry.Body.AsSpan(6)) == gate.Arguments[0]
+                    && BinaryPrimitives.ReadUInt16LittleEndian(entry.Body.AsSpan(8)) == gate.Arguments[1]
+                    && entry.Body[10] == 8 && restored.State.Area == gate.Id
+                    && restored.State.X == gate.Arguments[0] && restored.State.Y == gate.Arguments[1]
+                    && restored.State.Direction == 8,
+                    $"job {job}: reselection publishes and persists the current town's PVF gate and coordinates");
             }
             catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException)
             {
@@ -139,7 +147,7 @@ internal static class NativeTownDirectionWireSelfTest
         Console.WriteLine("PASS all-12-job encrypted Seria exit with native direction5, byte-valued town movement, exact area notifications, unknown-area rejection and direction8 reselection persistence");
     }
 
-    private static byte[] Area(byte area, byte direction)
+    internal static byte[] Area(byte area, byte direction)
     {
         using var packet = new PacketWriter();
         packet.Byte(1); packet.Byte(area); packet.U16(785); packet.U16(158); packet.Byte(direction);

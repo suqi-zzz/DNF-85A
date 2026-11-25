@@ -64,6 +64,9 @@ internal static class NativeDungeonRewardPacketSelfTest
         var tired = role with { State = role.State with { Fatigue = role.State.MaximumFatigue } };
         Check(Convert.ToHexString(DungeonRewardPackets.OrdinaryCardRights([role, tired, null, null]))
             == "0101000000FFFFFFFF0000000000000000", "ordinary rights contain all eight u16 values including absent and exhausted seats");
+        var lowered = role with { State = tired.State with { MaximumFatigue = (ushort)(tired.State.Fatigue - 1) } };
+        Check(BitConverter.ToUInt16(DungeonRewardPackets.OrdinaryCardRights([lowered, null, null, null]), 1) == 1,
+            "ordinary card rights compare for equality when a changed event cap falls below consumed fatigue");
         byte[] selected = DungeonRewardPackets.SelectedCards([new(0, 0, new(50, potion), 1),
             new(255, 255, null, 0), new(255, 255, null, 0), new(255, 255, null, 0)]);
         Check(selected.Length == 49 && selected[0] == 1 && selected[1] == 0 && selected[2] == 0 && selected[3] == 2

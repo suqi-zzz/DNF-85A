@@ -14,6 +14,12 @@ internal sealed record ScriptToken(byte Type, uint Raw, string? Text)
     internal int SourceOffset { get; init; } = -1;
     internal int Integer => unchecked((int)Raw);
     internal float Float => BitConverter.Int32BitsToSingle(Integer);
+    internal int ScanInt(string field) => Type switch
+    {
+        2 or 3 => Integer,
+        4 when (double)Float is >= int.MinValue and <= int.MaxValue => (int)Float,
+        _ => throw new InvalidDataException($"PVF 整数无效：{SourcePath} {field}")
+    };
 }
 
 internal static class NativePvfSections

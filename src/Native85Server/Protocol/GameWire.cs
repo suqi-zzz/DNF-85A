@@ -50,10 +50,18 @@ internal sealed class GameWire : IDisposable
             throw new InvalidDataException($"85A C2S CRC 不符：id={header.Type} seq={header.Sequence}");
         return plain;
     }
-    internal byte[] Encode(byte packetClass, ushort id, byte[] payload)
+    // PacketBuf::finalize produces the whole logical packet consumed by the SDK.
+    // It has no per-connection state. Both checksums cover payload bytes only.
+    internal static byte[] FinalizePacket(byte packetClass, ushort id, byte[] payload)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        bool hello = packetClass == 0 && id == (ushort)NotificationType.ENUM_NOTIPACKET_CHANNELINFO;
+        byte[] plain = AppendPayloadHash(payload);
+        byte[] body = CompressIfRequired(id, plain);
+        uint checksum = Crc(plain);
+        return Frame(packetClass, id, body, checksum, ReferenceEquals(plain, body) ? checksum : Crc(body));
+    }
+
+    private static byte[] AppendPayloadHash(byte[] payload)
+    {
         byte[] body = payload;
         if (body.Length is > 0 and <= 400)
         {
@@ -64,14 +72,25 @@ internal sealed class GameWire : IDisposable
             body[^2] = (byte)(hash[2] ^ hash[14] ^ hash[4] ^ hash[6] ^ 0x1A);
             body[^1] = (byte)(hash[3] ^ hash[11] ^ hash[7] ^ hash[15] ^ 0xBF);
         }
-        if (packetClass == 0 && id is 2 or 9 or 87)
-        {
-            using var stream = new MemoryStream();
-            using (var zlib = new ZLibStream(stream, CompressionLevel.Optimal, true)) zlib.Write(body);
-            body = stream.ToArray();
-        }
+        return body;
+    }
+
+    private static byte[] CompressIfRequired(ushort id, byte[] body)
+    {
+        if (id is not (2 or 9 or 87)) return body;
+        using var stream = new MemoryStream();
+        using (var zlib = new ZLibStream(stream, CompressionLevel.Optimal, true)) zlib.Write(body);
+        return stream.ToArray();
+    }
+
+    internal byte[] Encode(byte packetClass, ushort id, byte[] payload)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        byte[] body = CompressIfRequired(id, AppendPayloadHash(payload));
+        bool hello = packetClass == 0 && id == (ushort)NotificationType.ENUM_NOTIPACKET_CHANNELINFO;
         if (hello)
         {
+            if (ReferenceEquals(body, payload)) body = payload.ToArray();
             // Encryption::Encrypt(seed=0) derives BOTH fields from 71646901.
             // 0x04453EB5 gives mask B5 and rotate count 6, not 3.
             const uint initialValue = 71646901;
@@ -83,11 +102,30 @@ internal sealed class GameWire : IDisposable
         else body = Transform(id, body, false);
         uint crc = Crc(body);
         uint pi = native85_send_hash(_context, body, (uint)body.Length, hello ? 1 : 0);
+        return Frame(packetClass, id, body, crc, (pi << 8) | (crc & 255));
+    }
+
+    // CUser::AntibotSend and Inter_Antibot_SendBufferClient use finalize(false).
+    // The SDK owns the payload transform. Only the outer packet advances the PI sender.
+    internal byte[] EncodeSdkNotification(NotificationType type, byte[] payload)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (type is not (NotificationType.ENUM_NOTIPACKET_DPROTO or NotificationType.ENUM_NOTIPACKET_ANTIBOT))
+            throw new ArgumentOutOfRangeException(nameof(type));
+        byte[] frame = FinalizePacket(0, (ushort)type, payload);
+        byte[] body = frame[15..];
+        uint pi = native85_send_hash(_context, body, (uint)body.Length, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(11), (pi << 8) | frame[11]);
+        return frame;
+    }
+
+    private static byte[] Frame(byte packetClass, ushort id, byte[] body, uint firstChecksum, uint secondChecksum)
+    {
         byte[] frame = new byte[15 + body.Length]; frame[0] = packetClass;
         BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(1), id);
         BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(3), (uint)frame.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(7), crc);
-        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(11), (pi << 8) | (crc & 255));
+        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(7), firstChecksum);
+        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(11), secondChecksum);
         body.CopyTo(frame, 15); return frame;
     }
     internal static uint Crc(ReadOnlySpan<byte> bytes)

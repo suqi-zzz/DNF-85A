@@ -1,9 +1,9 @@
 namespace Native85Server.Data;
 
-internal sealed record StartingItem(string Location, int Slot, int ItemId);
 internal sealed record CharacterTemplate(byte Job, string Resource, int StartTown,
-    IReadOnlyDictionary<string, float> InitialStats, IReadOnlyList<StartingItem> StartingItems,
-    byte[] StatBytes, IReadOnlyList<InitialSkill> Skills, InitialTown Town, int InitialSp);
+    IReadOnlyDictionary<string, float> InitialStats, IReadOnlyList<WorldItem> StartingItems,
+    byte[] StatBytes, IReadOnlyDictionary<(int Parent, int Stage), byte[]> GrowthRows,
+    IReadOnlyList<InitialSkill> Skills, InitialTown Town, int InitialSp);
 
 internal static class CharacterTemplates
 {
@@ -26,39 +26,59 @@ internal static class CharacterTemplates
             string path = "character/" + list[at + 1].Text!;
             var tokens = archive.Tokens(path);
             var stats = new Dictionary<string, float>();
-            var equipment = new Dictionary<string, int>();
-            bool initial = false, createItems = false; int town = 1;
+            bool initial = false;
+            int town = 1;
             for (int i = 0; i < tokens.Count; i++)
             {
                 var token = tokens[i];
                 if (token.Type == 5)
                 {
                     if (token.Text == "[initial value]") initial = true;
-                    else if (token.Text?.StartsWith("[growtype ", StringComparison.Ordinal) == true) initial = false;
-                    if (token.Text == "[create equipment list]") createItems = true;
-                    else if (token.Text == "[/create equipment list]") createItems = false;
-                    if (token.Text == "[start town]" && i + 1 < tokens.Count && tokens[i + 1].Type == 2)
-                        town = tokens[i + 1].Integer;
+                    else if (token.Text is "[awakening 1]" or "[awakening 2]" ||
+                        token.Text is "[growtype 1]" or "[growtype 2]" or "[growtype 3]"
+                            or "[growtype 4]" or "[growtype 5]" or "[growtype 6]") initial = false;
+                    if (token.Text == "[start town]")
+                    {
+                        if (i + 1 >= tokens.Count || (town = tokens[i + 1].ScanInt("[start town]")) is <= 0 or > byte.MaxValue)
+                            throw new InvalidDataException($"{path} 的 [start town] 必须在 1..255 范围内。");
+                    }
                     if (initial && token.Text != "[skill]" && i + 1 < tokens.Count && tokens[i + 1].Type is 2 or 4 && token.Text != null)
                         stats[token.Text] = tokens[i + 1].Type == 4 ? tokens[i + 1].Float : tokens[i + 1].Integer;
                 }
-                else if (createItems && token.Type == 7 && i + 1 < tokens.Count && tokens[i + 1].Type == 2)
-                    equipment[token.Text!] = tokens[++i].Integer;
             }
-            if (!stats.TryGetValue("[HP MAX]", out float hp) || hp <= 0
-                || !equipment.TryGetValue("[coat]", out int coat)
-                || !equipment.TryGetValue("[pants]", out int pants)
-                || !equipment.TryGetValue("[weapon]", out int weapon)
-                || coat <= 0 || pants <= 0 || weapon <= 0)
+            if (!stats.TryGetValue("[HP MAX]", out float hp) || hp <= 0)
                 throw new InvalidDataException($"85A 职业初始定义不完整：{path}");
-            // Native 85A slots are weapon=11, coat=13, pants=15. The user
-            // requests an equipped starting weapon instead of a bag gift.
-            StartingItem[] items = [new("equipment", 13, coat), new("equipment", 15, pants), new("equipment", 11, weapon)];
-            int startTown = town > 0 ? town : 1; // original create owner uses 1 when the .chr has no start town
-            result.Add(job, new CharacterTemplate(job, path, startTown, stats, items,
-                NativeCharacterInitialData.StatBytes(stats, resource: path), NativeCharacterInitialData.Skills(archive, job, tokens, path),
-                NativeCharacterInitialData.Town(archive, startTown), NativeCharacterInitialData.InitialSp(archive)));
+            result.Add(job, new CharacterTemplate(job, path, town, stats, StartingEquipment(tokens, path, NativeItemCatalog.For(archive)),
+                NativeCharacterInitialData.StatBytes(stats, resource: path), NativeCharacterInitialData.GrowthRows(tokens, path),
+                NativeCharacterSkillGrants.For(archive).StartingSkills(job, path),
+                NativeCharacterInitialData.Town(archive, town), NativeCharacterInitialData.SpAtLevelUp(archive, 1)));
         }
         return result;
+    }
+
+    private static WorldItem[] StartingEquipment(IReadOnlyList<ScriptToken> tokens, string path, NativeItemCatalog catalog)
+    {
+        const string tag = "[create equipment list]";
+        int at = NativePvfSections.FindUnique(tokens, path, tag) + 1;
+        var ids = new Dictionary<string, int>();
+        while (at < tokens.Count && tokens[at].Type == 7)
+        {
+            string? kind = tokens[at++].Text;
+            if (kind is not ("[coat]" or "[pants]" or "[weapon]") || at >= tokens.Count)
+                throw new InvalidDataException($"{path} 的 {tag} 装备行无效。");
+            int id = tokens[at++].ScanInt(tag);
+            if (id <= 0 || !ids.TryAdd(kind, id))
+                throw new InvalidDataException($"{path} 的 {tag} 装备行无效或重复：{kind}。");
+        }
+        if (ids.Count != 3 || at >= tokens.Count || tokens[at] is not { Type: 5, Text: "[/create equipment list]" })
+            throw new InvalidDataException($"{path} 的 {tag} 缺少装备或结束标记。");
+        WorldItem Equipment(string kind, int slot)
+        {
+            var definition = catalog.Get(ids[kind]);
+            if (definition.Stackable || definition.EquipmentSlot != slot)
+                throw new InvalidDataException($"{path} 的 {tag} 物品 {definition.Id} 与装备部位 {kind} 不符。");
+            return new WorldItem("equipment", slot, definition.Id, 1, definition.Durability);
+        }
+        return [Equipment("[coat]", 13), Equipment("[pants]", 15), Equipment("[weapon]", 11)];
     }
 }

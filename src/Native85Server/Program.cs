@@ -19,6 +19,7 @@ internal static class Program
             Console.WriteLine("--selftest-pvf-runtime [原生PVF路径]：验证隔离 PVF 替换、缓存和业务读取。");
             Console.WriteLine("--selftest [原生PVF路径]：验证协议、PVF 资源与模拟端状态机。");
             Console.WriteLine("--selftest-wire [原生PVF路径]：只验证隔离数据库内的加密协议回环。");
+            Console.WriteLine("--selftest-stamina [原生PVF路径]：验证隔离账号的 85A 在线体力/幸运点分钟计时器。");
             Console.WriteLine("--selftest-equipment-wire [原生PVF路径]：验证原生PVF普通装备掉落/拾取的加密TCP路径。");
             Console.WriteLine("--selftest-town-wire [原生PVF路径]：只验证城镇加密协议链，不进入副本。");
             Console.WriteLine("--selftest-quest [原生PVF路径]：只验证任务条件、奖励与 NPC 可接任务通知。");
@@ -32,7 +33,7 @@ internal static class Program
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
         }
-        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
+        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-stamina" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
         {
             Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
             return 2;
@@ -105,6 +106,16 @@ internal static class Program
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_WIRE_SELFTEST：通过。");
             }
+            if (args[0] == "--selftest-stamina")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var channel = ChannelCatalog.Enabled(archive).Single(value =>
+                    value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
+                Verification.NativeNetworkRecoverySelfTest.RunStaminaTimer(archive,
+                    Path.Combine(workspace.Root, "stamina-timer"), templates, channel).GetAwaiter().GetResult();
+                workspace.Complete();
+            }
             if (args[0] == "--selftest-equipment-wire")
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
@@ -124,6 +135,12 @@ internal static class Program
                     value.ServerGroup == ChannelCatalog.ActiveServerGroup && value.ChannelId == 11);
                 Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(workspace.Root, "town-wire"),
                     templates, channel, townOnly: true).GetAwaiter().GetResult();
+                Verification.NativeNetworkRecoverySelfTest.RunNpcCashPurchase(archive,
+                    Path.Combine(workspace.Root, "npc-cash-purchase"), templates, channel).GetAwaiter().GetResult();
+                Verification.NativeNetworkRecoverySelfTest.RunLimitedNpcPurchase(archive,
+                    Path.Combine(workspace.Root, "limited-npc-purchase"), templates[0], channel).GetAwaiter().GetResult();
+                Verification.NativeEquipmentUpgradeWireSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "equipment-upgrade-wire"), templates, channel).GetAwaiter().GetResult();
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_TOWN_WIRE_SELFTEST：通过。");
             }
@@ -153,6 +170,8 @@ internal static class Program
                 var templates = CharacterTemplates.Load(archive);
                 Verification.NativeTownEconomySelfTest.Run(archive,
                     Path.Combine(workspace.Root, "town"), templates);
+                Verification.NativeEquipmentUpgradeSelfTest.Run(archive,
+                    Path.Combine(workspace.Root, "equipment-upgrade"), templates);
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_TOWN_SELFTEST：通过。");
             }
@@ -229,7 +248,9 @@ internal static class Program
                 string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
                 string logs = Path.Combine(Directory.GetParent(data)!.FullName, "logs"); Directory.CreateDirectory(logs);
                 await using var log = new StreamWriter(Path.Combine(logs, "server.log"), false, new UTF8Encoding(false)) { AutoFlush = true };
-                await using var host = new ServerHost(archive, data, log, checkoutResetHour: checkoutResetHour);
+                var stunEndpoints = NativeChannelSchedule.Load(data).StunEndpoints;
+                await using var stun = stunEndpoints.Count == 0 ? null : new NativeStunService(stunEndpoints);
+                await using var host = new ServerHost(archive, data, log, checkoutResetHour: checkoutResetHour) { Stun = stun };
                 archive.Dispose(); // runtime owns immutable generations; release the original path for PVF editors
                 using var cancellation = new CancellationTokenSource();
                 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
@@ -328,8 +349,8 @@ internal static class Program
             catch (InvalidDataException) { rejected = true; }
             Require(rejected, "CMD470 cipher rounding that leaves more than 15 tail bytes is rejected");
         }
-        byte[] femaleLevelThree = NativeCharacterInitialData.UnadvancedStatBytes(archive, templates[11], 3);
-        byte[] femaleLevelFifty = NativeCharacterInitialData.UnadvancedStatBytes(archive, templates[11], 50);
+        byte[] femaleLevelThree = NativeCharacterInitialData.UnadvancedStatBytes(templates[11], 3);
+        byte[] femaleLevelFifty = NativeCharacterInitialData.UnadvancedStatBytes(templates[11], 50);
         Require(BinaryPrimitives.ReadUInt32LittleEndian(femaleLevelThree) == 2500
             && BinaryPrimitives.ReadUInt16LittleEndian(femaleLevelThree.AsSpan(8)) == 162
             && BinaryPrimitives.ReadUInt32LittleEndian(femaleLevelFifty) == 21300
@@ -471,16 +492,18 @@ internal static class Program
             dates.CommandText = """
                 UPDATE accounts SET created_utc=$registration WHERE id=$account;
                 UPDATE characters SET created_utc=$creation WHERE id=$character;
+                UPDATE character_world_state SET document=json_set(document,'$.CreatedUtc',$creation)
+                    WHERE character_id=$character;
                 """;
             dates.Parameters.AddWithValue("$registration", futureRegistration);
             dates.Parameters.AddWithValue("$creation", latestWireTime);
             dates.Parameters.AddWithValue("$account", originalLogin.Id);
             dates.Parameters.AddWithValue("$character", futureRoleId);
-            dates.ExecuteNonQuery();
+            Require(dates.ExecuteNonQuery() == 3, "seed both creation-time records and the account registration time");
         }
         var futureAccount = secondLoginStore.Login(originalLogin.Login, originalLogin.Age, originalLogin.Sex);
         var futureCharacter = secondLoginStore.LoadCharacter(futureAccount.Id, futureRoleId, templates[0], archive);
-        byte[] futureSelect = LobbyPackets.SelectResult(futureCharacter, futureAccount.CreatedUtc, 42);
+        byte[] futureSelect = LobbyPackets.SelectResult(futureCharacter, futureAccount.CreatedUtc, 42, 0);
         Require(futureAccount.CreatedUtc == futureRegistration && futureCharacter.State.CreatedUtc == latestWireTime
             && futureSelect.Length == 170
             && BinaryPrimitives.ReadUInt32LittleEndian(futureSelect.AsSpan(1)) == futureRegistration
@@ -490,7 +513,7 @@ internal static class Program
         bool unrepresentableTimeRejected = false;
         try
         {
-            _ = LobbyPackets.SelectResult(futureCharacter, latestWireTime + 1, 42);
+            _ = LobbyPackets.SelectResult(futureCharacter, latestWireTime + 1, 42, 0);
         }
         catch (InvalidDataException) { unrepresentableTimeRejected = true; }
         Require(unrepresentableTimeRejected, "CMD4 rejects dates beyond its four-byte fields without wrapping");
@@ -536,8 +559,8 @@ internal static class Program
         const ushort worldUid = 42;
         var worldTown = NativeTownCatalog.For(archive).Towns[loadedWorld.State.Village];
         var worldPackets = WorldPackets.Enter(loadedWorld, worldUid, worldChannel, account,
-            worldTown, NativeQuestCatalog.Load(archive));
-        var selectSuccess = LobbyPackets.SelectResult(loadedWorld, account.CreatedUtc, worldUid);
+            worldTown, NativeQuestCatalog.Load(archive), NativeSkillCatalog.For(archive), new NativePvpGrades(archive), [0, 0]);
+        var selectSuccess = LobbyPackets.SelectResult(loadedWorld, account.CreatedUtc, worldUid, 0);
         Require(loadedWorld.State.Stats.Length == 82 && loadedWorld.State.Skills.Length > 0
             && loadedWorld.State.Items.Length == templates[worldRole.Job].StartingItems.Count
             && worldPackets.Count >= 8
@@ -597,7 +620,7 @@ internal static class Program
         {
             State = loadedWorld.State with { TutorialFlags = 1u, EscaladeTutorialFlags = flaggedEscalade }
         };
-        var flaggedSelect = LobbyPackets.SelectResult(flaggedWorld, account.CreatedUtc, worldUid);
+        var flaggedSelect = LobbyPackets.SelectResult(flaggedWorld, account.CreatedUtc, worldUid, 0);
         Require(flaggedSelect.Length == 172 && flaggedSelect[164] == 2
             && flaggedSelect.AsSpan(165, 2).SequenceEqual(new byte[] { 0, 38 }),
             "CMD4 按原生 getter 合并普通与 Escalade 标志，并发送全局 ID 0、38 而非相对位 6");
@@ -610,7 +633,7 @@ internal static class Program
                 EscaladeTutorialFlags = resumedTutorialBits
             }
         };
-        var resumedSelect = LobbyPackets.SelectResult(resumedTutorial, account.CreatedUtc, worldUid);
+        var resumedSelect = LobbyPackets.SelectResult(resumedTutorial, account.CreatedUtc, worldUid, 0);
         Require(resumedSelect[164] == 6
             && resumedSelect.AsSpan(165, 6).SequenceEqual(new byte[] { 1, 2, 3, 30, 31, 36 })
             && resumedSelect.AsSpan(165, 6).ToArray().Max() == 36,
@@ -621,7 +644,7 @@ internal static class Program
         {
             State = loadedWorld.State with { EscaladeTutorialFlags = boundaryTutorialBits }
         };
-        var boundarySelect = LobbyPackets.SelectResult(boundaryTutorial, account.CreatedUtc, worldUid);
+        var boundarySelect = LobbyPackets.SelectResult(boundaryTutorial, account.CreatedUtc, worldUid, 0);
         Require(boundarySelect.Length == 171 && boundarySelect[164] == 1 && boundarySelect[165] == 127,
             "CMD4 教程列表遵守原生全局 ID 127 上限，不发送保留存储中的 ID 128");
         Require(LobbyPackets.AvatarCoinResult().SequenceEqual(new byte[] { 1, 0, 0, 0, 0 }),
@@ -1035,7 +1058,7 @@ internal static class Program
         int levelTwoExp = NativeCharacterInitialData.LevelExperience(archive, 2);
         Require(tutorialLevelTwo.Character.Level == 2 && tutorialLevelTwo.State.Experience == levelTwoExp
             && tutorialLevelTwo.State.Sp == tutorialLoaded.State.Sp + NativeCharacterInitialData.SpAtLevelUp(archive, 2)
-            && tutorialLevelTwo.State.Stats.AsSpan().SequenceEqual(NativeCharacterInitialData.LevelTwoStatBytes(archive, templates[11]))
+            && tutorialLevelTwo.State.Stats.AsSpan().SequenceEqual(NativeCharacterInitialData.LevelTwoStatBytes(templates[11]))
             && WorldPackets.Experience(tutorialLevelTwo).Length == 49
             && WorldPackets.Experience(tutorialLevelTwo)[0] == 2
             && BinaryPrimitives.ReadInt32LittleEndian(WorldPackets.Experience(tutorialLevelTwo).AsSpan(1)) == levelTwoExp,
@@ -1121,6 +1144,8 @@ internal static class Program
             worldChannel with { Environment = 14 }, questActionGateOnly: true).GetAwaiter().GetResult();
         Verification.NativeProtocolSelfTest.Run(archive, Path.Combine(testRoot, "wire-pvp-ordinary"), templates,
             worldChannel with { Environment = 13 }, questActionGateOnly: true).GetAwaiter().GetResult();
+        Verification.NativeNetworkRecoverySelfTest.RunStaminaTimer(archive, Path.Combine(testRoot, "stamina-timer"), templates, worldChannel)
+            .GetAwaiter().GetResult();
         Verification.NativeNetworkRecoverySelfTest.Run(archive, Path.Combine(testRoot, "wire-clear-recovery"), templates, worldChannel)
             .GetAwaiter().GetResult();
         Verification.NativeNetworkDropPickupSelfTest.Run(archive, Path.Combine(testRoot, "wire-drop-pickup"), templates, worldChannel)

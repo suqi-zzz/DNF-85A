@@ -49,6 +49,9 @@ internal static class NativeOpeningQuestWireSelfTest
             ushort questId = checked((ushort)(openings.ForJob(job)
                 ?? throw new InvalidDataException($"Native job {job} lacks its opening quest.")));
             var definition = quests.Find(questId)!;
+            foreach (byte exitFlag in new byte[] { 31, 77 })
+                await VerifyInterruptedIntroduction(job, questId, exitFlag);
+            await VerifyManualExit(job, questId);
             Check(definition.TriggerType == "[meet npc]" && definition.Conditions.SequenceEqual(new[] { 2 })
                 && definition.NpcIndex == 2 && definition.InitialTrigger() == 1,
                 $"job {job}: its actual PVF opening task is the Seria meet-NPC condition");
@@ -134,15 +137,163 @@ internal static class NativeOpeningQuestWireSelfTest
                     && reopened.State.ActiveQuests.All(active => active.QuestId != questId)
                     && reopened.State.ClearedQuests[questId] == 1,
                     $"job {job}: reselection and database reopen preserve completion without reviving the opening task");
+                ushort handIn = job == 11 ? (ushort)4635 : (ushort)101;
+                ushort successor = job == 11 ? (ushort)4637 : (ushort)102;
+                await VerifyFollowup(client, login, handIn, successor, Load);
             }
             catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException)
             {
-                throw new InvalidDataException($"Opening quest wire selftest failed job={job} quest={questId}; "
+                throw new InvalidDataException($"Opening quest wire selftest failed job={job} quest={questId}: {error.Message}; "
                     + $"packets={string.Join(',', client.Seen.Select(packet => $"{packet.Class}/{packet.Id}"))}; log={log}", error);
             }
             LoadedCharacter Load() => store.LoadCharacter(account.Id, role.Id, templates[job], archive);
         }
         Console.WriteLine("PASS encrypted all-12-job PVF opening quest at tutorial level2: accept, meet-NPC trigger, claim, replay rejection and persistent reselection");
+
+        static async Task EnterFirstRoom(NativeNetworkRecoverySelfTest.Client client, byte job)
+        {
+            await client.Send(15, []);
+            await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ENTER_SELECT_DUNGEON);
+            using var select = new PacketWriter();
+            select.U16(checked((ushort)NativeTutorial.DungeonIdFor(job)));
+            select.Byte(0); select.Byte(0); select.Byte(0);
+            await client.Send(16, select.ToArray());
+            await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
+        }
+
+        async Task VerifyManualExit(byte job, ushort questId)
+        {
+            var account = store.Login($"manual-exit-{job}", 20, 1);
+            Check(store.Create(account, System.Text.Encoding.ASCII.GetBytes($"ManualExit{job}"), templates[job]) == 0,
+                $"job {job}: create a fresh character for manual return");
+            int id = store.Characters(account.Id).Single().Id;
+            var initial = store.LoadCharacter(account.Id, id, templates[job], archive);
+            Check(initial.Character.Level == 1 && initial.State.TutorialFlags == 0 && initial.State.ActiveQuests.Length == 0
+                && initial.State.ClearedQuests.All(value => value == 0), $"job {job}: start without tutorial or quest history");
+            await using (var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token))
+            {
+                await client.Login(account.Login);
+                await client.Select();
+                await EnterFirstRoom(client, job);
+                await client.Send(37, new byte[8]);
+                await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
+                // The normal client sends these requests in order when leaving the first room without a kill.
+                await client.Send(42, []);
+                await client.Send(143, [31, 0, 0, 0, 1]);
+                await client.Send(31, Action(31, questId));
+                await client.Send(143, [36, 0, 0, 0, 1]);
+                await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS);
+                var accepted = await client.ReadUntil(1, 31);
+                await Barrier(client);
+                Check(accepted.Body[0] == 1 && BinaryPrimitives.ReadUInt16LittleEndian(accepted.Body.AsSpan(1)) == questId,
+                    $"job {job}: accept the opening quest in the same connection as manual return");
+            }
+            await using var fresh = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+            await fresh.Login(account.Login);
+            await fresh.Select();
+            var saved = new LocalStore(database).LoadCharacter(account.Id, id, templates[job], archive);
+            Check(saved.Character.Level == 1 && LocalStore.HasLeftIntroduction(saved.State)
+                && saved.State.ActiveQuests.Single() is { Trigger: 1 } active && active.QuestId == questId
+                && saved.State.ClearedQuests[questId] == 0, $"job {job}: reselect with the accepted quest and its pending NPC trigger");
+            await fresh.Send(33, Action(33, questId));
+            Check((await fresh.ReadUntil(1, 33)).Body.AsSpan(0, 7).SequenceEqual(QuestPackets.ActionResult(33, questId, 0, 0)),
+                $"job {job}: meet Seria after manual exit and reconnect");
+            await fresh.Send(34, Action(34, questId));
+            Check((await fresh.ReadUntil(1, 34)).Body[0] == 1, $"job {job}: collect the opening quest reward at level one");
+            await Barrier(fresh);
+            var completed = new LocalStore(database).LoadCharacter(account.Id, id, templates[job], archive);
+            Check(completed.State.ClearedQuests[questId] == 1 && completed.State.ActiveQuests.Length == 0,
+                $"job {job}: the reward commits the correct opening quest");
+            Console.WriteLine($"PASS job {job}: first-room manual return, immediate quest {questId}, reconnect and claim");
+        }
+
+        async Task VerifyInterruptedIntroduction(byte job, ushort questId, byte exitFlag)
+        {
+            string login = $"intro-exit-{job}-{exitFlag}";
+            var account = store.Login(login, 20, 1);
+            Check(store.Create(account, System.Text.Encoding.ASCII.GetBytes($"Exit{job}F{exitFlag}"), templates[job]) == 0,
+                $"create isolated job {job} for introduction flag {exitFlag}");
+            var role = store.Characters(account.Id).Single();
+            LoadedCharacter Load() => store.LoadCharacter(account.Id, role.Id, templates[job], archive);
+
+            await using (var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token))
+            {
+                await first.Login(login);
+                await first.Select();
+                await EnterFirstRoom(first, job);
+                await first.Send(143, [1, 0, 0, 0, 0]);
+                if (exitFlag == 31) await first.Send(143, [31, 0, 0, 0, 1]);
+                await Barrier(first);
+            }
+            if (exitFlag == 77)
+            {
+                await using var resumed = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+                await resumed.Login(login);
+                await resumed.Select();
+                var owner = Load();
+                Check(owner.Character.Level == 1 && (owner.State.TutorialFlags & 2) != 0
+                    && !LocalStore.HasLeftIntroduction(owner.State) && owner.State.ActiveQuests.Length == 0,
+                    $"job {job}: disconnect preserves partial tutorial progress");
+                // With only flag 1 in CMD4 the native reader (0x137AD50)
+                // sends CMD143(77,1) on selection before another dungeon entry.
+                await resumed.Send(143, [77, 0, 0, 0, 1]);
+                await Barrier(resumed);
+            }
+            Check(LocalStore.HasLeftIntroduction(Load().State), $"job {job}: persist exit flag {exitFlag}");
+            await using var town = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+            await town.Login(login);
+            await town.Select();
+            var candidate = town.Seen.Last(packet => packet.Class == 0
+                && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST);
+            Check(Acceptable(candidate).Contains(questId) && Load().State.ActiveQuests.Length == 0,
+                $"job {job}: level1 exit flag {exitFlag} offers opening quest {questId} on re-entry");
+            await town.Send(31, Action(31, questId));
+            Check((await town.ReadUntil(1, 31)).Body[0] == 1 && Load().State.ActiveQuests.Single().QuestId == questId,
+                $"job {job}: level1 exit flag {exitFlag} permits ordinary quest acceptance");
+            Console.WriteLine($"PASS job {job} level1 exit flag {exitFlag} and fresh login accepts opening quest {questId}");
+        }
+
+        async Task VerifyFollowup(NativeNetworkRecoverySelfTest.Client client, string login,
+            ushort handIn, ushort successor, Func<LoadedCharacter> load)
+        {
+            const ushort offers = (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST;
+            var quest = quests.Find(handIn)!;
+            var next = quests.Find(successor)!;
+            Check(quest.TriggerType == "[meet npc]" && quest.TriggerSubtype == -1 && quest.NpcIndex == 2
+                && quest.Conditions.SequenceEqual(new[] { next.NpcIndex }),
+                $"follow-up {successor} is published by the NPC visited in {handIn}");
+            Check(Acceptable(client.Seen.Last(p => p.Class == 0 && p.Id == offers)).Contains(handIn),
+                $"post-opening offers include {handIn}");
+            await client.Send(31, Action(31, handIn));
+            Check((await client.ReadUntil(1, 31)).Body[0] == 1, $"accept quest {handIn}");
+            await client.Send(33, Action(33, handIn));
+            Check((await client.ReadUntil(1, 33)).Body.AsSpan(0, 7)
+                .SequenceEqual(QuestPackets.ActionResult(33, handIn, 0, 0)), $"meet NPC for {handIn}");
+
+            clock.Advance();
+            await client.Send(34, Action(34, handIn));
+            var reply = await client.ReadUntil(1, 34);
+            Check(reply.Body[0] == 1 && BinaryPrimitives.ReadUInt16LittleEndian(reply.Body.AsSpan(1)) == handIn,
+                $"turn in quest {handIn}");
+            var immediate = Acceptable(await client.ReadUntil(0, offers));
+            Check(immediate.Contains(successor) && !immediate.Contains(handIn) && load().State.ClearedQuests[handIn] == 1,
+                $"post-ACK list offers {successor} and persists completion of {handIn}");
+
+            await client.DisposeAsync();
+            await using var fresh = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+            await fresh.Login(login);
+            await fresh.Select();
+            var restored = Acceptable(fresh.Seen.Last(p => p.Class == 0 && p.Id == offers));
+            Check(restored.Contains(successor) && !restored.Contains(handIn), $"fresh login restores offer {successor}");
+            await fresh.Send(31, Action(31, successor));
+            var accepted = await fresh.ReadUntil(1, 31);
+            var saved = load().State;
+            Check(accepted.Body[0] == 1 && BinaryPrimitives.ReadUInt16LittleEndian(accepted.Body.AsSpan(1)) == successor
+                && saved.ClearedQuests[handIn] == 1
+                && saved.ActiveQuests.Any(q => q.QuestId == successor && q.Trigger == next.InitialTrigger()),
+                $"fresh connection accepts and saves {successor}");
+            Console.WriteLine($"PASS {login} delivered {handIn}, received {successor} after ACK and fresh login, then accepted and persisted it");
+        }
     }
 
     private static int Count(LoadedCharacter owner, int item) => owner.State.Items.Where(value => value.ItemId == item).Sum(value => value.Count);

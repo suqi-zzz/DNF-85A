@@ -6,6 +6,10 @@ internal sealed record ChannelDefinition(int ServerGroup, int ChannelId, string 
     internal int Port => checked(ServerGroup * 10000 + ChannelId);
     internal bool IsPvp => Environment is >= 0 and <= 16 && ((1u << Environment) & 0x1E7F0u) != 0 || Environment == 20;
     internal bool IsPvpSkillTreeChannel => Environment is >= 14 and <= 16;
+    internal bool RevisesCharacterLevel => Environment is >= 14 and <= 16;
+    internal IReadOnlySet<int> BonusDungeons { get; init; } = new HashSet<int>();
+    internal float ClearExperienceRate(int dungeon) => BonusDungeons.Contains(dungeon)
+        ? unchecked((byte)ExperienceBonus) / 100f : 0f;
 }
 
 internal static class ChannelCatalog
@@ -25,6 +29,7 @@ internal static class ChannelCatalog
         var tokens = archive.Tokens("etc/channel_info.etc");
         var channels = new List<ChannelDefinition>();
         var identities = new HashSet<(int, int)>();
+        var dungeonGroups = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
         int group = 0;
         for (int at = 0; at < tokens.Count;)
         {
@@ -37,6 +42,26 @@ internal static class ChannelCatalog
                         throw new InvalidDataException("85A 频道服务器组缺少编号。");
                     group = tokens[at++].Integer;
                     if (group <= 0 || group > 255) throw new InvalidDataException("85A 服务器组编号越界。");
+                }
+                else if (tag == "[dungeon]")
+                {
+                    group = 0;
+                    if (at >= tokens.Count || tokens[at] is not { Type: 7, Text: string key })
+                        throw new InvalidDataException("频道地下城组缺少分类名称。");
+                    at++;
+                    if (at + 1 < tokens.Count && tokens[at].Type == 9 && tokens[at + 1].Type == 10) at += 2;
+                    else if (at < tokens.Count && tokens[at].Type == 7) at++;
+                    else throw new InvalidDataException($"频道地下城组 {key} 缺少显示名称。");
+                    if (!dungeonGroups.TryGetValue(key, out var ids)) dungeonGroups[key] = ids = [];
+                    ids.Clear();
+                    bool afterId = false;
+                    while (at < tokens.Count && tokens[at].Type != 5)
+                    {
+                        var value = tokens[at++];
+                        if (value.Type == 2) { ids.Add(value.Integer); afterId = true; }
+                        else if (afterId && value is { Type: 7, Text: "" }) afterId = false;
+                        else throw new InvalidDataException($"频道地下城组 {key} 的成员列表无效。");
+                    }
                 }
                 else group = 0;
                 continue;
@@ -52,8 +77,16 @@ internal static class ChannelCatalog
                 throw new InvalidDataException("85A 频道编号越界或重复。");
             var modifiers = new float[10];
             for (int i = 0; i < modifiers.Length; i++) modifiers[i] = tokens[at + 6 + i].Float;
-            channels.Add(new ChannelDefinition(group, id, tokens[at + 2].Text!,
-                tokens[at + 3].Integer, tokens[at + 4].Text!, tokens[at + 5].Integer, modifiers));
+            string groupName = tokens[at + 4].Text!;
+            var channel = new ChannelDefinition(group, id, tokens[at + 2].Text!,
+                tokens[at + 3].Integer, groupName, tokens[at + 5].Integer, modifiers);
+            if (groupName != "[none]")
+            {
+                if (!dungeonGroups.TryGetValue(groupName, out var ids))
+                    throw new InvalidDataException($"频道 {group}/{id} 引用了未定义的地下城组 {groupName}。");
+                channel = channel with { BonusDungeons = ids };
+            }
+            channels.Add(channel);
             at += 16;
         }
         if (channels.Count == 0) throw new InvalidDataException("原生 85A PVF 中没有频道定义。");

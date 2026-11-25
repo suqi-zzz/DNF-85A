@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace Native85Server.Data;
 
@@ -73,120 +74,129 @@ internal static class NativeCharacterInitialData
         return entries;
     }
 
-    internal static IReadOnlyList<InitialSkill> Skills(NativePvfArchive archive, byte job, IReadOnlyList<ScriptToken> character,
-        string? resource = null)
-    {
-        string source = resource ?? character.FirstOrDefault(token => token.SourcePath != null)?.SourcePath
-            ?? $"character job {job}";
-        var skills = NativeSkillCatalog.For(archive);
-        int begin = -1, end = -1;
-        for (int i = 0; i < character.Count; i++)
-        {
-            if (character[i].Type != 5) continue;
-            if (character[i].Text == "[initial value]") begin = i + 1;
-            if (begin >= 0 && character[i].Text?.StartsWith("[growtype ", StringComparison.Ordinal) == true) { end = i; break; }
-        }
-        if (begin < 0 || end < 0) throw new InvalidDataException($"{source} 的职业 {job} 缺少初始技能区域。");
-        var result = new List<InitialSkill>();
-        for (int i = begin; i < end; i++)
-        {
-            if (character[i].Type != 5 || character[i].Text != "[skill]") continue;
-            i++;
-            for (; i < end && character[i].Type == 2; i += 2)
-            {
-                if (i + 1 >= end || character[i + 1].Type != 2)
-                    throw new InvalidDataException($"{source} 的 [skill] 初始技能记录缺失或截断（token {i}）。");
-                int rawId = character[i].Integer, rawLevel = character[i + 1].Integer;
-                if (rawId is <= 0 or > byte.MaxValue)
-                    throw new InvalidDataException($"{source} 的 [skill] 技能ID {rawId} 超出1..255范围（token {i}）。");
-                if (rawLevel is <= 0 or > byte.MaxValue)
-                    throw new InvalidDataException($"{source} 的 [skill] 技能 {rawId} 等级 {rawLevel} 超出1..255范围（token {i + 1}）。");
-                byte id = (byte)rawId, level = (byte)rawLevel;
-                if (result.Any(x => x.Id == id))
-                    throw new InvalidDataException($"{source} 的 [skill] 初始技能ID {rawId} 重复。");
-                var definition = skills.Get(job, id);
-                result.Add(new InitialSkill(id, level, definition.Active, definition.Group, definition.Resource));
-            }
-            if (i >= end || character[i].Text != "[/skill]") throw new InvalidDataException($"{source} 的 [skill] 初始技能未闭合。");
-        }
-        if (result.Count == 0) throw new InvalidDataException($"{source} 的职业 {job} 未读取到初始技能。");
-        return result;
-    }
-
     internal static InitialTown Town(NativePvfArchive archive, int town)
     {
-        var towns = Index(archive, "town/town.lst");
-        if (!towns.TryGetValue(town, out string? path)) throw new InvalidDataException($"初始城镇不存在：{town}");
-        var tokens = archive.Tokens("town/" + path); int area = -1;
-        for (int i = 0; i < tokens.Count; i++)
-        {
-            if (tokens[i].Type == 5 && tokens[i].Text == "[area]" && i + 1 < tokens.Count && tokens[i + 1].Type == 2)
-                area = tokens[++i].Integer;
-            if (tokens[i].Type == 7 && tokens[i].Text == "[gate]" && i + 2 < tokens.Count
-                && tokens[i + 1].Type == 2 && tokens[i + 2].Type == 2 && area >= 0)
-                return new InitialTown(town, area, tokens[i + 1].Integer, tokens[i + 2].Integer, "town/" + path);
-        }
-        throw new InvalidDataException($"原生城镇缺少入口区域及坐标：{path}");
+        if (!NativeTownCatalog.For(archive).Towns.TryGetValue(town, out var definition))
+            throw new InvalidDataException($"初始城镇不存在：{town}");
+        if (!definition.Areas.TryGetValue(definition.GateArea, out var gate)
+            || gate.Type != "[gate]" || gate.Arguments.Length < 2)
+            throw new InvalidDataException($"原生城镇缺少入口区域及坐标：{definition.Resource}");
+        return new InitialTown(town, gate.Id, gate.Arguments[0], gate.Arguments[1], definition.Resource);
     }
 
-    internal static int InitialSp(NativePvfArchive archive)
-    {
-        var tokens = archive.Tokens("etc/sptable.etc");
-        if (tokens.Count < 4 || tokens[0].Text != "[sp table]" || tokens[1].Type != 2 || tokens[1].Integer != 1 || tokens[2].Type != 2)
-            throw new InvalidDataException("85A SP 表缺少一级定义。");
-        return tokens[2].Integer;
-    }
+    private static readonly ConditionalWeakTable<NativePvfArchive, int[]> ExperienceTables = new();
+    private static readonly ConditionalWeakTable<NativePvfArchive, int[]> SpTables = new();
 
     internal static int LevelExperience(NativePvfArchive archive, int level)
     {
         if (level < 1 || level > 200) throw new InvalidDataException("角色等级超出原生经验表范围。");
-        var tokens = archive.Tokens("character/exptable.tbl");
-        if (tokens.Count < level - 1 || tokens.Any(t => t.Type != 2))
-            throw new InvalidDataException("原生角色经验表不完整。");
-        return level == 1 ? 0 : tokens[level - 2].Integer;
+        var values = ExperienceTables.GetValue(archive, ReadExperienceTable);
+        return level == 1 ? 0 : values[level - 2];
+    }
+
+    private static int[] ReadExperienceTable(NativePvfArchive archive)
+    {
+        const string path = "character/exptable.tbl";
+        var tokens = archive.Tokens(path);
+        if (tokens.Count < NativeExperience.MaximumLevel - 1)
+            throw new InvalidDataException($"{path} 缺少可玩等级的升级经验。");
+        // InitCharacterScript performs 200 ScanInt reads. EOF gives zero in the unused tail.
+        var values = new int[200];
+        for (int at = 0; at < Math.Min(values.Length, tokens.Count); at++)
+            if (at < NativeExperience.MaximumLevel - 1 || tokens[at].Type is 2 or 4)
+                values[at] = tokens[at].ScanInt(path);
+        return values;
     }
 
     internal static int SpAtLevelUp(NativePvfArchive archive, int level)
     {
-        var tokens = archive.Tokens("etc/sptable.etc");
-        if (tokens.Count < 3 || tokens[0].Text != "[sp table]")
-            throw new InvalidDataException("原生 SP 表缺失。");
-        for (int at = 1; at + 1 < tokens.Count && tokens[at].Type == 2 && tokens[at + 1].Type == 2; at += 2)
-            if (tokens[at].Integer == level) return tokens[at + 1].Integer;
-        throw new InvalidDataException($"原生 SP 表缺少等级 {level}。");
+        var values = SpTables.GetValue(archive, ReadSpTable);
+        return level >= 1 && level < values.Length ? values[level] : 0;
     }
 
-    internal static byte[] LevelTwoStatBytes(NativePvfArchive archive, CharacterTemplate template) =>
-        UnadvancedStatBytes(archive, template, 2);
-
-    internal static byte[] UnadvancedStatBytes(NativePvfArchive archive, CharacterTemplate template, int level)
+    private static int[] ReadSpTable(NativePvfArchive archive)
     {
-        if (level is < 1 or > 85) throw new InvalidDataException("属性计算等级超出原生 1..85 范围。");
-        var tokens = archive.Tokens(template.Resource);
-        int begin = -1, end = tokens.Count;
-        for (int i = 0; i < tokens.Count; i++)
+        const string path = "etc/sptable.etc";
+        var tokens = archive.Tokens(path);
+        var values = new int[NativeExperience.MaximumLevel + 1];
+        int next = 0;
+        for (int at = 0; at < tokens.Count && next < values.Length; at++)
         {
-            if (tokens[i].Text == "[growtype 1]") { begin = i + 1; break; }
+            if (tokens[at] is not { Type: 5, Text: "[sp table]" }) continue;
+            // importSpPerLevelReferenceTable appends a zero for each section, then one
+            // reward per pair. The first column is consumed but does not set the index.
+            next++;
+            while (next < values.Length && ++at < tokens.Count && tokens[at].Type is 2 or 4)
+            {
+                _ = tokens[at].ScanInt(path);
+                if (++at >= tokens.Count || tokens[at].Type is not (2 or 4)) break;
+                values[next++] = tokens[at].ScanInt(path);
+            }
         }
-        if (begin < 0) throw new InvalidDataException($"原生职业缺少等级成长段：{template.Resource}");
-        for (int i = begin; i < tokens.Count; i++)
-            if (tokens[i].Text?.StartsWith("[growtype ", StringComparison.Ordinal) == true
-                || tokens[i].Text?.StartsWith("[awakening ", StringComparison.Ordinal) == true) { end = i; break; }
-        var growth = new Dictionary<string, float>(StringComparer.Ordinal);
-        for (int i = begin; i + 1 < end; i++)
+        if (next < values.Length)
+            throw new InvalidDataException($"{path} 缺少可玩等级的 SP 奖励，首个缺失等级为 {Math.Max(1, next)}。");
+        return values;
+    }
+
+    private static readonly byte[] EmptyGrowth = new byte[82];
+
+    internal static IReadOnlyDictionary<(int Parent, int Stage), byte[]> GrowthRows(
+        IReadOnlyList<ScriptToken> tokens, string path)
+    {
+        var rows = new Dictionary<(int, int), Dictionary<string, float>>();
+        int parent = -1, stage = 0;
+        Dictionary<string, float>? current = null;
+        for (int i = 0; i < tokens.Count; ++i)
         {
-            string? key = tokens[i].Text;
-            if (tokens[i].Type != 5 || tokens[i + 1].Type is not (2 or 4) || key is null) continue;
-            float value = tokens[i + 1].Type == 4 ? tokens[i + 1].Float : tokens[i + 1].Integer;
-            growth[key] = value;
+            if (tokens[i] is not { Type: 5, Text: { } tag }) continue;
+            if (tag == "[initial value]") { parent = 0; stage = 0; current = null; continue; }
+            if (tag is "[growtype 1]" or "[growtype 2]" or "[growtype 3]"
+                or "[growtype 4]" or "[growtype 5]" or "[growtype 6]")
+            {
+                parent = tag[^2] - '0';
+                stage = 0;
+            }
+            else if (tag is "[awakening 1]" or "[awakening 2]")
+            {
+                if (parent < 0) throw new InvalidDataException($"{path} 的 {tag} 缺少父段。");
+                stage = tag[^2] - '0';
+            }
+            else
+            {
+                if (current != null && i + 1 < tokens.Count && tokens[i + 1] is { Type: 2 or 4 } value)
+                    current[tag] = value.Type == 4 ? value.Float : value.Integer;
+                continue;
+            }
+            if (!rows.TryGetValue((parent, stage), out current))
+                rows.Add((parent, stage), current = new(StringComparer.Ordinal));
         }
-        // CCalcCharacStat::CalcStat adds the already rounded packed 0x52
-        // growth row once per level. For first/second grow type zero the
-        // same growtype1 row is used before and after both level boundaries.
-        // Add native integer fields, rather than rounding a float sum later.
-        byte[] result = template.StatBytes.ToArray(), delta = StatBytes(growth, false, template.Resource + " [growtype 1]");
+        if (!rows.ContainsKey((1, 0))) throw new InvalidDataException($"{path} 缺少 [growtype 1]。");
+        return rows.ToDictionary(pair => pair.Key, pair => StatBytes(pair.Value, false, path));
+    }
+
+    internal static byte[] LevelTwoStatBytes(CharacterTemplate template) =>
+        UnadvancedStatBytes(template, 2);
+
+    internal static byte[] UnadvancedStatBytes(CharacterTemplate template, int level)
+    {
+        return CharacterStatBytes(template, level, 0, 0);
+    }
+
+    internal static byte[] CharacterStatBytes(CharacterTemplate template,
+        int level, int firstGrowType, int secondGrowType)
+    {
+        if (level is < 1 or > 85 || firstGrowType is < 0 or > 5 || secondGrowType is < 0 or > 2)
+            throw new InvalidDataException("属性计算等级或职业成长阶段超出原生范围。");
+        byte[] result = template.StatBytes.ToArray();
+        var baseGrowth = template.GrowthRows[(1, 0)];
+        // VM get_growtype_stat indexes the ordinary table by first + 1,
+        // and the awakening table at +0x294 by first, with a 0xc0 stride.
+        byte[] firstGrowth = template.GrowthRows.GetValueOrDefault((firstGrowType + 1, 0), EmptyGrowth);
+        byte[] awakeGrowth = secondGrowType == 0 ? firstGrowth
+            : template.GrowthRows.GetValueOrDefault((firstGrowType, secondGrowType), EmptyGrowth);
         for (int step = 1; step < level; step++)
         {
+            byte[] delta = step <= 14 ? baseGrowth : step <= 49 ? firstGrowth : awakeGrowth;
             foreach (int at in new[] { 0, 4, 58, 66, 78 })
                 BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(at), unchecked(
                     BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(at)) + BinaryPrimitives.ReadUInt32LittleEndian(delta.AsSpan(at))));

@@ -60,7 +60,7 @@ internal static class NativeCeraPackets
         }
         else writer.Byte(1);
         writer.Byte(result.Gift); writer.I32(result.Group); writer.U32(result.GoodsNo);
-        writer.I32(result.Order); writer.I32(result.CartCount); writer.I32(-1);
+        writer.I32(result.Order); writer.I32(result.CartCount); writer.I32(result.CreatureItemId ?? -1);
         if (result.Error == 0)
         {
             writer.U16(checked((ushort)result.Outputs.Length));
@@ -68,8 +68,13 @@ internal static class NativeCeraPackets
             // Current EXE 0x5770C0 reads a second independent output list.
             // This field is absent in the older recovered Linux serializer.
             writer.U16(0);
-            if (result.Order == result.CartCount) { writer.I32(-1); writer.I32(0); }
+            if (result.Order == result.CartCount) { writer.I32(result.Bonus?.ItemId ?? -1); writer.I32(result.Bonus?.Count ?? 0); }
         }
         return writer.ToArray();
+    }
+    internal static byte[] CapacityChanged(NativeCeraCapacity change, WorldState state)
+    {
+        using var w = new PacketWriter();
+        w.U16(change.SpecialType); w.U16(change.Current(state)); return w.ToArray();
     }
 }

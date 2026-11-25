@@ -21,6 +21,27 @@ internal sealed class NativeClearRewardGenerator(NativeClearRewardRules rules, N
         if (!float.IsFinite(ratio) || ratio < 0) throw new InvalidDataException("原生掉落倍率无效。");
         lock (_gate) _dropRatio = ratio;
     }
+
+    internal NativeItemGenerationRequest? GenerateGoldCard(NativeDungeonDefinition dungeon,
+        NativeClearItemContext normal, bool freeCard, bool blankItemEvent, NativeLibcRandom blankRandom)
+    {
+        var item = GenerateItem(dungeon, normal with { ProbabilityKind = "event",
+            ItemProbabilityScale = freeCard ? normal.ItemProbabilityScale : rules.GoldCardCreateRate });
+        if (item != null || !blankItemEvent || rules.GoldCardBlankItems.Count == 0) return item;
+        int draw = blankRandom.GetRandInt(rules.GoldCardBlankItems.Sum(row => row.Weight));
+        // The native loop continues through -1 rows even after the draw is exhausted.
+        foreach (var row in rules.GoldCardBlankItems)
+        {
+            draw -= row.Weight;
+            if (draw < 0 && row.ItemId != -1)
+            {
+                if (!items.Definitions.TryGetValue(row.ItemId, out var prototype))
+                    throw new InvalidDataException($"金牌保底物品不存在：{row.ItemId}");
+                return new(row.ItemId, prototype.Stackable ? row.AddInfo : 1, 0, prototype.Rarity, true);
+            }
+        }
+        return null;
+    }
     internal NativeItemGenerationRequest? GenerateItem(NativeDungeonDefinition dungeon, NativeClearItemContext context)
     {
         if (context.Level is < 0 or > 200 || context.Difficulty > 4 || context.StandardDropRate < 0

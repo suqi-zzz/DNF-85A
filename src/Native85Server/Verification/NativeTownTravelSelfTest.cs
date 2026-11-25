@@ -28,6 +28,39 @@ internal static class NativeTownTravelSelfTest
             && hendon.Variants.SelectMany(map => map.MovablePaths).Any(path => path.QuestConditions.SequenceEqual(new[] { 4652 }))
             && hendon.Variants.SelectMany(map => map.VirtualAreas).Any(area => area.QuestConditions.SequenceEqual(new[] { 4652 })),
             "travel and virtual-area quest conditions remain attached to their own PVF rows");
+        var fallbackTown = towns.Towns.Values.FirstOrDefault(town => town.Areas.ContainsKey(1)
+            && !town.Areas.Values.Any(area => area.Type == "[gate]"));
+        if (fallbackTown == null)
+            throw new InvalidDataException("The current PVF has no town fixture for native area-1 gate fallback.");
+        using (var fallbackArchive = new NativePvfArchive(archive.Path))
+        {
+            var fallbackCatalog = NativeTownCatalog.For(fallbackArchive);
+            Check(fallbackCatalog.Towns[fallbackTown.Id].Areas[1].Type != "[gate]"
+                && fallbackCatalog.Towns[fallbackTown.Id].GateArea == 1,
+                "the actual PVF town without a gate uses the native area-1 fallback");
+            string database = Path.Combine(directory, "town-without-explicit-gate.db");
+            var store = new LocalStore(database);
+            var template = CharacterTemplates.Load(fallbackArchive)[0];
+            var account = store.Login("town-no-gate", 20, 1);
+            Check(store.Create(account, "TownNoGate"u8.ToArray(), template) == 0,
+                "create an isolated owner for the PVF gate fallback");
+            var character = store.Characters(account.Id).Single();
+            var loaded = store.LoadCharacter(account.Id, character.Id, template, fallbackArchive);
+            var moved = loaded with { State = loaded.State with
+                { Village = fallbackTown.Id, Area = 0, X = 432, Y = 217, Direction = 5 } };
+            using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={database}"))
+            {
+                db.Open(); using var update = db.CreateCommand();
+                update.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$character";
+                update.Parameters.AddWithValue("$document", System.Text.Json.JsonSerializer.Serialize(moved.State));
+                update.Parameters.AddWithValue("$character", character.Id);
+                Check(update.ExecuteNonQuery() == 1, "persist the isolated changed-town arrival position");
+            }
+            var restored = store.EnterTownOnSelection(account.Id, character.Id, template, fallbackArchive,
+                fallbackCatalog, 86400, 156, NativeBlacklistRules.Load(fallbackArchive), 1_000_000);
+            Check(restored.State is { Area: 1, X: 432, Y: 217, Direction: 5 },
+                "selection returns to the native fallback area while preserving coordinates when PVF defines no gate spawn");
+        }
         Check(!travel.TryGetArea(1, 254, out _) && !seria.HasRouteTo(-2, -2),
             "unknown areas and specialized negative route sentinels are not fabricated ordinary town destinations");
 
@@ -35,12 +68,24 @@ internal static class NativeTownTravelSelfTest
         const string outsidePath = "map/elvengard/elvengard.map";
         byte[] changedGate = NativePvfFixture.ChangeAfter(archive, gatePath, "[town movable area]", 1, 500);
         byte[] changedOutside = NativePvfFixture.ChangeAfter(archive, outsidePath, "[virtual movable area]", 5, 1200);
+        const string townPath = "town/elvengard.twn";
+        var townTokens = archive.Tokens(townPath);
+        int gate = Enumerable.Range(0, townTokens.Count).First(index =>
+            townTokens[index].Type == 7 && townTokens[index].Text == "[gate]");
+        int gateStart = Enumerable.Range(0, gate).Last(i => townTokens[i].Text == "[area]");
+        int gateEnd = Enumerable.Range(gate, townTokens.Count - gate).First(i => townTokens[i].Text == "[/area]");
+        var replacementGate = townTokens.Skip(gateStart + 1).Take(gateEnd - gateStart).ToArray();
+        replacementGate[gate - gateStart] = new ScriptToken(3, 511, null);
+        byte[] changedTown = NativePvfFixture.AppendCopiedSection(archive, townPath, "[area]", replacementGate, archive.Read(townPath));
         string changedPath = Path.Combine(directory, "town-travel-generation.pvf");
         NativePvfFixture.Write(archive, changedPath, new Dictionary<string, byte[]>
-        { [gatePath] = changedGate, [outsidePath] = changedOutside });
+        { [gatePath] = changedGate, [outsidePath] = changedOutside, [townPath] = changedTown });
         using (var changedArchive = new NativePvfArchive(changedPath))
         {
             var changed = NativeTownTravelCatalog.For(changedArchive);
+            Check(NativeCharacterInitialData.Town(changedArchive, 1).X == 511 &&
+                NativeCharacterInitialData.Town(archive, 1).X != 511,
+                "a later definition of the same area replaces its spawn and accepts a native hexadecimal ScanInt");
             Check(changed.TryGetArea(1, 1, out var changedSeria)
                 && changedSeria.Variants.Single(map => map.Resource == gatePath).MovablePaths[0].Rectangle.X == 500
                 && changedSeria.Variants.Single(map => map.Resource != gatePath).MovablePaths[0].Rectangle.X == 330

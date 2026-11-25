@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -31,11 +32,29 @@ internal static class NativeProtocolSelfTest
         Check(IsLegacySeriaRoom(1, 1) && IsLegacySeriaRoom(11, 3)
             && !IsLegacySeriaRoom(1, 3) && !IsLegacySeriaRoom(17, 3),
             "85A legacy Seria-room area mapping distinguishes the gate room from ordinary town areas");
+        // Independently generated from the native small-payload digest and zlib reference.
+        byte[] rosterPayload = [2, 18, 18, 0, 0, 0, 0, 0, 0, 0];
+        byte[] prepared = GameWire.FinalizePacket(0, 2, rosterPayload);
+        Check(prepared[0] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(prepared.AsSpan(1)) == 2
+            && BinaryPrimitives.ReadInt32LittleEndian(prepared.AsSpan(3)) == prepared.Length
+            && BinaryPrimitives.ReadUInt32LittleEndian(prepared.AsSpan(7)) == 0xA0A397D3u
+            && BinaryPrimitives.ReadUInt32LittleEndian(prepared.AsSpan(11)) == GameWire.Crc(prepared.AsSpan(15)),
+            "the finalized roster carries both native checksums before the session send");
+        using (var compressed = new MemoryStream(prepared, 15, prepared.Length - 15))
+        using (var zlib = new ZLibStream(compressed, CompressionMode.Decompress))
+        using (var decoded = new MemoryStream())
+        {
+            zlib.CopyTo(decoded);
+            Check(decoded.ToArray().SequenceEqual(Convert.FromHexString("02121200000000000000EAF41834")),
+                "the SDK input contains the complete roster and native short-payload digest");
+        }
         Directory.CreateDirectory(directory);
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         var account = store.Login("wire-foundation", 20, 1);
         Check(store.Create(account, "WireGirl"u8.ToArray(), templates[11]) == 0, "create isolated protocol fixture");
         var character = store.Characters(account.Id).Single();
+        // Exercise a persisted, visible character before CMD197 hides its grow avatar.
+        store.SaveGameEtcOptions(account.Id, NativeGameOptionPackets.Defaults(), character.Id);
         var potionOwner = store.LoadCharacter(account.Id, character.Id, templates[11], archive);
         var potionInsert = LocalStore.InsertNativeItems(potionOwner.State, [(8474, 1), (2600027, 2)], NativeItemCatalog.For(archive));
         var potionState = potionInsert.State with { Money = 100000 };
@@ -116,6 +135,56 @@ internal static class NativeProtocolSelfTest
                 && BinaryPrimitives.ReadInt32LittleEndian(loadedGameOptions.Body.AsSpan(80)) == 300
                 && BinaryPrimitives.ReadInt32LittleEndian(loadedGameOptions.Body.AsSpan(384)) == 300,
                 "login sends the exact native NOTI173 ETC and quick-chat groups");
+            using (var endpoint = new PacketWriter())
+            {
+                endpoint.Byte(1); endpoint.U32(0); endpoint.U32(0x7f000001);
+                endpoint.U16(7010); endpoint.U32(1500); endpoint.Ascii("test");
+                byte[] fields = endpoint.ToArray();
+                int first = receivedPackets.Count;
+                await Send(2, fields[..12]);
+                var otherNetwork = (byte[])fields.Clone();
+                BinaryPrimitives.WriteUInt32LittleEndian(otherNetwork.AsSpan(5), 0xc0000201);
+                using (var proxyDb = new SqliteConnection(new SqliteConnectionStringBuilder
+                    { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+                {
+                    proxyDb.Open(); using var allow = proxyDb.CreateCommand();
+                    allow.CommandText = "INSERT INTO allow_proxy_user(m_id) VALUES($id)";
+                    allow.Parameters.AddWithValue("$id", account.Id); allow.ExecuteNonQuery();
+                }
+                await Send(2, otherNetwork);
+                await Send(439, []); await ReadUntil(1, 439);
+                Check(!receivedPackets.Skip(first).Any(packet => packet.Class == 1 && packet.Id == 2),
+                    "truncated reports and a listed proxy account produce no direct CMD2 ACK");
+                await Send(2, Tail(fields, 3));
+                Check((await ReadUntil(1, 2)).Body[0] == 1,
+                    "a valid local CMD2 receives the compressed native ACK on the same connection");
+                Check(!SessionReports.RequiresProxyLookup(0x7f0000fe, IPAddress.Loopback.MapToIPv6())
+                    && !SessionReports.RequiresProxyLookup(0, IPAddress.Loopback)
+                    && SessionReports.RequiresProxyLookup(0x7f000101, IPAddress.Loopback),
+                    "UDP address comparison uses the native byte order and network boundary");
+                await using var unlisted = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+                await unlisted.Login("udp-unlisted");
+                var localAddresses = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
+                    .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+                    .Select(entry => entry.Address)
+                    .Where(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
+                    .Distinct().ToArray();
+                foreach (var address in localAddresses)
+                {
+                    uint local = BinaryPrimitives.ReadUInt32BigEndian(address.GetAddressBytes());
+                    var localReport = (byte[])fields.Clone();
+                    BinaryPrimitives.WriteUInt32LittleEndian(localReport.AsSpan(5), local);
+                    await unlisted.Send(2, localReport);
+                    Check((await unlisted.ReadUntil(1, 2)).Body[0] == 1,
+                        "a loopback client can report its own adapter address without a proxy account");
+                }
+                Console.WriteLine($"PASS encrypted loopback CMD2 for {localAddresses.Length} active non-loopback IPv4 addresses");
+                await unlisted.Send(2, otherNetwork);
+                Check((await unlisted.ReadUntil(1, 2)).Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 7 }),
+                    "an unlisted proxy account receives error 7");
+                await unlisted.Serving.WaitAsync(timeout.Token);
+            }
             int preselectionQuestStart = receivedPackets.Count;
             foreach (ushort questCommand in new ushort[] { 31, 32, 33, 34 }) await Send(questCommand, []);
             await Send(439, []);
@@ -161,6 +230,7 @@ internal static class NativeProtocolSelfTest
                 var levelUpState = levelUpLoaded.State with
                 {
                     Experience = levelTwoExperience - levelUpReward,
+                    Stamina = 35,
                     ActiveQuests = [new WorldQuest(0, 4634, 0)]
                 };
                 using (var levelUpDb = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -253,6 +323,11 @@ internal static class NativeProtocolSelfTest
                     throw new InvalidDataException($"Isolated level-up Seria CMD34 did not refresh candidates after ACK={Convert.ToHexString(levelUpFinishAck.Body)} packets={recentPackets} log={ReadLog()}", e);
                 }
                 var levelUpFinishPackets = receivedPackets.Skip(levelUpFinishStart).ToArray();
+                var refreshedDetails = levelUpFinishPackets.Single(packet => packet.Class == 0
+                    && packet.Id == 2 && packet.Body[0] == 1).Body;
+                int statsLength = BinaryPrimitives.ReadInt32LittleEndian(refreshedDetails.AsSpan(9));
+                Check(statsLength == 83 && refreshedDetails[13 + statsLength - 1] == 100,
+                    "quest level-up publishes restored stamina with the character stats");
                 int preFinishQuestListIndex = Array.FindIndex(levelUpFinishPackets, packet => packet.Class == 0
                     && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST);
                 int levelUpFinishAckIndex = Array.FindIndex(levelUpFinishPackets, packet => packet.Class == 1 && packet.Id == 34);
@@ -271,8 +346,54 @@ internal static class NativeProtocolSelfTest
             // No CMD8 is sent: the authenticated account must already own
             // its real roster when a reconnecting client selects slot zero.
             ushort worldUid = await SelectCharacter();
+            if (townOnly)
+            {
+                await Send(107, [0]); await Send(439, []); await ReadUntil(1, 439);
+                Check(!ReadLog().Contains("GM_MODE "), "ordinary account cannot toggle GM mode");
+                SettingsFixtureSql($"INSERT INTO gm_manifest(m_id,level) VALUES({account.Id},1)");
+                await Send(107, [0]); await Send(439, []); await ReadUntil(1, 439);
+                Check(ReadLog().Contains($"GM_MODE account={account.Id} character={character.Id} enabled=True"),
+                    "listed GM account can activate mode after selecting a character");
+                await Send(7, []); await ReadUntil(1, 7); await SelectCharacter();
+                await Send(107, [0]); await Send(439, []); await ReadUntil(1, 439);
+                Check(ReadLog().Split($"GM_MODE account={account.Id} character={character.Id} enabled=True").Length == 3,
+                    "return to selection clears GM mode for the next entry");
+                await using var gmClient = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
+                var gmLogin = await gmClient.LoginWithScriptVersion(account.Login, 20080418);
+                byte[] gmPayload = LobbyPackets.Login(account, channel, true);
+                Check(gmLogin.Body.AsSpan(0, gmPayload.Length).SequenceEqual(gmPayload)
+                    && gmPayload[^3] == 1 && LobbyPackets.Login(account, channel)[^3] == 0,
+                    "login sets the native GM byte only for a manifest member");
+                SettingsFixtureSql($"DELETE FROM gm_manifest WHERE m_id={account.Id}");
+            }
             if (questActionGateOnly)
             {
+                // The native level check uses the actual character, including on channels displaying level 70.
+                var equipOwner = store.LoadCharacter(account.Id, character.Id, templates[11], archive);
+                var itemCatalog = NativeItemCatalog.For(archive);
+                var wrist = itemCatalog.Get(22234);
+                var equipFixture = LocalStore.InsertNativeItems(equipOwner.State, [(wrist.Id, 1)], itemCatalog);
+                var wristSlot = equipFixture.Changed.Single().Slot;
+                using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+                {
+                    db.Open();
+                    using var seedItem = db.CreateCommand();
+                    seedItem.CommandText = "UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                    seedItem.Parameters.AddWithValue("$id", character.Id);
+                    seedItem.Parameters.AddWithValue("$doc", JsonSerializer.Serialize(equipFixture.State));
+                    Check(seedItem.ExecuteNonQuery() == 1, "seed level-restricted wrist for selected character");
+                }
+                using (var move = new PacketWriter())
+                {
+                    move.Byte(0); move.U16(checked((ushort)wristSlot)); move.U32((uint)wrist.Id); move.I32(1);
+                    move.Byte(3); move.U16(checked((ushort)wrist.EquipmentSlot)); move.U32(0); move.I32(0); move.Byte(0); move.Byte(0);
+                    await Send(19, move.ToArray());
+                }
+                var equipReply = await ReadUntil(1, 19);
+                byte levelError = channel.Environment == 14 ? (byte)7 : (byte)14;
+                Check(equipReply.Body.AsSpan(0, 4).SequenceEqual(new byte[] {0, levelError, 0, 3})
+                    && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Items.SequenceEqual(equipFixture.State.Items),
+                    $"CMD19 refuses the underlevel wrist without moving it on channel environment {channel.Environment}");
                 async Task<NativePacket> SendQuestAction(ushort command)
                 {
                     using var request = new PacketWriter();
@@ -852,10 +973,11 @@ internal static class NativeProtocolSelfTest
                 upgrade.U16(3); upgrade.U16(ushort.MaxValue); upgrade.I32(0);
                 await Send(80, Tail(upgrade.ToArray(), 1));
             }
-            Check((await ReadUntil(1, 80)).Body.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 0, 19, 0 })
+            var upgradeReply = await ReadUntil(1, 80);
+            Check(upgradeReply.Body.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 0, 4, 0 })
                 && store.LoadCharacter(account.Id, character.Id, templates[11], archive).State.Items
                     .Single(item => item.Location == "equipment" && item.Slot == 11).Attributes == 0,
-                "encrypted CMD80 refuses to claim reinforcement success without the native penalty/material owner");
+                "encrypted CMD80 reads its requested inventory row and does not upgrade a worn equipment slot");
 
                 return;
             }
@@ -1180,15 +1302,15 @@ internal static class NativeProtocolSelfTest
             await SelectCharacter(1);
             Check(ReadLog().Contains("SECURITY_STATUS account=1 status=7")
                 && ReadLog().Contains("CHARACTER_STATISTIC account=1"), "native telemetry readers retain their actual records");
+            int beforeGatePosition = receivedPackets.Count;
             using (var position = new PacketWriter())
             {
                 position.U16(480); position.U16(240); position.Byte(1); position.U16(0xCAFE);
                 await Send(35, Tail(position.ToArray(), 9));
             }
-            var positionNotice = await ReadUntil(0, 22);
-            Check(positionNotice.Body.AsSpan(0, 9).SequenceEqual(new byte[] {
-                (byte)worldUid, (byte)(worldUid >> 8), 0xE0, 1, 240, 0, 1, 0xFE, 0xCA }),
-                "town position broadcasts actual UID, coordinates, direction and native context");
+            await Send(439, []); await ReadUntil(1, 439);
+            Check(!receivedPackets.Skip(beforeGatePosition).Any(p => p.Class == 0 && p.Id == 22),
+                "a visible character in the private gate has no area member to receive the position broadcast");
             var positioned = store.LoadCharacter(account.Id, store.Characters(account.Id)[1].Id, templates[11], archive);
             Check(positioned.State.X == 480 && positioned.State.Y == 240 && positioned.State.Direction == 1,
                 "town coordinates and direction survive a production database reload");
@@ -1206,15 +1328,16 @@ internal static class NativeProtocolSelfTest
                 && movedArea.State.X == 350 && movedArea.State.Y == 250,
                 "CMD36 persists the real area and coordinates");
             await Send(7, []); await ReadUntil(1, 7);
+            int gateArea = NativeTownCatalog.For(archive).Towns[17].GateArea;
             Check(await SelectCharacter(1) == worldUid
-                && store.LoadCharacter(account.Id, positioned.Character.Id, templates[11], archive).State.Area == 0,
-                "reselecting a moved character restores its normal area instead of forcing the creation gate");
+                && store.LoadCharacter(account.Id, positioned.Character.Id, templates[11], archive).State.Area == gateArea,
+                "reselecting a moved character returns to the current town's PVF gate");
             await MoveArea(1, 0, 20, 30);
             Check((await ReadUntil(1, 36)).Body.AsSpan(0, 3).SequenceEqual(new byte[] { 0, 7, 1 }),
                 "the job-specific PVF quest prerequisite prevents entering a locked town");
             await MoveArea(17, 254, 20, 30);
             Check((await ReadUntil(1, 36)).Body.AsSpan(0, 3).SequenceEqual(new byte[] { 0, 21, 0 })
-                && store.LoadCharacter(account.Id, positioned.Character.Id, templates[11], archive).State.Area == 0,
+                && store.LoadCharacter(account.Id, positioned.Character.Id, templates[11], archive).State.Area == gateArea,
                 "an undefined area is rejected without overwriting the character location");
             await Send(31, Tail([31, 0, 0x1A, 0x12], 12));
             var questAck = await ReadUntil(1, 31);
@@ -1302,7 +1425,11 @@ internal static class NativeProtocolSelfTest
                 update.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id"; update.ExecuteNonQuery();
                 transaction.Commit();
             }
-            await Send(8, Tail([255, 255, 2], 13)); await ReadUntil(0, 2);
+            await Send(8, Tail([255, 255, 2], 13));
+            var accountRoster = await ReadUntil(0, 2);
+            await Send(8, Tail([42, 0, 2], 13));
+            Check((await ReadUntil(0, 2)).Body.SequenceEqual(accountRoster.Body),
+                "mode 2 returns the same requester-owned roster for any target UID");
             Check(await SelectCharacter(checked((byte)collectionRole.Slot)) == worldUid,
                 "native roster refresh binds the isolated collection fixture to the same authenticated account");
             var beforeLearning = store.LoadCharacter(account.Id, collectionRole.Id, templates[0], archive);
@@ -1310,7 +1437,8 @@ internal static class NativeProtocolSelfTest
             var beforeSkill = beforeLearning.State.Skills.First(owned =>
             {
                 var definition = wireSkills.Get(0, owned.Id);
-                return definition.Active && definition.Learning.CanLearn(beforeLearning.Character.Level, 0, 0, owned.Level + 1)
+                return definition.Active && definition.CanCustomizeCommand
+                    && definition.Learning.CanLearn(beforeLearning.Character.Level, 0, 0, owned.Level + 1)
                     && definition.Learning.Cost(owned.Level, owned.Level + 1, 0, 0) > 0;
             });
             int nativeCost = wireSkills.Get(0, beforeSkill.Id).Learning.Cost(beforeSkill.Level, beforeSkill.Level + 1, 0, 0);
@@ -1333,7 +1461,15 @@ internal static class NativeProtocolSelfTest
                 && afterRefund.State.Sp == beforeLearning.State.Sp
                 && afterRefund.State.Skills.Single(skill => skill.Id == beforeSkill.Id).Level == beforeSkill.Level,
                 "the same encrypted CMD29 path refunds only the purchased level and persists the exact restored point balance");
-            await Send(29, Tail([0, 1, beforeSkill.Id, 0, 1], 11)); await ReadUntil(1, 29);
+            await Send(328, Tail([1, beforeSkill.Id, 0, 2, 4, 8], 10));
+            Check((await ReadUntil(1, 328)).Body[0] == 1, "save a command before leveling the skill");
+            await Send(29, Tail([0, 1, beforeSkill.Id, 0, 1], 11));
+            var customizedLearn = await ReadUntil(1, 29);
+            Check(customizedLearn.Body[0] == 1 && customizedLearn.Body[8] == beforeSkill.Id
+                && customizedLearn.Body.AsSpan(10, 4).SequenceEqual(new byte[] { 1, 2, 4, 8 }),
+                "learning a customized skill returns its saved key count and client key codes");
+            await Send(329, []);
+            Check((await ReadUntil(1, 329)).Body[0] == 1, "restore default keys after learning");
             var tokenOwner = store.LoadCharacter(account.Id, collectionRole.Id, templates[0], archive);
             var tokenFixture = LocalStore.InsertNativeItems(tokenOwner.State, [(2660294, 2)], NativeItemCatalog.For(archive));
             // This is a clearly labeled owned-token stock fixture in the same
@@ -1538,7 +1674,7 @@ internal static class NativeProtocolSelfTest
                 Check(GameWire.Crc(encrypted) == BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(7)), "server frame CRC");
                 byte cls = header[0]; ushort command = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(1));
                 byte[] body = cls == 0 && command == 1 ? encrypted : crypto.Transform(command, encrypted, true);
-                if (cls == 0 && command is 2 or 9 or 87)
+                if (command is 2 or 9 or 87)
                 {
                     using var compressed = new MemoryStream(body);
                     using var zlib = new ZLibStream(compressed, CompressionMode.Decompress);
@@ -1560,9 +1696,9 @@ internal static class NativeProtocolSelfTest
             {
                 if (packet.Class == 0 && packet.Id == 24)
                 {
-                    short[] currentOptions = store.LoadGameEtcOptions(account.Id);
+                    var selectedRole = store.Characters(account.Id)[slot];
                     byte expectedVisible = (byte)(NativeGameOptionPackets.CharacterBaseVisible
-                        | (NativeGameOptionPackets.GrowAvatarVisible(currentOptions)
+                        | (selectedRole.RosterGrowAvatarVisible
                             ? NativeGameOptionPackets.GrowAvatarVisibleFlag : 0));
                     Check(BinaryPrimitives.ReadUInt16LittleEndian(packet.Body.AsSpan(4)) == uid
                         && packet.Body[11] == expectedVisible,
@@ -1842,6 +1978,25 @@ internal static class NativeProtocolSelfTest
             && visible.Body.AsSpan().SequenceEqual(body)
             && !otherArea.Reader.TryRead(out _) && !otherChannel.Reader.TryRead(out _),
             "NOTI356 is queued only to other selected users in the same town area and channel");
+        source.PublishTownPosition(body);
+        Check(sameArea.Reader.TryRead(out var firstMove) && firstMove is NativeTownPositionPublication,
+            "a public-area peer has a movement notification");
+        var movement = (NativeTownPositionPublication)firstMove!;
+        Check(peer.CanReceive(movement) && movement.Body.AsSpan().SequenceEqual(body)
+            && !otherArea.Reader.TryRead(out _) && !otherChannel.Reader.TryRead(out _),
+            "a town position reaches a peer sharing the same public area and channel");
+        peer.UpdateLocation(17, 4, false, false);
+        peer.UpdateLocation(17, 3, false, false);
+        Check(!peer.CanReceive(movement), "a peer returning to the same area discards movement from its previous visit");
+        source.PublishTownPosition(body);
+        Check(sameArea.Reader.TryRead(out var queuedMove) && queuedMove is NativeTownPositionPublication,
+            "a new movement is queued after the peer reenters");
+        source.UpdateLocation(17, 3, true, false);
+        Check(!peer.CanReceive((NativeTownPositionPublication)queuedMove!), "departed sender movement cannot be delivered late");
+        source.UpdateLocation(17, 3, false, true);
+        source.PublishTownPosition(body);
+        Check(!sameArea.Reader.TryRead(out _), "a private gate has no public position recipients");
+        source.UpdateLocation(17, 3, false, false);
         peer.UpdateLocation(17, 5, false, false); sessions.PublishVisibleValues(1, 101, body);
         Check(!sameArea.Reader.TryRead(out _) && !otherArea.Reader.TryRead(out _),
             "moving a peer to another area removes it from future visibility broadcasts");

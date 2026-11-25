@@ -24,6 +24,9 @@ internal sealed class NativeLuckRules
     internal IReadOnlyList<NativeLuckDeduction> RareDeductions { get; }
     internal IReadOnlyList<NativeLuckDeduction> UniqueDeductions { get; }
     internal IReadOnlyList<int> DeductionGaps { get; }
+    internal int PointPerFatigue { get; private init; }
+    internal int PointPerPlayTime { get; private init; }
+    internal int PlayTimeForPoint { get; private init; }
     private NativeLuckRules(NativeLuckRate[] points, NativeLuckDeduction[] rare, NativeLuckDeduction[] unique, int[] gaps)
     { PointRates = points; RareDeductions = rare; UniqueDeductions = unique; DeductionGaps = gaps; }
 
@@ -31,32 +34,70 @@ internal sealed class NativeLuckRules
     {
         const string resource = "etc/serverparameter.etc";
         var tokens = archive.Tokens(resource);
-        int[] Values(string tag)
-        {
-            int start = NativePvfSections.FindUnique(tokens, resource, tag);
-            int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
-            return tokens.Skip(start + 1).Take(end - start - 1).Select(token => token.Type == 2 ? token.Integer
-                : throw new InvalidDataException($"原生幸运点参数不是整数：{tag}")).ToArray();
-        }
-        int[] pointValues = Values("[luck point]");
-        if (pointValues.Length % 3 != 0) throw new InvalidDataException("原生幸运点概率表截断。");
         var points = new List<NativeLuckRate>();
-        for (int at = 0; at < pointValues.Length; at += 3) points.Add(new(pointValues[at], pointValues[at + 1], pointValues[at + 2]));
-        NativeLuckDeduction[] Deductions(string tag)
+        var rare = new List<NativeLuckDeduction>();
+        var unique = new List<NativeLuckDeduction>();
+        var gaps = new List<int>();
+        for (int at = 0; at < tokens.Count; at++)
         {
-            int[] values = Values(tag);
-            if (values.Length % 6 != 0) throw new InvalidDataException($"原生幸运点扣减表截断：{tag}");
-            var rows = new List<NativeLuckDeduction>();
-            for (int at = 0; at < values.Length; at += 6)
-                rows.Add(new(values[at], values[at + 1], values.Skip(at + 2).Take(4).ToArray()));
-            return rows.ToArray();
+            if (tokens[at] is not { Type: 5, Text: { } tag }) continue;
+            if (tag is not ("[luck point]" or "[luck point deduction rare]" or "[luck point deduction unique]"
+                or "[luck point deduction gap]")) continue;
+            int Read()
+            {
+                if (at + 1 < tokens.Count)
+                {
+                    var value = tokens[at + 1];
+                    if (value.Type == 2) { at++; return value.Integer; }
+                    if (value.Type == 4 && float.IsFinite(value.Float) &&
+                        (double)value.Float >= int.MinValue && (double)value.Float <= int.MaxValue)
+                    { at++; return (int)value.Float; }
+                }
+                throw new InvalidDataException($"{resource} 的 {tag} 在 token {at + 1} 缺少有效整数。");
+            }
+            if (tag == "[luck point deduction gap]")
+            {
+                for (int pair = 0; pair < 4; pair++)
+                {
+                    _ = Read();
+                    int gap = Read();
+                    if (pair < 3) gaps.Add(gap);
+                }
+                continue;
+            }
+            while (at + 1 < tokens.Count && tokens[at + 1].Type != 5)
+            {
+                int label = Read(), cutoff = Read();
+                if (tag == "[luck point]") points.Add(new(label, cutoff, Read()));
+                else (tag == "[luck point deduction rare]" ? rare : unique)
+                    .Add(new(label, cutoff, [Read(), Read(), Read(), Read()]));
+            }
         }
-        int[] rawGaps = Values("[luck point deduction gap]");
-        if (rawGaps.Length != 8) throw new InvalidDataException("原生幸运点等级差表须包含四对记录。");
-        // The recovered importer stores the first three second-column
-        // values, then consumes the final pair without adding another gap.
-        return new(points.ToArray(), Deductions("[luck point deduction rare]"),
-            Deductions("[luck point deduction unique]"), [rawGaps[1], rawGaps[3], rawGaps[5]]);
+        int fatigueRate = 0, playTimePoint = 0, playTimeCount = 0;
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i] is { Type: 5, Text: "[point per fatigue]" })
+                fatigueRate = ScanInt(tokens, i + 1, "[point per fatigue]");
+            if (tokens[i] is { Type: 5, Text: "[point per play time]" })
+            {
+                playTimePoint = ScanInt(tokens, i + 1, "[point per play time] 增量");
+                playTimeCount = ScanInt(tokens, i + 2, "[point per play time] 周期");
+            }
+        }
+        return new(points.ToArray(), rare.ToArray(), unique.ToArray(), gaps.ToArray())
+            { PointPerFatigue = fatigueRate, PointPerPlayTime = playTimePoint, PlayTimeForPoint = playTimeCount };
+    }
+
+    private static int ScanInt(IReadOnlyList<ScriptToken> tokens, int index, string field)
+    {
+        if (index >= tokens.Count) throw new InvalidDataException($"PVF {field} 缺值。");
+        var token = tokens[index];
+        return token.Type switch
+        {
+            2 => token.Integer,
+            4 when float.IsFinite(token.Float) && (double)token.Float >= int.MinValue && (double)token.Float <= int.MaxValue => (int)token.Float,
+            _ => throw new InvalidDataException($"PVF {field} 不是有效整数。")
+        };
     }
 
     internal int PointRate(int point)
@@ -69,7 +110,7 @@ internal sealed class NativeLuckRules
         foreach (var row in RareDeductions)
         {
             if (row.MaximumLevel < characterLevel) continue;
-            for (int index = 0; index < 3; index++)
+            for (int index = 0; index < Math.Min(3, DeductionGaps.Count); index++)
                 if (DeductionGaps[index] <= absoluteGradeDifference) return row.Rates[index];
             return row.Rates[3];
         }

@@ -45,6 +45,8 @@ internal sealed class TutorialRun : INativeDungeonRun
     NativeDungeonClock INativeDungeonRun.Clock => Clock;
     bool INativeDungeonRun.ClearNotificationSent => ClearNotificationSent;
     internal int MapMoves { get; private set; }
+    internal bool EntryTicketConsumed { get; set; }
+    internal Lazy<NativeSoloClearPlan>? SoloClear { get; set; }
     internal NativeDungeonKillStatistics Kills { get; } = new();
 
     internal TutorialRun(TutorialScene scene, ushort firstMonsterUid, TimeProvider? time = null,
@@ -61,7 +63,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         Current = GetRoom(scene.StartX, scene.StartY);
     }
 
-    private TutorialRoom GetRoom(int x, int y)
+    private TutorialRoom GetRoom(int x, int y, Action<TutorialRoom>? beforeNewRoom = null)
     {
         if (_rooms.TryGetValue((x, y), out var existing)) return existing;
         int mapId = (x, y) == (_scene.StartX, _scene.StartY) ? _startMap : SelectMap(x, y);
@@ -70,12 +72,11 @@ internal sealed class TutorialRun : INativeDungeonRun
         if (_nextUid <= 0 || _nextUid + templates.Length > ushort.MaxValue)
             throw new InvalidDataException("Tutorial monster UIDs exceed the native 16-bit range.");
         var monsters = new Dictionary<ushort, TutorialMonster>();
+        int nextUid = _nextUid;
         foreach (var template in templates)
         {
-            ushort uid = checked((ushort)_nextUid++);
+            ushort uid = checked((ushort)nextUid++);
             monsters.Add(uid, template);
-            if (NativeDungeonKillStatistics.MonsterRole(template.Kind) == 3)
-                _pendingBossChecks.Add(uid);
         }
         var room = new TutorialRoom(x, y, mapId, Random.Shared.Next(1, int.MaxValue),
             NativeLibcRandom.Shared.GetRandInt(60000), monsters);
@@ -87,8 +88,13 @@ internal sealed class TutorialRun : INativeDungeonRun
         {
             foreach (var item in _monsterDrops.GenerateObjectDrops(_scene, mapId))
                 room.GroundItems.Register(item.Item, 0, amplifierResolved: true,
+                    amplifyType: item.Item.DisplayAmplifyType, amplifyValue: item.Item.DisplayAmplifyValue,
                     packetValue01: item.PacketValue01);
         }
+        beforeNewRoom?.Invoke(room);
+        _nextUid = nextUid;
+        foreach (var (uid, monster) in monsters)
+            if (NativeDungeonKillStatistics.MonsterRole(monster.Kind) == 3) _pendingBossChecks.Add(uid);
         _rooms.Add((x, y), room);
         return room;
     }
@@ -162,6 +168,23 @@ internal sealed class TutorialRun : INativeDungeonRun
         return true;
     }
 
+    internal IReadOnlyList<(ushort Uid, TutorialMonster Monster)> GmKillCurrentRoom()
+    {
+        if (!Current.Loaded || ClearNotificationSent) return [];
+        var targets = Current.Monsters.Where(pair => pair.Value.Team == 100).ToArray();
+        if (targets.Any(pair => pair.Value.Id is <= 0 or > ushort.MaxValue))
+            throw new InvalidDataException("PVF monster index exceeds the native GM death field.");
+        var killed = new List<(ushort, TutorialMonster)>(targets.Length);
+        foreach (var (uid, monster) in targets)
+        {
+            if (!TryKill(new(uid, checked((ushort)monster.Id), 0, 0, 1, 1, 0, 0), out var committed)
+                || committed == null)
+                throw new InvalidDataException("GM room kill lost a live monster between selection and commit.");
+            killed.Add((uid, committed));
+        }
+        return killed;
+    }
+
     internal bool TryComplete()
     {
         if (ClearNotificationSent || !Current.Loaded || !Current.Cleared
@@ -194,15 +217,16 @@ internal sealed class TutorialRun : INativeDungeonRun
         Current.Loaded = true; return true;
     }
 
-    internal byte Move(TutorialMoveMapRequest request)
+    internal byte Move(TutorialMoveMapRequest request, Action<TutorialRoom>? beforeNewRoom = null)
     {
         byte error = ValidateMove(request); if (error != 0) return error;
-        var next = GetRoom(request.X, request.Y);
+        bool newlyEntered = !_rooms.ContainsKey((request.X, request.Y));
+        var next = GetRoom(request.X, request.Y, beforeNewRoom);
         Current = next;
         Kills.BeginRoom();
+        if (newlyEntered) MapMoves = checked(MapMoves + 1);
         Current.Loaded = false;
         Clock.BeginLoading();
-        MapMoves = checked(MapMoves + 1);
         return 0;
     }
     internal byte ValidateMove(TutorialMoveMapRequest request)
@@ -215,7 +239,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         // Returning to one reuses its map/seed/live objects, including the start
         // room, which is not part of ordinary map-specification candidates.
         if (!_rooms.ContainsKey((request.X, request.Y)) && AcceptedMaps(request.X, request.Y).Length == 0) return 21;
-        if (!Current.Cleared) return 20;
+        if (!Current.Cleared && !_scene.MoveMapEvenEnemy) return 20;
         return 0;
     }
 }

@@ -82,6 +82,7 @@ internal static class QuestPackets
             "[seeking]" => 0, "[seek n meet npc]" => 25,
             "[condition under clear]" => 1, "[hunt monster]" => 2, "[clear map]" => 3, "[meet npc]" => 4,
             "[hunt enemy]" => 6, "[use item]" => 10, "[amplify item]" => 15,
+            _ when result.Definition.ChecksOwnedItemIndex => 18,
             _ => throw new InvalidDataException("当前领奖回调尚未核验该任务类型。")
         };
         using var w = new PacketWriter(); w.Byte(1); w.U16(questId); w.Byte(type); w.I32(result.Experience);

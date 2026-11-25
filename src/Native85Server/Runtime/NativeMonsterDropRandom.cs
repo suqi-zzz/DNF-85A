@@ -62,6 +62,7 @@ internal sealed class NativeItemGeneratorRandomOwners
     internal NativeMonsterGeneratorRandom ObjectUpgrade { get; }
     internal NativeMonsterGeneratorRandom World { get; }
     internal NativeMonsterGeneratorRandom Dungeon { get; }
+    internal NativeRewardRandom ClearCards { get; }
 
     internal static NativeItemGeneratorRandomOwners For(NativePvfArchive archive)
         => Owners.GetValue(archive, _ => Create(unchecked((uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds())));
@@ -79,7 +80,8 @@ internal sealed class NativeItemGeneratorRandomOwners
             NativeMonsterDropRandomSuite.CreateRepeatedSeedOwner(13, unchecked(normalOwnerSeed + 0x501)),
             NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x601)),
             NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 5)),
-            NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 7)));
+            NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 7)),
+            new NativeRewardRandom(clearRewardSeed, normalOwnerSeed));
     }
 
     private NativeItemGeneratorRandomOwners(NativeMonsterDropRandomSuite monster,
@@ -87,12 +89,13 @@ internal sealed class NativeItemGeneratorRandomOwners
         NativeMonsterGeneratorRandom monsterRandomOption, NativeMonsterGeneratorRandom monsterUpgrade,
         NativeMonsterGeneratorRandom objectItemRate, NativeMonsterGeneratorRandom objectRandomOption,
         NativeMonsterGeneratorRandom objectUpgrade, NativeMonsterGeneratorRandom world,
-        NativeMonsterGeneratorRandom dungeon)
+        NativeMonsterGeneratorRandom dungeon, NativeRewardRandom clearCards)
     {
         Monster = monster; Object = objectDrop;
         MonsterItemRate = monsterItemRate; MonsterRandomOption = monsterRandomOption;
         MonsterUpgrade = monsterUpgrade; ObjectItemRate = objectItemRate;
         ObjectRandomOption = objectRandomOption; ObjectUpgrade = objectUpgrade;
         World = world; Dungeon = dungeon;
+        ClearCards = clearCards;
     }
 }

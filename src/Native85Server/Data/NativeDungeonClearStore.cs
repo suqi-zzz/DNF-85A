@@ -23,7 +23,10 @@ internal sealed record NativeStoredDungeonRound(NativeDungeonClearDocument Docum
 {
     internal string? BackupVersion { get; init; }
 }
-internal sealed record NativeDungeonClearPrepared(NativeStoredDungeonRound Stored, IReadOnlyList<LoadedCharacter> Members, bool Created);
+internal sealed record NativeDungeonClearPrepared(NativeStoredDungeonRound Stored, IReadOnlyList<LoadedCharacter> Members, bool Created)
+{
+    internal IReadOnlyList<NativeDungeonBestTimeResult> BestTimes { get; init; } = [];
+}
 internal enum NativeDungeonCardOperation { ScoreScroll, Rights, Select, Timeout }
 internal sealed record NativeDungeonCardCommit(NativeStoredDungeonRound Stored, NativeCardRoundChange Change)
 {
@@ -83,6 +86,7 @@ internal sealed partial class LocalStore
             var normalized = new NativeDungeonMemberPreparation?[4]; var loaded = new List<LoadedCharacter>();
             var credits = new List<NativeDungeonExperienceCredit>(); var catalog = NativeItemCatalog.For(archive);
             var questItems = new List<NativeQuestClearReceipt>();
+            var bestTimes = new List<NativeDungeonBestTimeResult>();
             using var lookup = db.CreateCommand();
             lookup.Transaction = transaction;
             lookup.CommandText = "SELECT job FROM characters WHERE id=$character AND account_id=$account AND slot>=0";
@@ -100,6 +104,12 @@ internal sealed partial class LocalStore
                 var before = LoadCharacter(db, transaction, member.AccountId, member.CharacterId, template, archive);
                 int gained = checked((int)member.Experience.Total);
                 var upgraded = NativeExperience.Add(before, gained, template, archive);
+                if (run.Scene.OrdinaryDungeon)
+                {
+                    var best = PlanDungeonBestTime(upgraded, result);
+                    bestTimes.Add(best);
+                    upgraded = best.Loaded;
+                }
                 var questApplied = NativeQuestClearRewards.Apply(member.QuestClear, upgraded, result.DungeonId, result.Difficulty, archive);
                 upgraded = upgraded with { State = questApplied.State }; questItems.AddRange(questApplied.Receipts);
                 ValidatePreparedCard(member.Normal, upgraded, catalog); ValidatePreparedCard(member.Paid, upgraded, catalog);
@@ -134,7 +144,7 @@ internal sealed partial class LocalStore
                 membership.Parameters.AddWithValue("$character", member.CharacterId); membership.Parameters.AddWithValue("$account", member.AccountId);
                 if (membership.ExecuteNonQuery() != 1) throw new InvalidDataException("结算成员记录写入失败。");
             }
-            transaction.Commit(); return new(new(document, 0, false), loaded, true);
+            transaction.Commit(); return new(new(document, 0, false), loaded, true) { BestTimes = bestTimes };
         }
     }
 
@@ -316,7 +326,8 @@ internal sealed partial class LocalStore
         }
         if (!templates.TryGetValue(character.Job, out var template) || template.Job != character.Job)
             throw new InvalidDataException("结算角色缺少原生职业模板。");
-        if (character.GrowType == 0) state = state with { Stats = NativeCharacterInitialData.UnadvancedStatBytes(archive, template, character.Level) };
+        state = state with { Stats = NativeCharacterInitialData.CharacterStatBytes(template, character.Level,
+            character.FirstGrowType, character.SecondGrowType) };
         return new(character, state);
     }
     private static void SaveDungeonCharacter(SqliteConnection db, SqliteTransaction transaction, LoadedCharacter loaded)

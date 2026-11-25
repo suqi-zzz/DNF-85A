@@ -8,19 +8,20 @@ internal sealed record NativePacket(byte Class, ushort Id, byte[] Body);
 internal static class WorldPackets
 {
     internal static IReadOnlyList<NativePacket> Enter(LoadedCharacter loaded, ushort uid, ChannelDefinition channel,
-        LocalAccount account, NativeTownDefinition town, NativeQuestCatalog quests,
-        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        LocalAccount account, NativeTownDefinition town, NativeQuestCatalog quests, NativeSkillCatalog skills, NativePvpGrades grades,
+        byte[]? pvpRooms,
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible, byte manageLevel = 0, CharacterDisplayRules display = default)
     {
         var s=loaded.State; var packets=new List<NativePacket>();
         void Noti(NotificationType type,byte[] bytes)=>packets.Add(new NativePacket(0,(ushort)type,bytes));
         Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,Inventory(s));
         Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,[1,0,0]);
-        using(var w=new PacketWriter()){w.Byte(2);w.U16(s.CargoCapacity);w.U16(0);Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,w.ToArray());}
+        Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,Cargo(s));
         Noti(NotificationType.ENUM_NOTIPACKET_CREATURE_ITEM_LIST,[0]);
-        Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,[7,0,0]);
-        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO,Minimum(loaded,uid,channel,account,visibleValues));
-        Noti(NotificationType.ENUM_NOTIPACKET_SKILLINFO,Skills(s));
-        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO,Detail(loaded,uid,visibleValues));
+        Noti(NotificationType.ENUM_NOTIPACKET_ITEM_LIST,CreatureFeedList(s));
+        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO,Minimum(loaded,uid,channel,account,visibleValues,display));
+        Noti(NotificationType.ENUM_NOTIPACKET_SKILLINFO,Skills(loaded, skills));
+        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO,Detail(loaded,uid,visibleValues,manageLevel,display));
         // Area::insert_user's TOWN_AREA_GATE branch sends the area member
         // list with this user. USERINFO creates the user record; NOTI24's
         // sub_5A9EA0 attaches its actor to the actual town scene.
@@ -28,7 +29,8 @@ internal static class WorldPackets
         Noti(NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,ExpandedEquip(uid));
         using(var w=new PacketWriter()){w.I32(s.ClearedQuests.Length);w.Bytes(s.ClearedQuests);Noti(NotificationType.ENUM_NOTIPACKET_CLEAR_QUEST_LIST,w.ToArray());}
         Noti(NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST, QuestPackets.AcceptableList(loaded, quests));
-        Noti(NotificationType.ENUM_NOTIPACKET_CHARAC_QP_POINT, QuestPackets.QuestPoints(s));
+        if (pvpRooms != null) Noti(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_INFO, pvpRooms);
+        Noti(NotificationType.ENUM_NOTIPACKET_PVP_RECORD, loaded.Character.PvpRecord.Packet(grades));
         Noti(NotificationType.ENUM_NOTIPACKET_ENTER_GAMEWORLD_COMPLETE,[]);
         return packets;
     }
@@ -72,34 +74,34 @@ internal static class WorldPackets
     }
 
     internal static byte[] Minimum(LoadedCharacter loaded,ushort uid,ChannelDefinition channel,LocalAccount account,
-        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible, CharacterDisplayRules display = default)
     {
         var c=loaded.Character;var s=loaded.State;using var w=new PacketWriter();
-        w.Byte(0);w.U16(1);w.U16(uid);w.Dstr(c.Name);w.Byte(c.Job);w.Byte(c.GrowType);w.Byte(c.Level);
-        w.Byte(0);w.Byte(0);w.Byte(0); // fresh local character: no PvP grade, ghost, or party
+        w.Byte(0);w.U16(1);w.U16(uid);w.Dstr(c.Name);w.Byte(c.Job);w.Byte(c.GrowType);w.Byte(display.RevisedExperience.HasValue ? CharacterDisplayRules.RevisedLevel : c.Level);
+        w.Byte(c.PvpRecord.Grade);w.Byte(c.PvpRecord.Status);w.Byte(0);
         // MakeEquipList(false, mode=0) emits count, full-avatar overlay ID,
         // and UpgradeSeparate before the account byte and guild fields.
-        InventoryPackets.CompactEquipment(w, s.Items.Where(item => !item.Stackable)
-            .Select(item => new StartingItem(item.Location, item.Slot, item.ItemId)), true);
+        InventoryPackets.CompactEquipment(w, s.Items.Where(item => item.Location == "equipment" && !item.Stackable)
+            .Select(item => new EquipmentAppearance(item.Slot, item.ItemId, item.Attributes, item.AmplifyType != 0)), true, display.SuppressUpgrades);
         w.Byte(0);w.I32(0);w.Byte(0); // account flag, guild, private-store permission
         w.I32(0);w.Dstr([]);w.Byte(1); // creature id/name/alive
-        w.Byte(0);w.I32(0);w.I32(0); // premium12, PC-room, abuse count
+        w.Byte(0);w.I32(0);w.I32(c.BlacklistPoints); // premium12, PC-room, blacklist count
         w.Byte(0);w.Dstr([]); // guild level/name
         w.I32(0);w.Byte(account.Age>14?(byte)1:(byte)0);w.Byte(0);w.Byte(0);
         w.Byte(0);w.I32(0);w.Byte(0);w.U16(0);w.Byte(visibleValues); // expert/disguise/visible state
-        w.I32(0);w.I32(0);w.I32(0);w.Byte(s.Stamina);w.U16(s.UsedFatigue);w.Byte(checked((byte)channel.ServerGroup));
-        w.U16(0);w.Byte(0);w.U16(0);w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0);
+        w.I32(0);w.I32(0);w.I32(s.HelpControlRatio);w.Byte(s.Stamina);w.U16(s.UsedFatigue);w.Byte(checked((byte)channel.ServerGroup));
+        w.U16(0);w.Byte(0);w.U16(0);w.Byte(unchecked((byte)s.SkillTreeIndex));w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0);
         return w.ToArray();
     }
 
     internal static byte[] Detail(LoadedCharacter loaded,ushort uid,
-        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible, byte manageLevel = 0, CharacterDisplayRules display = default)
     {
         var s=loaded.State;using var w=new PacketWriter();
         // USERINFO mode=1's packet wrapper is emitted before the native
         // make_basic_info(mode=1) record: mode byte, member count, then UID.
         // The record itself starts with the u16 unique id.
-        w.Byte(1);w.U16(1);w.U16(uid);w.I32(s.Experience);
+        w.Byte(1);w.U16(1);w.U16(uid);w.I32(display.RevisedExperience ?? s.Experience);
         w.I32(s.Stats.Length+1);w.Bytes(s.Stats);w.Byte(s.Stamina);w.Byte(0);
         var equipped=s.Items.Where(x=>x.Location=="equipment").OrderBy(x=>x.Slot).ToArray();
         w.Byte(checked((byte)equipped.Length));
@@ -112,19 +114,20 @@ internal static class WorldPackets
             w.Byte(checked((byte)item.Slot));
             w.I32(item.ItemId);
             w.I32(item.WireAddInfo);
-            w.Byte(item.Attributes);
+            w.Byte(InventoryPackets.AppearanceAttributes(item.Slot, item.Attributes, display.SuppressUpgrades));
             w.U16(checked((ushort)item.Durability)); // avatar_select
             w.I32(0); // clear-avatar
             w.I32(0); // enchant
-            w.Byte(0); // amplify type
-            w.U16(0); // amplify value
+            w.Byte(item.DisplayAmplifyType);
+            w.U16(item.DisplayAmplifyValue);
             w.Byte(0); // third-Chronicle option count
             ItemTail(w);
         }
-        w.I32(0);w.Byte(0); // clone-title and selected skill tree
+        w.I32(0);w.Byte(unchecked((byte)s.SkillTreeIndex)); // clone-title and selected skill tree
         for(int tree=0;tree<2;tree++){w.Byte(checked((byte)s.Skills.Length));foreach(var skill in s.Skills){w.Byte(skill.Id);w.Byte(skill.Level);}}
         w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0); // creature level, actor-entry counts, revenge, tower
-        w.Byte(0);w.Byte((byte)((visibleValues & NativeGameOptionPackets.GrowAvatarVisibleFlag) != 0 ? 1 : 0));w.Byte(0);
+        w.Byte(0); // CQuestShop::makePacket_BuyingStatusList: no saved purchases
+        w.Byte((byte)((visibleValues & NativeGameOptionPackets.GrowAvatarVisibleFlag) != 0 ? 1 : 0));w.Byte(manageLevel);
         return w.ToArray();
     }
 
@@ -151,7 +154,7 @@ internal static class WorldPackets
     }
 
     internal static IReadOnlyList<NativePacket> EnterDungeonSelection(LoadedCharacter loaded, ushort uid,
-        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible, byte manageLevel = 0, CharacterDisplayRules display = default)
     {
         var packets = new List<NativePacket>();
         void Noti(NotificationType type, byte[] body) => packets.Add(new NativePacket(0, (ushort)type, body));
@@ -165,7 +168,7 @@ internal static class WorldPackets
             Noti(NotificationType.ENUM_NOTIPACKET_USER_STATE, state.ToArray());
         }
 
-        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO, Detail(loaded, uid, visibleValues));
+        Noti(NotificationType.ENUM_NOTIPACKET_USERINFO, Detail(loaded, uid, visibleValues, manageLevel, display));
         Noti(NotificationType.ENUM_NOTIPACKET_UDP_HOST, [0]);
         using (var w = new PacketWriter())
         {
@@ -267,7 +270,8 @@ internal static class WorldPackets
             w.Byte(checked((byte)groundItems.Count));
             foreach (var groundItem in groundItems)
             {
-                if (!groundItem.AmplifierResolved || groundItem.AmplifyType != 0 || groundItem.AmplifyValue != 0
+                if (!groundItem.AmplifierResolved || groundItem.AmplifyType != groundItem.Item.DisplayAmplifyType
+                    || groundItem.AmplifyValue != groundItem.Item.DisplayAmplifyValue
                     || (groundItem.Item.Attributes & 0xE0) != 0 || groundItem.Item.SealState != 0
                     || groundItem.Item.Count <= 0)
                     throw new InvalidDataException($"Tutorial ground item {groundItem.UniqueId} requires an unsupported START_MAP item owner.");
@@ -314,7 +318,7 @@ internal static class WorldPackets
 
     internal static IReadOnlyList<NativePacket> ReturnFromTutorial(LoadedCharacter loaded, ushort uid,
         ChannelDefinition channel, LocalAccount account, NativeTownDefinition town,
-        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible)
+        byte visibleValues = NativeGameOptionPackets.CharacterBaseVisible, CharacterDisplayRules display = default)
     {
         // Area::insert_user(TOWN_AREA_GATE), GameWorld::out_from_dungeon,
         // then CParty::giveup_game's final make_basic_info(mode0).
@@ -324,7 +328,7 @@ internal static class WorldPackets
             new(0, (ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE, Fatigue(loaded.State)),
             new(0, (ushort)NotificationType.ENUM_NOTIPACKET_USER_FATIGUE_ACCELERATION_STATE, TutorialFatigueAccelerationState()),
             new(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,
-                Minimum(loaded, uid, channel, account, visibleValues))];
+                Minimum(loaded, uid, channel, account, visibleValues, display))];
     }
 
     internal static byte[] Fatigue(WorldState state)
@@ -355,17 +359,42 @@ internal static class WorldPackets
         return w.ToArray();
     }
 
+    internal static byte[] CreatureFeedList(WorldState state, int? slot = null)
+    {
+        using var w = new PacketWriter();
+        var items = state.Items.Where(i => i.Location == "creature" && (slot == null || slot == i.Slot))
+            .OrderBy(i => i.Slot).ToArray();
+        w.Byte(7); w.U16(checked((ushort)items.Length));
+        foreach (var item in items)
+        {
+            w.U16(checked((ushort)item.Slot)); w.I32(item.ItemId); w.I32(item.Count);
+            w.Byte(item.Attributes); w.U16(checked((ushort)item.Durability)); w.Byte(item.SealState);
+            w.I32(0); w.Byte(0); w.U16(0); w.Byte(0); ItemTail(w);
+        }
+        return w.ToArray();
+    }
+
     internal static byte[] Inventory(WorldState s)
     {
         using var w=new PacketWriter();var items=s.Items.Where(x=>x.Location=="main").OrderBy(x=>x.Slot).ToArray();
         w.Byte(0);w.U16(s.InventoryCapacity);w.U16(checked((ushort)(items.Length+3)));
         Currency(w,0,s.Money);Currency(w,1,s.Coins);Currency(w,2,s.WinPoints);
-        foreach(var item in items)
-        {
-            w.U16(checked((ushort)item.Slot));w.I32(item.ItemId);w.I32(item.WireAddInfo);
-            w.Byte(item.Attributes);w.U16(checked((ushort)item.Durability));w.Byte(item.SealState);w.I32(0);w.Byte(0);w.U16(0);w.Byte(0);ItemTail(w);
-        }
+        foreach(var item in items) WriteInventoryItem(w, item);
         return w.ToArray();
+    }
+    internal static byte[] Cargo(WorldState state)
+    {
+        var items = state.Items.Where(item => item.Location == "cargo").OrderBy(item => item.Slot).ToArray();
+        using var w = new PacketWriter();
+        w.Byte(2); w.U16(state.CargoCapacity); w.U16(checked((ushort)items.Length));
+        foreach (var item in items) WriteInventoryItem(w, item);
+        return w.ToArray();
+    }
+    private static void WriteInventoryItem(PacketWriter w, WorldItem item)
+    {
+        w.U16(checked((ushort)item.Slot)); w.I32(item.ItemId); w.I32(item.WireAddInfo);
+        w.Byte(item.Attributes); w.U16(checked((ushort)item.Durability)); w.Byte(item.SealState); w.I32(0);
+        w.Byte(item.DisplayAmplifyType); w.U16(item.DisplayAmplifyValue); w.Byte(0); ItemTail(w);
     }
     private static void Currency(PacketWriter w,ushort slot,int value)
     {
@@ -377,13 +406,19 @@ internal static class WorldPackets
         // restriction or equipment-growth state on these newly created items.
         w.I32(0);w.Byte(0);w.Byte(0);w.Byte(0);w.U16(0);w.Byte(0);
     }
-    internal static byte[] Skills(WorldState s)
+    internal static byte[] Skills(LoadedCharacter loaded, NativeSkillCatalog catalog)
     {
+        var s = loaded.State;
         using var w=new PacketWriter();
         for(int tree=0;tree<2;tree++)
         {
             w.U16(checked((ushort)s.Sp));w.Byte(checked((byte)s.Skills.Length));
-            foreach(var skill in s.Skills){w.Byte(skill.Slot);w.Byte(skill.Id);w.Byte(skill.Level);w.Byte(0);}
+            foreach(var skill in s.Skills)
+            {
+                w.Byte(skill.Slot); w.Byte(skill.Id); w.Byte(skill.Level);
+                var command = s.SkillCommands.GetValueOrDefault(skill.Id) ?? catalog.Find(loaded.Character.Job, skill.Id)?.DefaultCommand;
+                SkillPackets.WriteCommand(w, command ?? []);
+            }
         }
         w.U16(checked((ushort)s.Sfp));w.U16(checked((ushort)s.Sfp));return w.ToArray();
     }

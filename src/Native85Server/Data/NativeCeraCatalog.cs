@@ -8,45 +8,88 @@ internal sealed record NativeCeraGoods(uint GoodsNo, int Group, int ItemId, int 
     bool CartDisallowed = false, bool GiftOnly = false, bool StackBuy = true);
 internal sealed record NativeCeraBuyLimit(bool AccountScope, uint GoodsNo, int Limit, int IntervalDays,
     DateTime Begin, DateTime End);
+internal sealed record NativeCeraBonusRow(int ItemId, ushort Count, int CumulativeRate);
+internal sealed record NativeCeraBonusRange(int Minimum, int Maximum, NativeCeraBonusRow[] Rows);
 
 /// <summary>Archive-owned native cash goods. No A21 price tables or manufactured prices.</summary>
 internal sealed class NativeCeraCatalog
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeCeraCatalog> Catalogs = new();
     internal IReadOnlyDictionary<uint, NativeCeraGoods> Goods { get; }
-    private IReadOnlyList<(int Minimum, int Maximum)> BonusRanges { get; }
+    private IReadOnlyList<NativeCeraBonusRange> BonusRanges { get; }
     internal IReadOnlyDictionary<uint, NativeCeraBuyLimit> BuyLimits { get; private init; } =
         new Dictionary<uint, NativeCeraBuyLimit>();
     internal IReadOnlySet<int> PremiumItems { get; private init; } = new HashSet<int>();
     private NativeCeraCatalog(IReadOnlyDictionary<uint, NativeCeraGoods> goods,
-        IReadOnlyList<(int Minimum, int Maximum)> bonusRanges)
+        IReadOnlyList<NativeCeraBonusRange> bonusRanges)
     { Goods = goods; BonusRanges = bonusRanges; }
 
-    internal bool MayAwardBonus(long maximumCeraSpend) => BonusRanges.Any(range =>
-        range.Minimum <= range.Maximum && range.Maximum >= 0 && range.Minimum <= maximumCeraSpend);
+    internal NativeCeraOutput? DrawBonus(int usedCera, int eventRate, Func<int, int> draw)
+    {
+        if (draw(1000) > eventRate) return null;
+        foreach (var range in BonusRanges)
+        {
+            if (usedCera < range.Minimum || usedCera > range.Maximum) continue;
+            int value = draw(1000);
+            var selected = Array.Find(range.Rows, row => row.CumulativeRate > value);
+            if (selected != null)
+                return selected.ItemId == -1 ? null : new(selected.ItemId, selected.Count);
+        }
+        return null;
+    }
 
     internal static NativeCeraCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value =>
     {
         var parsed = Parse(new[] { "etc/newcashshop.etc", "cashshop/sudden_shop_1.shp", "cashshop/sudden_shop_2.shp", "cashshop/sudden_shop_3.shp" }
             .Select(path => (path, value.Tokens(path))));
-        var premiums = value.Tokens("etc/premiumlist_new.etc"); var premiumItems = new HashSet<int>();
-        for (int i = 0; i + 1 < premiums.Count; i++)
-            if (premiums[i] is { Type: 5, Text: "[target item]" or "[item]" } && premiums[i + 1].Type == 2)
-                premiumItems.Add(premiums[i + 1].Integer);
         return new(parsed.Goods, parsed.BonusRanges)
-        { BuyLimits = ParseLimits(value.Tokens("etc/newcashshop_restrict.etc")), PremiumItems = premiumItems };
+        { BuyLimits = ParseLimits(value.Tokens("etc/newcashshop_restrict.etc")),
+          PremiumItems = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc")) };
     });
+
+    private static IReadOnlySet<int> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens)
+    {
+        const string path = "etc/premiumlist_new.etc";
+        var targets = new Dictionary<int, int>();
+        var items = new Dictionary<int, List<int>>();
+        int type = 0;
+        for (int at = 0; at < tokens.Count; at++)
+        {
+            if (tokens[at] is not { Type: 5, Text: "[type]" or "[target item]" or "[item]" }) continue;
+            string tag = tokens[at].Text!;
+            if (++at == tokens.Count) throw new InvalidDataException($"{path} 缺少 {tag} 数值。");
+            int number = tokens[at].ScanInt(path);
+            switch (tag)
+            {
+                case "[type]": type = number; break;
+                case "[target item]": targets[type] = number; break;
+                case "[item]":
+                    if (!items.TryGetValue(type, out var entries)) items[type] = entries = [];
+                    entries.Add(number);
+                    while (++at < tokens.Count && tokens[at] is not { Type: 5, Text: "[/item]" }) { }
+                    if (at == tokens.Count) throw new InvalidDataException($"{path} 缺少 [/item]。");
+                    break;
+            }
+        }
+        // CUserPremium::load registers the target only when this type has no explicit item rows.
+        var result = new HashSet<int>();
+        foreach (int id in items.Values.SelectMany(entries => entries)
+            .Concat(targets.Where(pair => !items.ContainsKey(pair.Key)).Select(pair => pair.Value)))
+            if (id != 0 && !result.Add(id)) throw new InvalidDataException($"{path} 重复注册会员物品 {id}。");
+        return result;
+    }
 
     // CDataManager::init 0x... sets Etc/NewCashShop.etc; CItemList::init loads
     // that table and then the three sudden shops, assigning by goods number.
     internal static NativeCeraCatalog Parse(IEnumerable<(string Path, IReadOnlyList<ScriptToken> Tokens)> files)
     {
         var all = new Dictionary<uint, NativeCeraGoods>();
-        var bonusRanges = new List<(int Minimum, int Maximum)>();
+        var giftOnly = new HashSet<uint>();
+        var bonusRanges = new List<NativeCeraBonusRange>();
         foreach (var (path, tokens) in files)
         {
-            var rows = new List<NativeCeraGoods>(); var services = new List<NativeCeraGoods>();
-            var flags = new Dictionary<string, HashSet<uint>>();
+            var groups = Enumerable.Range(0, 16).Select(_ => new List<NativeCeraGoods>()).ToArray();
+            var services = new List<NativeCeraGoods>();
             for (int at = 0; at < tokens.Count;)
             {
                 if (tokens[at].Type != 5) { at++; continue; }
@@ -70,13 +113,14 @@ internal sealed class NativeCeraCatalog
                         "[mileage item]" => 11,
                         _ => 2
                     };
-                    // Authoritative non-national section replaces the corresponding group.
-                    if (tag is "[avatar]" or "[coin]" or "[item]" or "[premium]" or "[creature]" or "[package]" or "[mileage item]")
-                        rows.RemoveAll(row => row.Group == group);
+                    // The importer's storage group can differ from the checkout handler (dye and avatar coins).
+                    var rows = groups[tag switch { "[avatar dye]" => 15, "[avatar coin]" => 0, _ => group }];
+                    if (tag is "[avatar]" or "[coin]" or "[item]" or "[premium]" or "[creature]" or "[package]" or "[mileage item]" or "[avatar dye]")
+                        rows.Clear();
                     int Int()
                     {
-                        if (at >= end || tokens[at].Type != 2) throw new InvalidDataException($"Malformed CERA {tag} in {path}.");
-                        return tokens[at++].Integer;
+                        if (at >= end) throw new InvalidDataException($"Malformed CERA {tag} in {path}.");
+                        return tokens[at++].ScanInt(tag);
                     }
                     void Text()
                     {
@@ -113,33 +157,45 @@ internal sealed class NativeCeraCatalog
                 }
                 else if (tag is "[gift disallowance]" or "[cerapoint disallowance]" or "[cart disallowance]" or "[gift only]" or "[not stackable buy]")
                 {
-                    if (!flags.TryGetValue(tag, out var set)) flags[tag] = set = [];
+                    var numbers = new HashSet<uint>();
                     while (at < end)
                     {
-                        if (tokens[at].Type != 2) throw new InvalidDataException($"Malformed CERA restriction {tag} in {path}.");
-                        int id = tokens[at++].Integer; if (id >= 0) set.Add((uint)id);
+                        int id = tokens[at++].ScanInt(tag);
+                        if (id >= 0) numbers.Add((uint)id);
+                    }
+                    if (tag == "[gift only]") giftOnly.UnionWith(numbers);
+                    else foreach (var rows in groups)
+                    {
+                        var seen = new HashSet<uint>();
+                        for (int i = 0; i < rows.Count; i++)
+                        {
+                            var row = rows[i];
+                            if (!numbers.Contains(row.GoodsNo) || (tag != "[not stackable buy]" && !seen.Add(row.GoodsNo))) continue;
+                            rows[i] = tag switch
+                            {
+                                "[gift disallowance]" => row with { GiftDisallowed = true },
+                                "[cart disallowance]" => row with { CartDisallowed = true },
+                                "[cerapoint disallowance]" => row with { PointDisallowed = true },
+                                _ => row with { StackBuy = false }
+                            };
+                        }
                     }
                 }
                 else if (tag == "[bonus item info]") ReadBonusRanges(tokens, at, end, path, bonusRanges);
                 at = end;
             }
-            bool Flag(string tag, uint goods) => flags.TryGetValue(tag, out var values) && values.Contains(goods);
-            foreach (var row in rows.Concat(services))
-                all[row.GoodsNo] = row with
-                {
-                    GiftDisallowed = row.Featured != 0 || Flag("[gift disallowance]", row.GoodsNo),
-                    PointDisallowed = Flag("[cerapoint disallowance]", row.GoodsNo),
-                    CartDisallowed = Flag("[cart disallowance]", row.GoodsNo),
-                    GiftOnly = Flag("[gift only]", row.GoodsNo),
-                    StackBuy = !Flag("[not stackable buy]", row.GoodsNo)
-                };
+            groups[2].AddRange(services);
+            foreach (var row in groups.SelectMany(rows => rows))
+                all[row.GoodsNo] = row.Featured == 0 ? row : row with { GiftDisallowed = true };
         }
+        foreach (uint number in giftOnly)
+            if (all.TryGetValue(number, out var row)) all[number] = row with { GiftOnly = true };
         if (all.Count == 0) throw new InvalidDataException("Native CERA goods catalog is empty.");
         return new(all, bonusRanges.AsReadOnly());
     }
 
     private static void ReadBonusRanges(IReadOnlyList<ScriptToken> tokens, int at, int end, string path,
-        List<(int Minimum, int Maximum)> ranges)
+        List<NativeCeraBonusRange> ranges)
     {
         InvalidDataException Malformed() => new($"Malformed CERA [bonus item info] in {path} at token {at}.");
         int Int()
@@ -160,15 +216,17 @@ internal sealed class NativeCeraCatalog
             int minimum = Int(), maximum = Int(), items = Int();
             if (items <= 0 || items > (end - at) / 3) throw Malformed();
             long rate = 0;
+            var rows = new NativeCeraBonusRow[items];
             for (int index = 0; index < items; index++)
             {
-                _ = Int(); // Reward ID and count are not needed to prove the cart cannot match.
-                _ = Int();
+                int item = Int();
+                ushort count = unchecked((ushort)Int());
                 rate += Int();
                 if (rate is < int.MinValue or > int.MaxValue) throw Malformed();
+                rows[index] = new(item, count, (int)rate);
             }
             if (rate != 1000) throw Malformed();
-            ranges.Add((minimum, maximum));
+            ranges.Add(new(minimum, maximum, rows));
         }
     }
 
@@ -182,8 +240,8 @@ internal sealed class NativeCeraCatalog
                 throw new InvalidDataException("Unknown native CERA restriction section.");
             int Int()
             {
-                if (at >= tokens.Count || tokens[at].Type != 2) throw new InvalidDataException("Malformed native CERA daily restriction.");
-                return tokens[at++].Integer;
+                if (at >= tokens.Count) throw new InvalidDataException("Malformed native CERA daily restriction.");
+                return tokens[at++].ScanInt("etc/newcashshop_restrict.etc");
             }
             int goods = Int(), limit = Int(), interval = Int();
             DateTime Date()

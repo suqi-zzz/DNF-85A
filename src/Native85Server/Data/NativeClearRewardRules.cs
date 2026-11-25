@@ -40,7 +40,7 @@ internal sealed class NativeClearRewardRules
     {
         if (mapMoves < 0 || playableCells <= 0) throw new InvalidDataException("结算房间数或移动计数无效。");
         // clear_reward increments the transition counter once for the final
-        // room. It counts revisits too; distinct visited rooms is not equal.
+        // room. changeBattleDataOnMoveMap skips the counter for a visited cell.
         float scale = checked(mapMoves + 1) / (float)playableCells;
         int rate = RewardRateForMapCount(playableCells);
         return rate == 0 ? scale : rate * scale / 10000.0f;
@@ -119,6 +119,7 @@ internal sealed class NativeClearRewardRules
         }
         NativeCardBlankItem[] BlankItems(string tag)
         {
+            if (!rows.ContainsKey(tag)) return [];
             int[] values = Ints(tag); if (values.Length % 3 != 0) throw new InvalidDataException($"翻牌保底表截断：{tag}");
             var result = new List<NativeCardBlankItem>();
             for (int at = 0; at < values.Length; at += 3)
@@ -127,6 +128,8 @@ internal sealed class NativeClearRewardRules
                     throw new InvalidDataException($"翻牌保底表无效：{tag}");
                 result.Add(new(values[at], values[at + 1], values[at + 2]));
             }
+            if (result.Sum(row => (long)row.Weight) > int.MaxValue)
+                throw new InvalidDataException($"翻牌保底表权重总和超出整数范围：{tag}");
             return result.ToArray();
         }
         int[] dropKinds = Ints("[drop kind prob]", 2), types = Ints("[drop item type prob]", 4), rarities = Ints("[basis of rarity dicision]", 6);

@@ -8,17 +8,21 @@ $gamePath='D:\网单\DNF\85A\DNF\Run\DNF.exe'
 $runningGames=@(Get-CimInstance Win32_Process|Where-Object {$_.Name -eq 'DNF.exe' -and $_.ExecutablePath -eq $gamePath})
 if(($Restart -or $Deploy) -and $runningGames.Count){throw '客户端正在人工测试，不能覆盖或重启服务端。'}
 function Save-State {$state|ConvertTo-Json|Set-Content -LiteralPath $stateFile -Encoding utf8}
-if($Restart -and $state.serverPid){
-    $prior=Get-Process -Id $state.serverPid -ErrorAction SilentlyContinue
-    if($prior){
-        if($prior.ProcessName -ne 'dotnet' -or $prior.StartTime.ToUniversalTime().Ticks -ne $state.serverStartTicks){throw '服务端 PID 身份不符'}
-        Stop-Process -Id $prior.Id -ErrorAction Stop
-        $prior.WaitForExit()
-    }
+$serverProcess = if ($state.serverPid) { Get-Process -Id $state.serverPid -ErrorAction SilentlyContinue }
+if ($serverProcess -and ($serverProcess.ProcessName -ne 'dotnet' -or
+    $serverProcess.StartTime.ToUniversalTime().Ticks -ne $state.serverStartTicks)) {
+    # Windows can assign a saved PID to a different process after exit or reboot.
+    if ($Deploy -or $Restart) { throw '服务端 PID 身份不符' }
+    $serverProcess = $null
+}
+if($Restart -and $serverProcess){
+    $serverProcess.Kill()
+    $serverProcess.WaitForExit()
+    $serverProcess=$null
     $state.serverPid=0;Save-State
 }
 if($Deploy){
-    if($state.serverPid -and (Get-Process -Id $state.serverPid -ErrorAction SilentlyContinue)){throw '运行中的独立服务端尚未停止'}
+    if($serverProcess){throw '运行中的独立服务端尚未停止'}
     $output=Join-Path $root 'src\Native85Server\bin\Release\net10.0'
     if(!(Test-Path -LiteralPath (Join-Path $output 'Native85Server.dll'))){throw '请先构建独立 Native85Server'}
     # Copy files by their build-relative path. Copying an existing directory
@@ -30,24 +34,25 @@ if($Deploy){
         Copy-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
     }
 }
-if(!$state.serverPid -or !(Get-Process -Id $state.serverPid -ErrorAction SilentlyContinue)){
+if(!$serverProcess){
     $serverProcess=Start-Process -FilePath (Get-Command dotnet).Source -ArgumentList 'Native85Server.dll --serve ./Data/Pvf/Script.pvf' -WorkingDirectory $runtime -RedirectStandardOutput (Join-Path $root '_tmp\native-server-stdout.log') -RedirectStandardError (Join-Path $root '_tmp\native-server-stderr.log') -WindowStyle Hidden -PassThru
     $state.serverPid=$serverProcess.Id
     $state|Add-Member -NotePropertyName serverStartTicks -NotePropertyValue $serverProcess.StartTime.ToUniversalTime().Ticks -Force
     $state|Add-Member -NotePropertyName runtime -NotePropertyValue $runtime -Force
     Save-State
-    $ready=$false
-    for($i=0;$i -lt 40;$i++){
-        if($serverProcess.HasExited){throw (Get-Content -Raw -LiteralPath (Join-Path $root '_tmp\native-server-stderr.log'))}
-        $logFile=Get-Item -LiteralPath (Join-Path $runtime 'logs\server.log') -ErrorAction SilentlyContinue
-        if($logFile -and $logFile.LastWriteTimeUtc -ge $serverProcess.StartTime.ToUniversalTime()){
-            $log=Get-Content -Raw -LiteralPath $logFile.FullName -ErrorAction SilentlyContinue
-            if($log -match 'READY native85-only'){$ready=$true;break}
-        }
-        Start-Sleep -Seconds 1
-    }
-    if(!$ready){throw '独立服务端未达到 READY 状态'}
 }
+$ready=$false
+for($i=0;$i -lt 40;$i++){
+    if($serverProcess.HasExited){throw (Get-Content -Raw -LiteralPath (Join-Path $root '_tmp\native-server-stderr.log'))}
+    $logFile=Get-Item -LiteralPath (Join-Path $runtime 'logs\server.log') -ErrorAction SilentlyContinue
+    if($logFile -and $logFile.LastWriteTimeUtc -ge $serverProcess.StartTime.ToUniversalTime() -and
+        (Select-String -LiteralPath $logFile.FullName -Pattern 'READY native85-only' -Quiet)){
+        $ready=$true
+        break
+    }
+    Start-Sleep -Seconds 1
+}
+if(!$ready){throw '独立服务端未达到 READY 状态'}
 if($Client){
     if($Account -notmatch '^[A-Za-z0-9_-]{1,20}$'){throw '本地账号标识无效'}
     if($runningGames.Count){throw '游戏客户端已经运行，不重复启动'}
@@ -60,6 +65,9 @@ if($Client){
         $compatOut=Join-Path $root '_tmp\native-client-compat-stdout.log'
         $compatErr=Join-Path $root '_tmp\native-client-compat-stderr.log'
         $compatArgs='"'+(Join-Path $PSScriptRoot 'native_client_compat.py')+'" --state "'+$stateFile+'"'
+        if (Select-String -LiteralPath $logFile.FullName -Pattern 'READY native85-only .* sdk-configured=True' -Quiet) {
+            $compatArgs += ' --native-server-dproto'
+        }
         $compatProcess=Start-Process -FilePath (Get-Command python).Source -ArgumentList $compatArgs -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $compatOut -RedirectStandardError $compatErr -PassThru
         $state|Add-Member -NotePropertyName compatPid -NotePropertyValue $compatProcess.Id -Force
         $state|Add-Member -NotePropertyName compatStartTicks -NotePropertyValue $compatProcess.StartTime.ToUniversalTime().Ticks -Force

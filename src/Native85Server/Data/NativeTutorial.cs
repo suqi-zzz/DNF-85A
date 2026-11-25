@@ -27,6 +27,8 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     internal IReadOnlyDictionary<int, NativeSpecialPassiveItemDrop[]> SpecialPassiveItemDrops { get; init; }
         = new Dictionary<int, NativeSpecialPassiveItemDrop[]>();
     internal bool QuestMaze { get; init; }
+    internal bool OrdinaryDungeon { get; init; }
+    internal bool MoveMapEvenEnemy { get; init; }
     internal required NativeDungeonKillRules KillRules { get; init; }
     internal required string ArchiveHash { get; init; }
 }

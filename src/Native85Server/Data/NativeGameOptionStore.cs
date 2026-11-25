@@ -95,7 +95,7 @@ internal sealed partial class LocalStore
         }
     }
 
-    internal bool SaveGameEtcOptions(int accountId, short[] values)
+    internal bool SaveGameEtcOptions(int accountId, short[] values, int? selectedCharacter = null)
     {
         if (accountId <= 0 || values.Length != NativeGameOptionPackets.Count)
             throw new InvalidDataException("账号游戏设置归属或数量无效。");
@@ -106,6 +106,19 @@ internal sealed partial class LocalStore
         {
             using var db = Open(); using var transaction = db.BeginTransaction(); using var command = db.CreateCommand();
             command.Transaction = transaction;
+            if (selectedCharacter is int characterId)
+            {
+                command.CommandText = """
+                    INSERT INTO character_view_options(character_id,grow_avatar_visible)
+                    SELECT id,$visible FROM characters WHERE id=$character AND account_id=$account AND slot>=0
+                    ON CONFLICT(character_id) DO UPDATE SET grow_avatar_visible=excluded.grow_avatar_visible
+                    """;
+                command.Parameters.AddWithValue("$account", accountId);
+                command.Parameters.AddWithValue("$character", characterId);
+                command.Parameters.AddWithValue("$visible", NativeGameOptionPackets.GrowAvatarVisible(values));
+                if (command.ExecuteNonQuery() != 1) throw new IOException("角色外观设置写入失败。");
+                command.Parameters.Clear();
+            }
             command.CommandText = "SELECT option FROM account_game_etc_options WHERE account_id=$account";
             command.Parameters.AddWithValue("$account", accountId);
             object? saved = command.ExecuteScalar();

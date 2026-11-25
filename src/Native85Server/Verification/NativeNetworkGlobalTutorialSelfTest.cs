@@ -95,8 +95,9 @@ internal static class NativeNetworkGlobalTutorialSelfTest
                 await client.Send(42, []); await Barrier(client);
                 var returnPackets = client.Seen.Skip(beforeReturn).ToArray();
                 CheckTown(returnPackets, uid, job);
-                CheckRestoredSkills(returnPackets, before.State, job);
-                CheckUnchanged(before, Load(fixture.Account, fixture.Character, job), scene.NoFatigue ? 0 : 1, job);
+                CheckRestoredSkills(returnPackets, before.State, job, NativeSkillCatalog.For(archive));
+                CheckUnchanged(before, Load(fixture.Account, fixture.Character, job), scene.NoFatigue ? 0 : route.Distinct().Count(), job,
+                    NativeLuckRules.Load(archive).PointPerFatigue);
                 int beforeReplay = client.Seen.Count;
                 await client.Send(42, []); await client.Send(132, []); await Barrier(client);
                 Check(!client.Seen.Skip(beforeReplay).Any(IsTown)
@@ -129,12 +130,13 @@ internal static class NativeNetworkGlobalTutorialSelfTest
             await Barrier(client);
             var packets = client.Seen.Skip(beforeStart).ToArray();
             CheckTown(packets, uid, 0);
-            CheckRestoredSkills(packets, before.State, 0);
+            CheckRestoredSkills(packets, before.State, 0, NativeSkillCatalog.For(archive));
             Check(!packets.Any(packet => packet.Class == 0
                 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_ENABLE_CLEAR_DUNGEON),
                 "early GlobalTutorial return does not manufacture a clear notification");
             CheckNoReward(packets, 0);
-            CheckUnchanged(before, Load(fixture.Account, fixture.Character, 0), scene.NoFatigue ? 0 : 1, 0);
+            CheckUnchanged(before, Load(fixture.Account, fixture.Character, 0), scene.NoFatigue ? 0 : 1, 0,
+                NativeLuckRules.Load(archive).PointPerFatigue);
             Check(store.PendingDungeonRounds(fixture.Account.Id, fixture.Character).Count == 0,
                 "early GlobalTutorial return creates no durable reward or card round");
         }
@@ -209,20 +211,20 @@ internal static class NativeNetworkGlobalTutorialSelfTest
         Check((await client.ReadUntil(1, 37)).Body[0] == 1, "actual GlobalTutorial room loading is acknowledged");
         await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
     }
-    private static byte[] DieMonster(ushort uid)
+    internal static byte[] DieMonster(ushort uid)
     {
         using var fields = new PacketWriter();
         fields.U16(uid); fields.U16(1); fields.Zeros(8); fields.U32(1); fields.U32(1); fields.Byte(0);
         fields.U16(455); fields.U16(237); fields.Zeros(4); fields.U16(0); fields.Byte(0); fields.Zeros(8); fields.Zeros(14);
         return Tail(fields.ToArray(), 5);
     }
-    private static byte[] Move(int x, int y)
+    internal static byte[] Move(int x, int y)
     {
         using var fields = new PacketWriter(); fields.Byte(checked((byte)x)); fields.Byte(checked((byte)y));
         fields.I32(0); fields.I32(0); fields.Byte(0); fields.U16(0); fields.Zeros(16); fields.Zeros(32); fields.U16(0); fields.I32(0);
         return Tail(fields.ToArray(), 5);
     }
-    private static List<(int X, int Y)> Route(TutorialScene scene)
+    internal static List<(int X, int Y)> Route(TutorialScene scene)
     {
         var start = (X: scene.StartX, Y: scene.StartY); var boss = (X: scene.BossX, Y: scene.BossY);
         var previous = new Dictionary<(int X, int Y), (int X, int Y)> { [start] = start };
@@ -242,7 +244,7 @@ internal static class NativeNetworkGlobalTutorialSelfTest
     private static bool IsTown(NativePacket packet) => packet.Class == 0 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_AREA_USERS;
     private static bool IsSkills(NativePacket packet) => packet.Class == 0 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO;
 
-    private static void CheckRestoredSkills(IReadOnlyList<NativePacket> packets, WorldState state, byte job)
+    private static void CheckRestoredSkills(IReadOnlyList<NativePacket> packets, WorldState state, byte job, NativeSkillCatalog catalog)
     {
         Check(packets.Count(IsSkills) == 1, $"job {job}: GlobalTutorial exit publishes one authoritative skill synchronization");
         int skillsAt = Enumerable.Range(0, packets.Count).Single(index => IsSkills(packets[index]));
@@ -276,7 +278,9 @@ internal static class NativeNetworkGlobalTutorialSelfTest
             {
                 byte slot = U8(), id = U8(), level = U8(), command = U8();
                 restored.Add(new WorldSkill(slot, id, level));
-                Check(command == 0, "restored skills do not invent customized command data");
+                byte[] expected = state.SkillCommands.GetValueOrDefault(id) ?? catalog.Get(job, id).DefaultCommand;
+                Check(command == expected.Length, "restored command length matches the skill");
+                foreach (byte key in expected) Check(U8() == (key == 7 ? 8 : key), "restored command key");
             }
             Check(restored.OrderBy(skill => skill.Slot).SequenceEqual(state.Skills.OrderBy(skill => skill.Slot))
                 && restored.Any(skill => skill.Slot is >= 198 and <= 203),
@@ -303,14 +307,17 @@ internal static class NativeNetworkGlobalTutorialSelfTest
     private static void CheckNoReward(IEnumerable<NativePacket> packets, byte job) => Check(!packets.Any(packet => packet.Class == 0
         && packet.Id is (ushort)NotificationType.ENUM_NOTIPACKET_PLAY_RESULT or (ushort)NotificationType.ENUM_NOTIPACKET_CLEAR_DUNGEON_REWARD
             or (ushort)NotificationType.ENUM_NOTIPACKET_CARD_SELECT_COMPLETE_STATE), $"job {job}: no fabricated ordinary result/card/reward notification");
-    private static void CheckUnchanged(LoadedCharacter before, LoadedCharacter after, int fatigueCharges, byte job)
+    private static void CheckUnchanged(LoadedCharacter before, LoadedCharacter after, int fatigueCharges, byte job, int pointRate = 0)
     {
         Check(before.Character.Level == after.Character.Level && before.Character.GrowType == after.Character.GrowType,
             $"job {job}: client tutorial level/advance preview never persists over the real character");
         Check(after.State.Fatigue == Math.Min(before.State.MaximumFatigue, before.State.Fatigue + fatigueCharges)
             && after.State.UsedFatigue == unchecked((ushort)(before.State.UsedFatigue + fatigueCharges)),
-            $"job {job}: only the PVF-owned entry fatigue charge persists");
-        var normalized = after.State with { Fatigue = before.State.Fatigue, UsedFatigue = before.State.UsedFatigue };
+            $"job {job}: each newly entered room charges fatigue according to the selected PVF");
+        int actualCharge = after.State.Fatigue - before.State.Fatigue;
+        Check(after.State.LuckPoint == Math.Clamp(before.State.LuckPoint!.Value + actualCharge * pointRate, 0, 99999),
+            $"job {job}: ordinary fatigue uses the same PVF luck rate");
+        var normalized = after.State with { Fatigue = before.State.Fatigue, UsedFatigue = before.State.UsedFatigue, LuckPoint = before.State.LuckPoint };
         Check(JsonSerializer.Serialize(before.State) == JsonSerializer.Serialize(normalized),
             $"job {job}: temporary tutorial equipment/skills/items and unpicked drops do not alter persistent inventory, skills, EXP, quests or money");
     }

@@ -86,7 +86,7 @@ internal sealed partial class LocalStore
     }
 
     internal MonsterEquipmentPickupResult PickupMonsterEquipment(int accountId, int characterId,
-        CharacterTemplate template, NativePvfArchive archive, WorldItem droppedItem)
+        CharacterTemplate template, NativePvfArchive archive, WorldItem droppedItem, bool objectDrop = false)
     {
         lock (_gate)
         {
@@ -98,12 +98,13 @@ internal sealed partial class LocalStore
             var definition = catalog.Get(droppedItem.ItemId);
             if (definition.Stackable || droppedItem.Stackable || definition.InventoryCategory != 1
                 || definition.RandomOption || !NativeItemFarmingRules.IsEquipmentGradeId(droppedItem.AdditionalInfo)
+                    && !(objectDrop && droppedItem.AdditionalInfo == 1)
                 || droppedItem.Identity == null || droppedItem.Attributes > 31
                 || droppedItem.Count != 1 || droppedItem.StackLimit != 1 || droppedItem.Durability < 0
                 || (droppedItem.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
                 || droppedItem.Durability > definition.Durability
                 || droppedItem.SealState != 0
-                || definition.AttachType != "[free]"
+                || definition.AttachType != "[free]" && !(objectDrop && definition.AttachType is "[trade]" or "[account]" or "[trade delete]")
                 || HasConflictingItemKind(loaded.State.Items, definition)) return Reject(19);
 
             // insertItemIntoInventory tries the corresponding page before
@@ -310,7 +311,37 @@ internal sealed partial class LocalStore
             command.CommandText = "DELETE FROM character_items WHERE character_id=$id AND id=$row";
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("物品事务删除失败。");
         }
-        command.Parameters.Clear(); command.Parameters.AddWithValue("$id", characterId);
+        SaveWorldDocument(db, transaction, characterId, state);
+    }
+
+    // CSlotBoundChecker's category 7 range and CInventory::insertItemIntoCreatureStackable.
+    internal static bool TryInsertCreatureFeed(WorldState state, WorldItem feed, NativeItemDefinition definition,
+        out WorldState updated, out int slot)
+    {
+        updated = state; slot = -1;
+        if (definition.StackableType != "[feed]" || definition.Id != feed.ItemId || !feed.Stackable
+            || feed.Count <= 0 || feed.Count > definition.StackLimit || HasConflictingItemKind(state.Items, definition)) return false;
+        var existing = state.Items.Where(i => i.Location == "creature" && i.ItemId == feed.ItemId)
+            .MinBy(i => i.Slot);
+        if (existing != null && existing.Count < int.MaxValue - feed.Count)
+        {
+            int sum = existing.Count + feed.Count;
+            if (sum > definition.StackLimit) return false;
+            slot = existing.Slot;
+            updated = state with { Items = state.Items.Select(i => i == existing
+                ? i with { Count = sum, StackLimit = definition.StackLimit } : i).ToArray() };
+            return true;
+        }
+        slot = Enumerable.Range(189, 49).FirstOrDefault(s => !state.Items.Any(i => i.Location == "creature" && i.Slot == s), -1);
+        if (slot < 0) return false;
+        updated = state with { Items = [.. state.Items, feed with { Location = "creature", Slot = slot, StackLimit = definition.StackLimit }] };
+        return true;
+    }
+
+    private static void SaveWorldDocument(SqliteConnection db, SqliteTransaction transaction, int characterId, WorldState state)
+    {
+        using var command = db.CreateCommand(); command.Transaction = transaction;
+        command.Parameters.AddWithValue("$id", characterId);
         command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
         command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id AND format='native85-world-v1'";
         if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("物品世界状态事务写入失败。");
@@ -374,14 +405,86 @@ internal sealed partial class LocalStore
         return true;
     }
 
+    internal (LoadedCharacter Loaded, byte Error) SortInventory(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, byte space)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction(deferred: false);
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            if (space is not (0 or 2 or 7)) return (owner, 1);
+            var catalog = NativeItemCatalog.For(archive);
+            var items = owner.State.Items.ToArray();
+            bool changed = false;
+            void SortPage(string location, int start, int end, bool byId = false)
+            {
+                // Collect the original indices before relocating anything. Equal keys keep physical slot order.
+                var indices = Enumerable.Range(0, items.Length)
+                    .Where(i => items[i].Location == location && items[i].Slot >= start && items[i].Slot <= end)
+                    .OrderBy(i => catalog.Get(items[i].ItemId).InventoryCategory)
+                    .ThenBy(i => byId ? items[i].ItemId : 0)
+                    .ThenBy(i => items[i].Slot).ToArray();
+                int target = start;
+                foreach (int index in indices)
+                {
+                    if (items[index].Slot != target)
+                    {
+                        items[index] = items[index] with { Slot = target };
+                        changed = true;
+                    }
+                    target++;
+                }
+            }
+            switch (space)
+            {
+                case 0:
+                    foreach (int category in new[] { 1, 2, 3, 4, 10 })
+                    {
+                        var page = NativeItemDefinition.StorageSlots(category, owner.State.InventoryCapacity)
+                            .Where(slot => slot >= 9).ToArray();
+                        SortPage("main", page[0], page[^1]);
+                    }
+                    break;
+                case 2:
+                    SortPage("cargo", 0, PersonalCargoSlots - 1, byId: true);
+                    break;
+                case 7:
+                    SortPage("creature", 189, 237);
+                    break;
+            }
+            if (changed)
+            {
+                owner = owner with { State = owner.State with { Items = items } };
+                ValidateWorldState(owner.Character, owner.State);
+                SaveWorldAndItems(db, tx, characterId, owner.State);
+            }
+            tx.Commit();
+            return (owner, 0);
+        }
+    }
+
     internal InventoryMoveResult MoveInventory(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, InventoryMoveRequest move)
+        NativePvfArchive archive, InventoryMoveRequest move, bool revisedLevelChannel = false)
     {
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             InventoryMoveResult Reject() => new(loaded, 21, move.DestinationSlot);
+            if (move.SourceSpace == 2 || move.DestinationSpace == 2)
+            {
+                var result = MovePersonalCargo(loaded, NativeItemCatalog.For(archive), move);
+                if (result.Error != 0) return result;
+                ValidateWorldState(loaded.Character, result.Loaded.State);
+                SaveWorldAndItems(db, transaction, characterId, result.Loaded.State);
+                transaction.Commit();
+                return result;
+            }
+            if (move.DestinationSpace is 4 or 5 or 14 && move.SourceSpace is 0 or 3 &&
+                loaded.State.Items.Any(i => i.Location == (move.SourceSpace == 0 ? "main" : "equipment") &&
+                    i.Slot == move.SourceSlot && i.UnlockAtUtc.HasValue))
+                return new(loaded, 213, move.DestinationSlot);
             if (move.SourceSpace is not (0 or 3) || move.DestinationSpace is not (0 or 3)
                 || move.ChannelSwitch != 0 || move.ExpansionSwitch != 0 || move.SourceSlot < 0
                 || move.SourceCount < 0) return Reject();
@@ -403,11 +506,13 @@ internal sealed partial class LocalStore
                     .Concat(!source.Stackable ? Enumerable.Range(3, 6) : [])
                     .FirstOrDefault(slot => !loaded.State.Items.Any(item => item.Location == "main" && item.Slot == slot), -1);
             byte FitError(WorldItem item, string location, int slot) => location == "equipment"
-                ? catalog.Get(item.ItemId).EquipError(loaded.Character, slot, loaded.State)
+                ? catalog.Get(item.ItemId).EquipError(loaded.Character, slot, loaded.State, revisedLevelChannel)
                 : catalog.Get(item.ItemId).StorageSlots(loaded.State.InventoryCapacity).Contains(slot)
                     || !item.Stackable && slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
             if (destinationSlot < 0) return Reject();
             var target = loaded.State.Items.SingleOrDefault(item => item.Location == destinationLocation && item.Slot == destinationSlot);
+            if (sourceLocation != destinationLocation && (source is { Identified: false } || target is { Identified: false }))
+                return new(loaded, 17, move.DestinationSlot);
             if (move.DestinationItem != (target?.ItemId ?? 0)) return Reject();
             if (source == null && target == null) return Reject();
             if (source != null)

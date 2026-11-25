@@ -127,17 +127,42 @@ internal static class NativeSkillBuySelfTest
             new(0, originalSlot, storedSlot));
         Check(stored.Error == 0, "store the existing skill in its original group");
         string reclassifiedPath = Path.Combine(directory, "skill-reclassified.pvf");
-        byte[] regroupedScript = NativePvfFixture.SetIntegerTags(archive, originalSkill.Resource,
-            new Dictionary<string, int> { ["[skill class]"] = originalSkill.Group == 2 ? 0 : 4 });
+        byte[] regroupedScript = NativePvfFixture.AppendNumericSetting(archive, originalSkill.Resource,
+            "[skill class]", 4, BitConverter.SingleToUInt32Bits(originalSkill.Group == 2 ? 0.75f : 4.75f));
+        var characterTokens = archive.Tokens(template.Resource);
+        int initial = NativePvfSections.FindUnique(characterTokens, template.Resource, "[initial value]");
+        var skillRow = characterTokens.Skip(initial + 1).SkipWhile(token => token.Text != "[skill]").ToArray();
+        int closing = Array.FindIndex(skillRow, token => token.Text == "[/skill]");
+        int grantAt = Enumerable.Range(0, (closing - 1) / 2).Select(i => 1 + 2 * i)
+            .Single(i => skillRow[i].Integer == originalSkill.Id && skillRow[i + 1].Integer == 1);
+        var originalCharacter = archive.Read(template.Resource);
+        int end = skillRow[closing].SourceOffset + 5;
+        var replacement = originalCharacter[skillRow[0].SourceOffset..end];
+        int idOffset = skillRow[grantAt].SourceOffset - skillRow[0].SourceOffset;
+        int levelOffset = skillRow[grantAt + 1].SourceOffset - skillRow[0].SourceOffset;
+        replacement[idOffset] = replacement[levelOffset] = 4;
+        BinaryPrimitives.WriteSingleLittleEndian(replacement.AsSpan(idOffset + 1), originalSkill.Id + 0.75f);
+        BinaryPrimitives.WriteSingleLittleEndian(replacement.AsSpan(levelOffset + 1), 2.75f);
         NativePvfFixture.Write(archive, reclassifiedPath, new Dictionary<string, byte[]>
         {
+            [template.Resource] = [.. originalCharacter[..end], .. replacement, .. originalCharacter[end..]],
             [originalSkill.Resource] = NativePvfFixture.AppendNumericSetting(archive, originalSkill.Resource,
-                "[purchase cost]", 2, 23, regroupedScript)
+                "[purchase cost]", 4, BitConverter.SingleToUInt32Bits(23.75f), regroupedScript)
         });
         using (var reclassified = new NativePvfArchive(reclassifiedPath))
         {
             var revisedTemplate = CharacterTemplates.Load(reclassified)[11];
             var revisedSkill = NativeSkillCatalog.For(reclassified).Get(11, originalSkill.Id);
+            var starterAccount = store.Login("skill-grant-update", 20, 1);
+            Check(store.Create(starterAccount, "GrantUpdate"u8.ToArray(), revisedTemplate) == 0,
+                "create a character with the replacement grant table");
+            int starterId = store.Characters(starterAccount.Id).Single().Id;
+            var starter = store.LoadCharacter(starterAccount.Id, starterId, revisedTemplate, reclassified);
+            Check(starter.State.Skills.Single(skill => skill.Id == originalSkill.Id).Level == 2
+                && NativeCharacterSkillGrants.For(reclassified).Mandatory(starter)[originalSkill.Id] == 2
+                && template.Skills.Single(skill => skill.Id == originalSkill.Id).Level == 1
+                && NativeCharacterSkillGrants.For(archive).Mandatory(starter)[originalSkill.Id] == 1,
+                "creation and the refund floor use the last grant table of their own archive");
             Check(revisedSkill.Group != originalSkill.Group && revisedSkill.Learning.Cost(2, 3, 0, 0) == 23,
                 "rebuild the skill catalog with its new group and replacement cost table");
             var purchase = store.BuySkills(account.Id, regroupedRole.Character.Id, revisedTemplate, reclassified,

@@ -7,7 +7,7 @@ internal sealed record NativeTownArea(int Id, string MapResource, string Type, i
 internal sealed record NativeTownDefinition(int Id, string Resource, IReadOnlyDictionary<int, NativeTownArea> Areas,
     NativeTownRequirement Permission, IReadOnlyDictionary<int, NativeTownRequirement> JobPermissions)
 {
-    internal int GateArea => Areas.Values.FirstOrDefault(area => area.Type == "[gate]")?.Id ?? 1;
+    internal int GateArea => Areas.Values.Where(area => area.Type == "[gate]").MinBy(area => area.Id)?.Id ?? 1;
     internal byte CheckEntry(LoadedCharacter character)
     {
         // CUser::CheckMoveTown's persistent requirements are selected as a
@@ -38,8 +38,8 @@ internal sealed class NativeTownCatalog
             int level = 0; int[] quests = []; bool permissionRead = false;
             int Int(ref int at)
             {
-                if (at >= tokens.Count || tokens[at].Type != 2) throw new InvalidDataException($"城镇整数记录截断：{resource}");
-                return tokens[at++].Integer;
+                if (at >= tokens.Count) throw new InvalidDataException($"城镇整数记录截断：{resource}");
+                return tokens[at++].ScanInt(resource);
             }
             string Text(ref int at, byte type)
             {
@@ -62,7 +62,7 @@ internal sealed class NativeTownCatalog
                     else if (tag == "[need quest]")
                     {
                         var values = new List<int>();
-                        while (at < tokens.Count && tokens[at].Type == 2) values.Add(Int(ref at));
+                        while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4) values.Add(Int(ref at));
                         if (values.Count == 0 || values.Any(value => value is <= 0 or >= 30000) || Text(ref at, 5) != "[/need quest]")
                             throw new InvalidDataException($"城镇任务条件无效：{resource}");
                         needQuests = values.ToArray();
@@ -89,7 +89,7 @@ internal sealed class NativeTownCatalog
                     if (kind == "[minimap rect]")
                     {
                         int count = 0;
-                        while (at < tokens.Count && tokens[at].Type == 2) { _ = Int(ref at); count++; }
+                        while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4) { _ = Int(ref at); count++; }
                         if (count % 4 != 0 || Text(ref at, 7) != "[/minimap rect]")
                             throw new InvalidDataException($"城镇小地图矩形无效：{resource}");
                         kind = Text(ref at, 7);
@@ -99,10 +99,10 @@ internal sealed class NativeTownCatalog
                         or "[safe zone against a]" or "[safe zone against b]"))
                         throw new InvalidDataException($"城镇区域类型未知：{resource} {kind}");
                     var args = new List<int>();
-                    while (at < tokens.Count && tokens[at].Type == 2) args.Add(Int(ref at));
-                    if (areaId is < 0 or > 254 || Text(ref at, 5) != "[/area]"
-                        || !areas.TryAdd(areaId, new(areaId, "map/" + map, kind, args.ToArray())))
-                        throw new InvalidDataException($"城镇区域索引重复或无效：{resource}");
+                    while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4) args.Add(Int(ref at));
+                    if (areaId is < 0 or > 254 || Text(ref at, 5) != "[/area]")
+                        throw new InvalidDataException($"城镇区域记录无效：{resource}");
+                    areas[areaId] = new(areaId, "map/" + map, kind, args.ToArray());
                 }
                 else if (tag == "[permission]")
                 {

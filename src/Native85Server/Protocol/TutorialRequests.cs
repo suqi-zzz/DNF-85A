@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace Native85Server.Protocol;
 
 internal readonly record struct TutorialSelectDungeonRequest(ushort DungeonId, byte Difficulty, byte Mode, byte Flag);
@@ -8,6 +10,21 @@ internal readonly record struct TutorialSkillRequest(byte Kind, byte Slot, ushor
 internal readonly record struct TutorialLevelUpRequest;
 internal readonly record struct TutorialBossCheckRequest(ushort ClientReportedMonsterId, ushort MonsterUid, uint SkillChecksum);
 internal readonly record struct TutorialEplpRequest(byte Request, byte Command);
+internal static class GameMasterPackets
+{
+    internal static string ReadDebugCommand(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        byte[] text = reader.Dstr(255);
+        reader.EndWithCipherTail();
+        if (text.Length <= 2 || text[0] != '/' || text[1] != '/')
+            throw new InvalidDataException("GM debug command must use the native // prefix.");
+        byte[] command = text.AsSpan(2).ToArray();
+        if (command.Any(value => value is < 0x20 or > 0x7e))
+            throw new InvalidDataException("GM command must be nonempty printable ASCII.");
+        return Encoding.ASCII.GetString(command);
+    }
+}
 
 /// <summary>Field readers shared by live dispatch and native protocol regression fixtures.</summary>
 internal static class TutorialRequests

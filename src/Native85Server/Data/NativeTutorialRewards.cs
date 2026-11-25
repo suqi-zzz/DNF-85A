@@ -17,18 +17,35 @@ internal sealed class NativeTutorialRewards
         const string resource = "etc/serverparameter.etc";
         var script = archive.Tokens(resource);
         var rows = new Dictionary<uint, List<TutorialRewardItem>>();
-        int start = NativePvfSections.FindUnique(script, resource, "[escalade tutorial reward]");
-        for (int at = start + 1; at < script.Count && script[at].Type == 2; at += 3)
+        int ScanInt(ScriptToken token)
         {
-            if (at + 2 >= script.Count || script[at + 1].Type != 2 || script[at + 2].Type != 2)
-                throw new InvalidDataException("原生教程奖励三整数记录截断。");
-            int flag = script[at].Integer, item = script[at + 1].Integer, count = script[at + 2].Integer;
-            if (flag is < 0 or > 77 || count <= 0)
-                throw new InvalidDataException("当前教程奖励使用了不支持或缺失的物品。");
-            var definition = item == 0 ? null : NativeItemCatalog.For(archive).Get(item);
-            string path = definition?.Resource ?? "currency:gold"; int limit = definition?.StackLimit ?? int.MaxValue;
-            if (!rows.TryGetValue((uint)flag, out var list)) rows.Add((uint)flag, list = []);
-            list.Add(new TutorialRewardItem(item, count, limit, path));
+            if (token.Type == 2) return token.Integer;
+            if (token.Type == 4 && float.IsFinite(token.Float)
+                && (double)token.Float is >= int.MinValue and <= int.MaxValue) return (int)token.Float;
+            throw new InvalidDataException($"原生教程奖励 {resource} 含无效 ScanInt 值。");
+        }
+
+        for (int section = 0; section < script.Count; section++)
+        {
+            if (script[section].Type != 5 || script[section].Text != "[escalade tutorial reward]") continue;
+            int end = section + 1;
+            while (end < script.Count && script[end].Type != 5) end++;
+            for (int at = section + 1; at < end;)
+            {
+                if (script[at].Type is not (2 or 4)) break;
+                if (at + 2 >= end || script[at + 1].Type is not (2 or 4)
+                    || script[at + 2].Type is not (2 or 4))
+                    throw new InvalidDataException("原生教程奖励三整数记录截断。");
+                int flag = ScanInt(script[at]), item = ScanInt(script[at + 1]), count = ScanInt(script[at + 2]);
+                if (flag is < 0 or > 77 || count <= 0)
+                    throw new InvalidDataException("当前教程奖励使用了不支持或缺失的物品。");
+                var definition = item == 0 ? null : NativeItemCatalog.For(archive).Get(item);
+                string path = definition?.Resource ?? "currency:gold"; int limit = definition?.StackLimit ?? int.MaxValue;
+                if (!rows.TryGetValue((uint)flag, out var list)) rows.Add((uint)flag, list = []);
+                list.Add(new TutorialRewardItem(item, count, limit, path));
+                at += 3;
+            }
+            section = end - 1;
         }
         return new NativeTutorialRewards(rows.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray()), NativeItemCatalog.For(archive), NativeGoldLimits.Load(archive));
     }

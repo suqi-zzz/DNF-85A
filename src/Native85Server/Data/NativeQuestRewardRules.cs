@@ -6,10 +6,10 @@ internal sealed class NativeQuestRewardRules
     private readonly int[] _experience;
     private readonly int[] _gold;
     private readonly NativeGoldLimits _moneyLimits;
-    private readonly int _green, _grey;
+    private readonly int _green, _grey, _balKunPenalty;
     private NativeQuestRewardRules(Dictionary<string, int> weights, int[] experience, int[] gold,
-        NativeGoldLimits moneyLimits, int green, int grey)
-    { _weights = weights; _experience = experience; _gold = gold; _moneyLimits = moneyLimits; _green = green; _grey = grey; }
+        NativeGoldLimits moneyLimits, int green, int grey, int balKunPenalty)
+    { _weights = weights; _experience = experience; _gold = gold; _moneyLimits = moneyLimits; _green = green; _grey = grey; _balKunPenalty = balKunPenalty; }
     internal static NativeQuestRewardRules Load(NativePvfArchive archive)
     {
         const string resource = "n_quest/questparameter.etc";
@@ -36,9 +36,22 @@ internal sealed class NativeQuestRewardRules
         if (experience.Length < 86 || gold.Length < 86 || green.Length != 1 || grey.Length != 1
             || experience.Any(value => value < 0) || gold.Any(value => value < 0))
             throw new InvalidDataException("任务原生经验或金钱表不完整。");
-        return new(weights, experience, gold, NativeGoldLimits.Load(archive), green[0], grey[0]);
+        int balKunPenalty = 0;
+        for (int at = 0; at < tokens.Count; at++)
+        {
+            if (tokens[at].Type != 5 || tokens[at].Text != "[bal kun penalty]") continue;
+            if (++at >= tokens.Count) throw new InvalidDataException("任务参数 [bal kun penalty] 缺少数值。");
+            var value = tokens[at];
+            balKunPenalty = value.Type switch
+            {
+                2 => value.Integer,
+                4 when (double)value.Float is >= int.MinValue and <= int.MaxValue => (int)value.Float,
+                _ => throw new InvalidDataException("任务参数 [bal kun penalty] 不是有效整数。")
+            };
+        }
+        return new(weights, experience, gold, NativeGoldLimits.Load(archive), green[0], grey[0], balKunPenalty);
     }
-    internal (int Experience, int Gold) Calculate(NativeQuestDefinition quest, int level)
+    internal (int Experience, int Gold) Calculate(NativeQuestDefinition quest, int level, int helpControlRatio = 0)
     {
         int difference = level - quest.MinimumLevel;
         int penalty = quest.IgnoreLevelPenalty ? 100 : difference > 11 ? _grey : difference > 6 ? _green : 100;
@@ -52,6 +65,12 @@ internal sealed class NativeQuestRewardRules
         Int128 gold = hasMoney ? quest.GoldMultiple * ((Int128)penalty * _gold[goldLevel] / 100) / 100 : 0;
         if (exp < 0 || exp > int.MaxValue || gold < 0 || gold > int.MaxValue)
             throw new InvalidDataException($"任务 {quest.Id} 的 PVF 奖励超出本地保存范围，经验 {exp}，金币 {gold}。");
+        int reduction = Math.Min(100, helpControlRatio / 10000);
+        if (reduction > _balKunPenalty)
+        {
+            exp = exp * (100 - reduction) / 100;
+            gold = gold * (100 - reduction) / 100;
+        }
         return ((int)exp, (int)gold);
     }
     internal int MoneyLimit(int level) => _moneyLimits.AtLevel(level);

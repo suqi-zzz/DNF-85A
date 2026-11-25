@@ -1,11 +1,31 @@
 namespace Native85Server.Protocol;
 
 internal readonly record struct SkillMoveRequest(byte Tree, byte Source, byte Destination);
+internal readonly record struct SkillCommandChange(ushort Skill, byte[] Keys);
 internal readonly record struct SkillBuyEntry(byte Id, byte Kind, byte Amount);
 internal sealed record SkillBuyRequest(byte Tree, SkillBuyEntry[] Entries);
 internal readonly record struct SkillTokenRefundRequest(int ItemId, byte Tree, byte Skill, byte Amount);
 internal static class SkillPackets
 {
+    internal static SkillCommandChange[] ReadCommands(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        int count = reader.Byte();
+        var changes = new SkillCommandChange[count];
+        for (int index = 0; index < count; index++)
+            changes[index] = new(reader.U16(), reader.Bytes(reader.Byte()));
+        reader.EndWithCipherTail();
+        return changes;
+    }
+
+    internal static byte[] CommandResult(ushort error) =>
+        error == 0 ? [1] : [0, (byte)error, (byte)(error >> 8)];
+
+    internal static void WriteCommand(PacketWriter writer, byte[] keys)
+    {
+        writer.Byte(checked((byte)keys.Length));
+        foreach (byte key in keys) writer.Byte(key == 7 ? (byte)8 : key);
+    }
     internal static SkillTokenRefundRequest ReadTokenRefund(byte[] body)
     {
         var r = new PacketReader(body);
@@ -45,7 +65,9 @@ internal static class SkillPackets
         foreach (var skill in result.Changes)
         {
             w.Byte(skill.Slot); w.Byte(skill.Id); w.Byte(skill.Level);
-            w.Byte(0); // findSkillCommandData(...,true): no saved customization exists in this model
+            bool customized = result.Loaded.State.SkillCommands.TryGetValue(skill.Id, out var keys);
+            w.Byte(customized ? (byte)1 : (byte)0);
+            if (customized) WriteCommand(w, keys!);
         }
         return w.ToArray();
     }

@@ -24,6 +24,7 @@ internal sealed record WorldQuest(int Slot, int QuestId, int Trigger)
     public WorldQuestTriggerDefinition? AcceptedTrigger { get; init; }
 }
 internal sealed record WorldDungeonBestTime(int DungeonId, byte Difficulty, int Milliseconds);
+internal sealed record WorldRedeemItem(Guid SaleId, int Price, WorldItem Item);
 internal sealed record WorldCoolTimeItem(int ItemId, long ExpireUtcSecond);
 internal sealed record WorldItem(string Location, int Slot, int ItemId, int Count, int Durability,
     bool Stackable = false, int StackLimit = 1)
@@ -31,8 +32,20 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
     public int AdditionalInfo { get; init; }
     public byte Attributes { get; init; }
     public byte SealState { get; init; }
+    public byte AmplifyType { get; init; }
+    public ushort AmplifyValue { get; init; }
+    // Null is unlocked, zero is locked, and a positive timestamp is the end of the unlock wait.
+    public long? UnlockAtUtc { get; init; }
+    internal bool Identified => (AmplifyType & 0x80) == 0;
+    internal byte DisplayAmplifyType => Identified ? AmplifyType : (byte)0x80;
+    internal ushort DisplayAmplifyValue => AmplifyType != 0 && Identified ? AmplifyValue : (ushort)0;
     public NativeItemIdentity? Identity { get; init; }
     internal int WireAddInfo => Stackable ? Count : AdditionalInfo;
+    internal byte ItemSpace => Location switch
+    {
+        "main" => 0, "cargo" => 2, "equipment" => 3, "creature" => 7,
+        _ => throw new InvalidDataException($"物品位置无法映射到角色库存：{Location}")
+    };
 
     // Slots, quantities and the configured capacity can differ between stacks.
     // Any other difference would discard an owned item's metadata on merge.
@@ -40,7 +53,8 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
         && Identity == null && other.Identity == null
         && ItemId == other.ItemId && Durability == other.Durability
         && AdditionalInfo == other.AdditionalInfo && Attributes == other.Attributes
-        && SealState == other.SealState;
+        && SealState == other.SealState && AmplifyType == other.AmplifyType && AmplifyValue == other.AmplifyValue
+        && UnlockAtUtc == null && other.UnlockAtUtc == null;
 }
 internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int Village, int Area, int X, int Y,
     ushort MaximumFatigue, ushort UsedFatigue, byte Stamina, int Money, int Coins, int WinPoints,
@@ -58,12 +72,32 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public int Sfp { get; init; }
     public int QuestPoints { get; init; }
     public int QuestPieces { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public WorldPvpMissions? PvpMissions { get; init; }
+    // Coins includes the balance in older saves, where the source was not recorded.
+    // Only newly credited paid coins are attributed to this subtotal.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int PaidCoins { get; init; }
+    public WorldRedeemItem[] RedeemItems { get; init; } = [];
+    internal WorldState CreditPaidCoins(int quantity) => this with
+        { Coins = checked(Coins + quantity), PaidCoins = checked(PaidCoins + quantity) };
     public byte Direction { get; init; }
+    internal const ushort DefaultMaximumFatigue = 156; // 85A DEFAULT_MAX_FATIGUE
     public ushort Fatigue { get; init; }
+    public long? FatigueDayStartUtc { get; init; }
+    internal WorldState AtFatigueDay(long dayStart, ushort maximum, NativeQuestCatalog quests) => FatigueDayStartUtc switch
+    {
+        null => this with { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum },
+        long previous when previous < dayStart => this with
+            { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Fatigue = 0, UsedFatigue = 0,
+                ClearedQuests = quests.ResetDailyCompletions(ClearedQuests) },
+        _ => this with { MaximumFatigue = maximum }
+    };
     public int ExpertJobType { get; init; }
     public int ExpertJobExperience { get; init; }
     public int HelpControlRatio { get; init; }
     public sbyte SkillTreeIndex { get; init; } = -1;
+    public Dictionary<ushort, byte[]> SkillCommands { get; init; } = [];
     public WorldDungeonBestTime[] DungeonBestTimes { get; init; } = [];
     public WorldCoolTimeItem[] CoolTimeItems { get; init; } = [];
     // Native UserQuest persists ten 32-bit quest_notify entries (40 bytes);
@@ -78,6 +112,8 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     // New roles receive the 85A native zero initializer in LocalStore.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public int? LuckPoint { get; init; }
+    // CUserCharacInfo::luck_point_update_count_ counts native minute ticks.
+    public uint LuckPointUpdateCount { get; init; }
 }
 internal sealed record LoadedCharacter(LocalCharacter Character, WorldState State);
 
@@ -99,13 +135,23 @@ internal sealed partial class LocalStore
     {
         using var command = db.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = "SELECT id,account_id,slot,name,job,grow_type,level,start_town,initial_stats,created_utc FROM characters WHERE id=$id AND account_id=$account AND slot>=0";
+        command.CommandText = """
+            SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,c.start_town,c.initial_stats,c.created_utc,
+                   COALESCE(v.grow_avatar_visible,0),MAX(0,COALESCE(b.black_point-b.offset_point,0)),COALESCE(b.problem_child_time,0),r.result
+            FROM characters c LEFT JOIN character_view_options v ON v.character_id=c.id
+            LEFT JOIN charac_black_info b ON b.charac_no=c.id
+            LEFT JOIN character_pvp_result r ON r.character_id=c.id
+            WHERE c.id=$id AND c.account_id=$account AND c.slot>=0
+            """;
         command.Parameters.AddWithValue("$id", characterId); command.Parameters.AddWithValue("$account", accountId);
         LocalCharacter character; int town; long created; Dictionary<string,float> initial;
         using (var row = command.ExecuteReader())
         {
             if (!row.Read()) throw new InvalidDataException("选角不存在或不属于当前账号。");
-            character = new LocalCharacter(row.GetInt32(0),row.GetInt32(1),row.GetInt32(2),(byte[])row[3],row.GetByte(4),row.GetByte(5),row.GetByte(6));
+            character = new LocalCharacter(row.GetInt32(0),row.GetInt32(1),row.GetInt32(2),(byte[])row[3],row.GetByte(4),row.GetByte(5),row.GetByte(6))
+                { RosterGrowAvatarVisible = row.GetBoolean(10), BlacklistPoints = checked((int)row.GetInt64(11)),
+                    BlacklistSince = checked((uint)row.GetInt64(12)),
+                    PvpRecord = row.IsDBNull(13) ? default : NativePvpRecord.FromStorage((byte[])row[13]) };
             town = row.GetInt32(7);
             if (row.GetValue(8) is not string initialDocument)
                 throw new InvalidDataException($"角色 {characterId} 的初始属性不是 SQLite 文本。");
@@ -161,6 +207,26 @@ internal sealed partial class LocalStore
             }
         }
         if (items.Count == 0) throw new InvalidDataException("角色创建记录没有真实物品，拒绝补造初始装备。");
+        state = InitialWorld(template, historicalTown, created, items.ToArray());
+        ValidateWorldState(character, state);
+        if (!InsertWorldDocument(db, transaction, characterId, state))
+            throw new InvalidDataException($"角色 {characterId} 的世界记录初始化失败。");
+        state = NormalizeStartingInventory(db, transaction, character, state, archive);
+        return new LoadedCharacter(character, state);
+    }
+
+    private static bool InsertWorldDocument(SqliteConnection db, SqliteTransaction transaction, int characterId, WorldState state)
+    {
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT INTO character_world_state(character_id,format,document) VALUES($id,'native85-world-v1',$document)";
+        command.Parameters.AddWithValue("$id", characterId);
+        command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
+        return command.ExecuteNonQuery() == 1;
+    }
+
+    private static WorldState InitialWorld(CharacterTemplate template, InitialTown town, long created, WorldItem[] items)
+    {
         var skillSlots = new Dictionary<int,WorldSkill>();
         foreach (var skill in template.Skills)
         {
@@ -177,22 +243,16 @@ internal sealed partial class LocalStore
         // Native CreateCharac/DB_CreateCharac/InventoryMemory defaults, not
         // fabricated rewards: stamina 100, max fatigue 156, no spent fatigue,
         // empty cleared-quest bitset, unexpanded inventories, zero balances.
-        state = new WorldState(template.StatBytes.ToArray(),skillSlots.Values.OrderBy(x=>x.Slot).ToArray(),template.InitialSp,
-            town,historicalTown.GateArea,historicalTown.X,historicalTown.Y,156,0,100,0,0,0,0,0,new byte[30000],created,items.ToArray())
+        return new WorldState(template.StatBytes.ToArray(),skillSlots.Values.OrderBy(x=>x.Slot).ToArray(),template.InitialSp,
+            town.Id,town.GateArea,town.X,town.Y,WorldState.DefaultMaximumFatigue,0,100,0,0,0,0,8,new byte[30000],created,items)
         { LuckPoint = 0 };
-        ValidateWorldState(character,state);
-        command.CommandText = "INSERT INTO character_world_state(character_id,format,document) VALUES($id,'native85-world-v1',$document)";
-        command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
-        if (command.ExecuteNonQuery() != 1) throw new InvalidDataException($"角色 {characterId} 的世界记录初始化失败。");
-        state = NormalizeStartingInventory(db, transaction, character, state, archive);
-        return new LoadedCharacter(character,state);
     }
 
     private WorldState RefreshDerivedStats(Microsoft.Data.Sqlite.SqliteConnection db, Microsoft.Data.Sqlite.SqliteTransaction transaction,
         LocalCharacter character, WorldState state, CharacterTemplate template, NativePvfArchive archive)
     {
-        if (character.GrowType != 0) return state;
-        byte[] expected = NativeCharacterInitialData.UnadvancedStatBytes(archive, template, character.Level);
+        byte[] expected = NativeCharacterInitialData.CharacterStatBytes(template, character.Level,
+            character.FirstGrowType, character.SecondGrowType);
         if (state.Stats.AsSpan().SequenceEqual(expected)) return state;
         var updated = state with { Stats = expected };
         ValidateWorldState(character, updated); SaveWorldAndItems(db, transaction, character.Id, updated); return updated;
@@ -209,7 +269,8 @@ internal sealed partial class LocalStore
             var state = JsonSerializer.Deserialize<WorldState>(document)
                 ?? throw new InvalidDataException("角色世界记录为空。");
             ValidateWorldState(state, accountId);
-            return state;
+            // CUser::load_inventory gives a character eight cargo slots when the database stores zero.
+            return state.CargoCapacity == 0 ? state with { CargoCapacity = 8 } : state;
         }
         catch (Exception error) when (error is JsonException or InvalidDataException)
         {
@@ -225,12 +286,22 @@ internal sealed partial class LocalStore
         if (state.Stats is not { Length: 82 } || state.ClearedQuests is not { Length: 30000 }
             || state.EscaladeTutorialFlags is not { Length: 16 } || state.CreatedUtc <= 0
             || state.Experience < 0 || state.Money < 0 || state.Coins < 0 || state.WinPoints < 0
+            || state.PvpMissions is { } pvp && (pvp.Within is < 0 or > ushort.MaxValue || pvp.Cleared == null
+                || pvp.Cleared.Any(i => i is <= 0 or > 255))
+            || state.RedeemItems is not { Length: <= 21 }
+            || state.RedeemItems.Any(r => r == null || r.SaleId == Guid.Empty || r.Price < 0 || r.Item == null
+                || r.Item.ItemId <= 0 || r.Item.Count <= 0 || r.Item.Count > r.Item.StackLimit || !r.Item.Stackable && r.Item.Count != 1
+                || r.Item.Durability is < 0 or > ushort.MaxValue)
+            || state.RedeemItems.Select(r => r.SaleId).Distinct().Count() != state.RedeemItems.Length
+            || state.PaidCoins < 0 || state.PaidCoins > state.Coins
             || state.LuckPoint is < 0 or > 100000
             || state.Sp is < 0 or > ushort.MaxValue || state.Sfp is < 0 or > ushort.MaxValue
             || state.QuestPoints < 0 || state.QuestPieces < 0
             || state.ExpertJobType is < 0 or > 4 || state.ExpertJobExperience < 0 || state.HelpControlRatio < 0
             || state.X is < 0 or > ushort.MaxValue || state.Y is < 0 or > ushort.MaxValue
             || state.SkillTreeIndex is < -1 or > 1
+            || state.SkillCommands == null || state.SkillCommands.Any(entry => entry.Key == 0
+                || entry.Value is not { Length: >= 1 and <= 5 } || entry.Value.Any(key => key > 7))
             || state.CoolTimeItems is not { Length: <= 50 } || state.CoolTimeItems.Any(item => item == null || item.ItemId is < 0 or > 0x7ffffffe
                 || item.ExpireUtcSecond < 0 || item.ExpireUtcSecond > 0x77359400)
             || state.CoolTimeItems.Select(item => item.ItemId).Distinct().Count() != state.CoolTimeItems.Length
@@ -249,11 +320,22 @@ internal sealed partial class LocalStore
             || state.QuestNotify is not { Length: 10 } || state.QuestNotify.Any(questId => questId > int.MaxValue)
             || state.UrgentQuestIndex is <= 0 or >= 30000
             || state.Items == null || state.Items.Any(x=>x == null || x.ItemId<=0 || x.Count<=0 || x.Count>x.StackLimit || x.StackLimit<=0
-                || (!x.Stackable && x.Count!=1) || (x.Stackable && x.Location!="main")
-                || x.Slot<0 || x.Location is not ("main" or "equipment") || x.Durability is < 0 or > ushort.MaxValue
+                || (!x.Stackable && x.Count!=1) || (x.Stackable && x.Location=="equipment")
+                || !ValidAmplification(x)
+                || x.UnlockAtUtc is < 0 || x.UnlockAtUtc.HasValue && x.Stackable
+                || x.Location == "creature" && (!x.Stackable || x.Slot is < 189 or > 237 || x.Identity != null)
+                || x.Location == "cargo" && (x.Slot >= LocalStore.PersonalCargoSlots || x.Slot >= (state.CargoCapacity == 0 ? 8 : state.CargoCapacity))
+                || x.Slot<0 || x.Location is not ("main" or "equipment" or "creature" or "cargo") || x.Durability is < 0 or > ushort.MaxValue
                 || x.Identity is { Sequence: > 0xEA5F })
             || state.Items.Select(x=>(x.Location,x.Slot)).Distinct().Count()!=state.Items.Length
-            || state.Fatigue>state.MaximumFatigue || state.Stamina>100 || accountId<=0)
+            || state.Stamina>100 || accountId<=0)
             throw new InvalidDataException("角色世界数据结构不完整或校验失败。");
     }
+
+    private static bool ValidAmplification(WorldItem item) => item.AmplifyType switch
+    {
+        0 => item.AmplifyValue == 0,
+        >= 1 and <= 4 or >= 0x81 and <= 0x84 => !item.Stackable,
+        _ => false
+    };
 }

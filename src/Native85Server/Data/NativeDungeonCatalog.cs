@@ -31,6 +31,9 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
     IReadOnlyList<NativeDungeonMaze> Mazes, IReadOnlySet<string> DeclaredTags)
 {
     internal IReadOnlyList<NativeDungeonItemRate> ClearItemRates { get; init; } = [];
+    internal bool MoveMapEvenEnemy { get; init; }
+    internal bool IndividualMapMovement { get; init; }
+    internal bool EventMonsterRandomMap { get; init; }
     internal IReadOnlyList<NativeDungeonItemRate> MonsterDropItems { get; init; } = [];
     internal IReadOnlyList<NativeDungeonItemRate> ObjectDropItems { get; init; } = [];
     internal IReadOnlyList<NativeDungeonAssignedObjectItems> SpecialPassiveObjectItems { get; init; } = [];
@@ -86,7 +89,9 @@ internal sealed class NativeDungeonCatalog
         // STDungeonScript::Clear owns these defaults; absent fields are not
         // replaced with values copied from a different dungeon or version.
         int minimum = 0, basis = 1, partyLimit = 4; float experience = 1;
-        bool noFatigue = false; int? fixedDifficulty = null;
+        bool noFatigue = false, moveMapEvenEnemy = false, individualMapMovement = false;
+        int? fixedDifficulty = null;
+        bool eventMonsterRandomMap = false;
         (int, int, bool)? requiredItem = null; int[] champions = new int[5], gates = [];
         var mazes = new List<NativeDungeonMaze>(); var tags = new HashSet<string>(StringComparer.Ordinal);
         var monsterDropItems = new List<NativeDungeonItemRate>();
@@ -121,9 +126,29 @@ internal sealed class NativeDungeonCatalog
                     if (at >= tokens.Count || tokens[at].Type is not (2 or 4)) throw new InvalidDataException($"地下城经验倍率截断：{resource}");
                     experience = tokens[at].Type == 2 ? tokens[at].Integer : tokens[at].Float; at++; break;
                 case "[no fatigue]": noFatigue = true; break;
+                case "[event monster random map]":
+                    if (at >= tokens.Count || tokens[at].Type is not (2 or 4))
+                        throw new InvalidDataException($"地下城活动怪物地图设置缺少数值：{resource}");
+                    eventMonsterRandomMap = false;
+                    for (int field = 0; field < 2 && at < tokens.Count && tokens[at].Type is 2 or 4; field++)
+                    {
+                        var value = tokens[at++];
+                        eventMonsterRandomMap |= (value.Type == 2 ? value.Integer : unchecked((int)value.Float)) != 0;
+                    }
+                    break;
+                case "[move map even enemy]":
+                case "[individual map movement]":
+                    if (at >= tokens.Count || tokens[at].Type is not (2 or 4))
+                        throw new InvalidDataException($"地下城带敌换房设置缺少数值：{resource}");
+                    var moveFlag = tokens[at++];
+                    bool enabled = (moveFlag.Type == 2 ? moveFlag.Integer : unchecked((int)moveFlag.Float)) == 1;
+                    if (tag == "[move map even enemy]") moveMapEvenEnemy = enabled;
+                    else individualMapMovement = enabled;
+                    break;
                 case "[limit party count]": partyLimit = Int(ref at); break;
                 case "[required item]":
-                    requiredItem = (Int(ref at), Int(ref at), Int(ref at) != 0); break;
+                    var ticket = (Id: Int(ref at), Count: Int(ref at), Consume: Int(ref at) != 0);
+                    requiredItem = ticket.Id == -1 ? null : ticket; break;
                 case "[difficulty]":
                 case "[designate dungeon difficulty]":
                     if (fixedDifficulty != null) throw new InvalidDataException($"地下城固定难度声明重复：{resource}");
@@ -250,7 +275,9 @@ internal sealed class NativeDungeonCatalog
         return new(id, resource, minimum, basis, experience, noFatigue, fixedDifficulty, partyLimit, requiredItem,
             champions, gates, mazes.ToArray(), tags)
         {
-            ClearItemRates = clearItems.ToArray(),
+            ClearItemRates = clearItems.ToArray(), MoveMapEvenEnemy = moveMapEvenEnemy,
+            IndividualMapMovement = individualMapMovement,
+            EventMonsterRandomMap = eventMonsterRandomMap,
             MonsterDropItems = monsterDropItems.ToArray(),
             ObjectDropItems = objectDropItems.ToArray(),
             SpecialPassiveObjectItems = assignedObjectItems.ToArray()
