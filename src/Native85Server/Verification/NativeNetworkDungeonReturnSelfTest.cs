@@ -578,15 +578,29 @@ internal static class NativeNetworkDungeonReturnSelfTest
         var completedQuests = leveling.State.ClearedQuests.ToArray();
         foreach (int id in permission.CompletedQuests) completedQuests[id] = 1;
         completedQuests[101] = 1;
+        var catalog = NativeItemCatalog.For(archive);
+        var initialState = leveling.State with
+        {
+            Village = 1, Area = town.GateArea, Money = 1500, Coins = ticketRequired ? 0 : 2,
+            PaidCoins = ticketRequired ? 0 : 1, ClearedQuests = completedQuests
+        };
+        byte[]? saleRequest = null;
+        if (!ticketRequired && !freeGoldCard)
+        {
+            initialState = LocalStore.InsertNativeItems(initialState, [(1055, 1)], catalog).State;
+            var saleItem = initialState.Items.Single(item => item.ItemId == 1055 && item.Location == "main");
+            using var sale = new PacketWriter();
+            sale.Byte(0); sale.U16(checked((ushort)saleItem.Slot)); sale.U16(1);
+            sale.U32(checked((uint)(saleItem.Slot + 1)));
+            saleRequest = sale.ToArray();
+        }
         using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
             { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
         {
             db.Open(); using var cmd = db.CreateCommand();
             cmd.CommandText = "UPDATE character_world_state SET document=$s WHERE character_id=$id";
             cmd.Parameters.AddWithValue("$id", leveling.Character.Id);
-            cmd.Parameters.AddWithValue("$s", System.Text.Json.JsonSerializer.Serialize(leveling.State with
-                { Village = 1, Area = town.GateArea, Money = 1500, Coins = ticketRequired ? 0 : 2,
-                    PaidCoins = ticketRequired ? 0 : 1, ClearedQuests = completedQuests }));
+            cmd.Parameters.AddWithValue("$s", System.Text.Json.JsonSerializer.Serialize(initialState));
             Check(cmd.ExecuteNonQuery() == 1, "isolated adventurer is at the native town entrance");
         }
         await using (var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, cancellation))
@@ -661,6 +675,13 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     "ordinary dungeon executes the start hook once per run");
                 if (step == 0 && !ticketRequired)
                 {
+                    if (saleRequest != null)
+                    {
+                        await client.Send(22, saleRequest);
+                        Check((await client.ReadUntil(1, 22)).Body.AsSpan().StartsWith(new byte[] { 0, 19 })
+                            && ReloadAdventurer().State.Items.Any(item => item.ItemId == 1055),
+                            "the dungeon merchant cannot sell inventory items before clear");
+                    }
                     ushort uid = WorldUid(client.Seen);
                     byte[] target = [(byte)uid, (byte)(uid >> 8)];
                     byte[] deathFrame = client.Encode(40, [1, 0, 2, 0]);
@@ -780,6 +801,8 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     var previousOwner = ReloadAdventurer();
                     var expectedExp = killEconomy.SoloMonsterExperience(dungeon, 0, targetMob, previousOwner.Character.Level,
                         store.MonsterRewards, freeGoldCard);
+                    if (saleRequest != null && step == 0 && !testedKillRetry)
+                        Check(expectedExp.Total > 0, "the first ordinary monster earns positive experience before settlement");
                     var killFields = NativeNetworkGlobalTutorialSelfTest.DieMonster(uid, suppressDrops: ticketRequired);
                     int materialBefore = previousOwner.State.Items.Where(item => item.Location == "main" && item.ItemId == 3080).Sum(item => item.Count);
                     int materialDelta = ticketRequired && targetMob.Id == 1 && materialBefore < 3 ? Math.Min(2, 3 - materialBefore) : 0;
@@ -818,6 +841,8 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     Check(BinaryPrimitives.ReadInt32LittleEndian(expPacket.Body.AsSpan(1)) == totalXp
                         && BinaryPrimitives.ReadInt32LittleEndian(expPacket.Body.AsSpan(33)) == expectedExp.WeekendBonus
                         && ReloadAdventurer().State.Experience == totalXp, "kill EXP and event category agree with the committed character");
+                    if (saleRequest != null && step == 0 && !testedKillRetry)
+                        Console.WriteLine($"PASS first Lorien monster EXP before clear: {previousOwner.State.Experience} -> {totalXp}");
                     int role = NativeDungeonKillStatistics.MonsterRole(room.Body[offset + 13]);
                     if (ticketRequired)
                     {
@@ -1001,6 +1026,24 @@ internal static class NativeNetworkDungeonReturnSelfTest
             await client.Send(71, [1, 2]); await Barrier(client);
             Check(System.Text.Json.JsonSerializer.Serialize(ReloadAdventurer().State) == System.Text.Json.JsonSerializer.Serialize(paidOwner.State),
                 "replaying the paid selection preserves the wallet, inventory and EXP");
+            if (saleRequest != null)
+            {
+                var saleItem = paidOwner.State.Items.Single(item => item.ItemId == 1055 && item.Location == "main");
+                int price = NativeTownEconomyRules.For(archive).SellPrice(saleItem, catalog.Get(saleItem.ItemId), 1);
+                byte[] saleFrame = client.Encode(22, saleRequest);
+                await client.Write(saleFrame);
+                var saleReply = await client.ReadUntil(1, 22);
+                var afterSale = ReloadAdventurer().State;
+                Check(price > 0 && saleReply.Body[0] == 1
+                    && BinaryPrimitives.ReadInt32LittleEndian(saleReply.Body.AsSpan(1)) == paidOwner.State.Money + price
+                    && afterSale.Money == paidOwner.State.Money + price
+                    && !afterSale.Items.Any(item => item.Location == saleItem.Location && item.Slot == saleItem.Slot),
+                    "the dungeon merchant sells an item after clear and commits the balance and inventory");
+                await client.Write(saleFrame);
+                Check((await client.ReadUntil(1, 22)).Body.AsSpan().StartsWith(new byte[] { 0, 17 })
+                    && ReloadAdventurer().State.Money == afterSale.Money, "replaying a dungeon sale cannot credit gold twice");
+                Console.WriteLine($"PASS encrypted Lorien merchant sale after settlement: {paidOwner.State.Money} -> {afterSale.Money}; pre-clear rejection and sale replay");
+            }
             Console.WriteLine($"PASS encrypted ordinary solo score, EXP, reward preview, card selection, payout and replay (free gold card={freeGoldCard}, fee={expectedFee})");
             await client.Send(33, [33,0,102,0,0]);
             Check((await client.ReadUntil(1, 33)).Body[0] == 1, "client's Lorien-clear quest event is accepted");

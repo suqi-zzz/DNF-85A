@@ -3528,8 +3528,13 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_SELL_ITEM:
                     if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadSell, out var sell)) break;
-                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
+                    bool canSellInDungeon = tutorialDungeonStarted && (partyVisit is Guid saleVisit
+                        ? selectedAuthority.PartyMerchant(saleVisit, afterClearOnly: true) != null
+                        : tutorialRun is { ClearNotificationSent: true, Merchant: not null });
+                    if (activeCharacter == null || dungeonSelectionOpen || channel.IsPvp
+                        || (tutorialDungeonStarted && !canSellInDungeon) || selectedAuthority.InTrade)
                     { await Reply(command, [0, 19]); break; }
+                    if (selectedAuthority.BusyPrivateStore) { await Reply(command, [0, 60]); break; }
                     if (requestSequence <= lastSaleSequence) { await Reply(command, [0, 17]); break; }
                     try
                     {

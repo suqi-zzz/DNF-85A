@@ -205,11 +205,15 @@ internal sealed partial class NativeWorldSessions
                     foreach (var peer in d.Present(party)) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
             }
         }
-        internal DungeonMerchant? PartyMerchant(Guid visit)
+        internal DungeonMerchant? PartyMerchant(Guid visit, bool afterClearOnly = false)
         {
             lock (owner._worldGate)
-                return CurrentParty?.Dungeon is { } dungeon && dungeon.Visit == visit &&
-                    dungeon.Members.Contains(_binding!.SelectionId) ? dungeon.Run?.Merchant : null;
+            {
+                if (CurrentParty?.Dungeon is not { Run: { } run } dungeon || dungeon.Visit != visit
+                    || !dungeon.Members.Contains(_binding!.SelectionId)
+                    || (afterClearOnly && !run.ClearNotificationSent)) return null;
+                return run.Merchant;
+            }
         }
         internal (byte[] Reply, LoadedCharacter? Loaded, int Slot) PartyMission(Guid visit, CommandType command, byte[] body)
         {
