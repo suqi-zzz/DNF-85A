@@ -7,6 +7,31 @@ internal sealed record NativeSkillDefinition(byte Id, string Resource, bool Acti
     internal NativeSkillLearning Learning { get; init; } = new();
     internal bool CanCustomizeCommand { get; init; }
     internal byte[] DefaultCommand { get; init; } = [];
+
+    internal bool IsMastered(IReadOnlyDictionary<int, WorldSkill> slots, int level, bool checkExtensionBeforeGroup)
+    {
+        WorldSkill? FindIn(int start, int count)
+        {
+            for (int slot = start; slot < start + count; slot++)
+                if (slots.TryGetValue(slot, out var saved) && saved.Id == Id) return saved;
+            return null;
+        }
+
+        // get_skillslot_no searches a pending purchase buffer and a saved tree
+        // in different orders. Both include group 2's reserved tail (138–149).
+        WorldSkill? found = FindIn(0, 6);
+        if (checkExtensionBeforeGroup) found ??= FindIn(198, 6);
+        if (Group is >= 0 and <= 3) found ??= FindIn(6 + 48 * Group, 48);
+        if (!checkExtensionBeforeGroup) found ??= FindIn(198, 6);
+        return found != null && found.Level >= level;
+    }
+
+    internal int FindFreeSlot(byte job, IReadOnlySet<int> occupied)
+    {
+        var storage = Enumerable.Range(6, 192).Where(slot => Group != 4 && NativeSkillCatalog.SlotGroup(slot) == Group);
+        var order = Active && job != 9 ? Enumerable.Range(0, 6).Concat(Enumerable.Range(198, 6)).Concat(storage) : storage;
+        return order.FirstOrDefault(slot => !occupied.Contains(slot), -1);
+    }
 }
 
 internal sealed class NativeSkillCatalog

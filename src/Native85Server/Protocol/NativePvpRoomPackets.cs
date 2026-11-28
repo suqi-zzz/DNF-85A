@@ -12,6 +12,30 @@ internal sealed record NativePvpParticipant(ushort Uid, int Account, NativeUdpRe
 
 internal static class NativePvpRoomPackets
 {
+    internal sealed record RoomSettings(byte TitleMode, byte[] Title, ushort Map, bool Private, byte[] Password, byte BattleMode);
+
+    internal static RoomSettings ReadCreate(byte[] body)
+    {
+        var r = new PacketReader(body);
+        byte mode = r.Byte();
+        if (mode >= 128) throw new InvalidDataException("Invalid PvP room title mode.");
+        byte[] title = mode == 0 ? r.Dstr(29) : [];
+        ushort map = r.U16();
+        bool locked = r.Byte() == 1;
+        byte[] password = locked ? r.Dstr(8) : [];
+        byte battle = r.Byte() == 1 ? (byte)6 : (byte)2;
+        r.EndWithCipherTail();
+        return new(mode, title, map, locked, password, battle);
+    }
+
+    internal static (ushort Index, byte[] Password) ReadJoin(byte[] body)
+    {
+        var r = new PacketReader(body);
+        ushort index = r.U16();
+        byte[] password = r.Byte() == 1 ? r.Dstr(8) : [];
+        r.EndWithCipherTail();
+        return (index, password);
+    }
     internal readonly record struct RankedPlayer(byte Seat, ushort Uid, int Score, int Kills, bool Won, NativePvpWalletReceipt Wallet);
 
     // Normal-mode PvP_Room::pvp_reward, verified against the 85A VM at 0x8456EB0.
@@ -134,9 +158,11 @@ internal static class NativePvpRoomPackets
     }
 
     internal static void WriteRoom(PacketWriter w, ushort index, byte battleMode, byte state, byte manager,
-        IReadOnlyList<(byte Team, ushort Uid)> seats)
+        IReadOnlyList<(byte Team, ushort Uid)> seats, RoomSettings? settings = null)
     {
-        w.U16(index); w.Byte(1); w.Byte(state); w.Byte(manager); w.U16(0); w.Byte(battleMode);
+        w.U16(index); w.Byte(settings?.TitleMode ?? 1);
+        if (settings?.TitleMode == 0) w.Dstr(settings.Title);
+        w.Byte(state); w.Byte(manager); w.U16(settings?.Map ?? 0); w.Byte(battleMode);
         for (int i = 0; i < 8; i++)
         {
             var seat = i < seats.Count ? seats[i] : (Team: byte.MaxValue, Uid: ushort.MaxValue);
@@ -144,7 +170,7 @@ internal static class NativePvpRoomPackets
             w.U16(seat.Uid);
             w.Byte(0);
         }
-        w.Byte(0); w.I32(0);
+        w.Byte(settings?.Private == true ? (byte)1 : (byte)0); w.I32(0);
     }
 
     internal static byte[] Seat(ushort index, byte mode, byte seat, byte team, ushort uid)
@@ -162,10 +188,10 @@ internal static class NativePvpRoomPackets
         return w.ToArray();
     }
 
-    internal static byte[] State(ushort room, byte state, byte mode, byte managerSeat)
+    internal static byte[] State(ushort room, byte state, byte mode, byte managerSeat,ushort map=0)
     {
         using var w = new PacketWriter();
-        w.U16(room); w.Byte(state); w.Byte(managerSeat); w.U16(0); w.Byte(mode); w.I32(0);
+        w.U16(room); w.Byte(state); w.Byte(managerSeat); w.U16(map); w.Byte(mode); w.I32(0);
         return w.ToArray();
     }
 }

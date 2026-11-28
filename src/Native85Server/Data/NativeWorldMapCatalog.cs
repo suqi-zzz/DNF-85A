@@ -33,11 +33,12 @@ internal sealed class NativeWorldMapCatalog
             var dungeons = new List<NativeWorldMapDungeon>(); var quests = new List<int>();
             var freePass = new List<(int, int)>(); var itemConditions = new List<int>();
             bool hell = false; int festival = 0, exercise = 0;
+            bool HasNumber(int at) => at < tokens.Count && tokens[at].Type is 2 or 3 or 4;
             int Int(ref int at)
             {
-                if (at >= tokens.Count || tokens[at].Type != 2)
+                if (at >= tokens.Count)
                     throw new InvalidDataException($"世界地图整数记录截断：{resource}");
-                return tokens[at++].Integer;
+                return tokens[at++].ScanInt(resource);
             }
             for (int at = 0; at < tokens.Count;)
             {
@@ -45,7 +46,7 @@ internal sealed class NativeWorldMapCatalog
                 if (tag.Text == "[dungeon]")
                 {
                     dungeons.Clear();
-                    while (at < tokens.Count && tokens[at].Type == 2)
+                    while (HasNumber(at))
                     {
                         int dungeon = Int(ref at); bool progress = false;
                         if (at < tokens.Count && tokens[at].Type == 5 && tokens[at].Text == "[in progress]")
@@ -62,9 +63,9 @@ internal sealed class NativeWorldMapCatalog
                 else if (tag.Text == "[festival condition]") festival = Int(ref at);
                 else if (tag.Text == "[exercise]") exercise = Int(ref at);
                 else if (tag.Text == "[hell quest]")
-                    while (at < tokens.Count && tokens[at].Type == 2) quests.Add(Int(ref at));
+                    while (HasNumber(at)) quests.Add(Int(ref at));
                 else if (tag.Text == "[hell freepass item]")
-                    while (at < tokens.Count && tokens[at].Type == 2)
+                    while (HasNumber(at))
                     {
                         int item = Int(ref at), count = Int(ref at);
                         if (item <= 0 || count <= 0) throw new InvalidDataException($"世界地图深渊通行证无效：{resource}");
@@ -72,10 +73,12 @@ internal sealed class NativeWorldMapCatalog
                     }
                 else if (tag.Text == "[item condition]")
                 {
-                    // Real 85A WDMs contain a single item ID. The recovered
-                    // server discards a following optional integer; preserve
-                    // the complete declaration until its client owner is used.
-                    while (at < tokens.Count && tokens[at].Type == 2) itemConditions.Add(Int(ref at));
+                    // The native reader keeps the item and consumes its optional second column.
+                    while (HasNumber(at))
+                    {
+                        itemConditions.Add(Int(ref at));
+                        if (HasNumber(at)) _ = Int(ref at);
+                    }
                 }
             }
             maps.Add(id, new(id, resource, dungeons.ToArray(), hell, quests.ToArray(), freePass.ToArray(),

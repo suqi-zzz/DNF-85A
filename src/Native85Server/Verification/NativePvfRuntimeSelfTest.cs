@@ -8,6 +8,259 @@ namespace Native85Server.Verification;
 
 internal static class NativePvfRuntimeSelfTest
 {
+    private static void VerifyRevisedRainbowRewards(NativePvfResources old, NativePvfResources current, string directory)
+    {
+        string path = Path.Combine(directory, "rainbow.db");
+        var store = new LocalStore(path);
+        var account = store.Login("rainbow-reload", 20, 1);
+        var template = current.Templates[3];
+        Check(store.Create(account, "Rainbow"u8.ToArray(), template) == 0, "create the event reward recipient");
+        var role = store.Characters(account.Id).Single();
+        var before = store.LoadCharacter(account.Id, role.Id, template, current.Archive);
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        db.Open(); using var progress = db.CreateCommand();
+        progress.CommandText = "INSERT INTO event_ingame_history VALUES($id,15,0,200)";
+        progress.Parameters.AddWithValue("$id", account.Id); progress.ExecuteNonQuery();
+        int BeforeCount(int id) => before.State.Items.Where(i => i.ItemId == id).Sum(i => i.Count);
+        var first = store.ClaimRainbowReward(account.Id, role.Id, template, current);
+        Check(first.Error == 0 && !first.CreatureInventory
+            && first.Owner.State.Items.Where(i => i.ItemId == 1055).Sum(i => i.Count) - BeforeCount(1055) == 2
+            && store.GetRainbowPoints(account.Id) == (1, 0)
+            && old.RainbowRewards.Select(1, 0).ItemId == 63229 && old.RainbowRewards.Select(1, 10).ItemId == 690001085,
+            "the revised event table pays its new item and quantity while the original stage retains its roll boundaries");
+        progress.CommandText = "UPDATE event_ingame_history SET history_1=7,history_2=200 WHERE m_id=$id AND type=15";
+        progress.ExecuteNonQuery();
+        var last = store.ClaimRainbowReward(account.Id, role.Id, template, current);
+        var saved = new LocalStore(path).LoadCharacter(account.Id, role.Id, template, current.Archive);
+        var pet = saved.State.Items.Single(i => i.Creature != null);
+        Check(last.Error == 0 && last.CreatureInventory && pet.ItemId == 63229 && pet.Slot == 0
+            && pet.Creature is { Egg: false, Experience: 100, ExpiresAt: 1420041600 }
+            && old.RainbowRewards.Select(8, 0).ItemId == 63243
+            && store.GetRainbowPoints(account.Id) == (8, 0) && store.ClaimRainbowReward(account.Id, role.Id, template, current).Error == 1
+            && WorldPackets.CreatureDetails(saved.State, current.Archive)[0] == 1
+            && BinaryPrimitives.ReadInt32LittleEndian(WorldPackets.CreatureFeedList(saved.State).AsSpan(9)) == pet.AdditionalInfo,
+            "the new terminal pet preserves its own identity and original expiry after reopening the database");
+        Console.WriteLine("PASS PVF rainbow item thresholds and changed terminal creature with durable pet inventory");
+    }
+
+    private static void VerifyRevisedQuestPayout(NativePvfResources old, NativePvfResources current, string directory)
+    {
+        const ushort quest = 201;
+        var path = Path.Combine(directory, "quest-payout.db");
+        var template = old.Templates[0];
+        var store = new LocalStore(path);
+        var account = store.Login("quest-payout", 20, 1);
+        Check(store.Create(account, "QuestPayout"u8.ToArray(), template) == 0, "create the isolated quest recipient");
+        var role = store.Characters(account.Id).Single();
+        var owner = store.LoadCharacter(account.Id, role.Id, template, old.Archive);
+        var leveled = NativeExperience.Add(owner,
+            NativeCharacterInitialData.LevelExperience(old.Archive, 14) - owner.State.Experience, template, old.Archive);
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = path }.ToString()))
+        {
+            db.Open(); using var tx = db.BeginTransaction(); using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$level", leveled.Character.Level);
+            cmd.Parameters.AddWithValue("$doc", System.Text.Json.JsonSerializer.Serialize(leveled.State));
+            cmd.Parameters.AddWithValue("$id", role.Id);
+            cmd.ExecuteNonQuery(); tx.Commit();
+        }
+        bool Offered(NativePvfResources r, LoadedCharacter c) => r.Quests.Available(c).Any(q => q.Id == quest);
+        var rankedTemplate = current.Templates[0];
+        Check(Offered(old, leveled) && !Offered(current, leveled)
+            && store.ChangeQuest(account.Id, role.Id, rankedTemplate, current.Archive, current.Quests, new(31, quest)).Error == 1,
+            "raising a quest's PvP threshold removes the offer and rejects an under-ranked character");
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = path }.ToString()))
+        {
+            db.Open(); using var cmd = db.CreateCommand();
+            var record = new byte[33 * sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(5 * sizeof(int)), 3);
+            cmd.CommandText = "INSERT INTO character_pvp_result(character_id,result) VALUES ($id,$result) ON CONFLICT(character_id) DO UPDATE SET result=excluded.result";
+            cmd.Parameters.AddWithValue("$id", role.Id); cmd.Parameters.AddWithValue("$result", record); cmd.ExecuteNonQuery();
+        }
+        var ranked = store.LoadCharacter(account.Id, role.Id, rankedTemplate, current.Archive);
+        var acceptRanked = store.ChangeQuest(account.Id, role.Id, rankedTemplate, current.Archive, current.Quests, new(31, quest));
+        Check(ranked.Character.PvpRecord.Grade == 3 && Offered(current, ranked) && acceptRanked.Error == 0
+            && store.ChangeQuest(account.Id, role.Id, rankedTemplate, current.Archive, current.Quests, new(32, quest)).Error == 0,
+            "the durable PvP grade at the exact threshold authorizes the normal offer and acceptance");
+        var accepted = store.ChangeQuest(account.Id, role.Id, template, old.Archive, old.Quests, new(31, quest));
+        Check(accepted.Error == 0 && accepted.Granted.Single().ItemId == 3080, "accept the original quest and receive its delivery item");
+        if (accepted.Trigger != 0)
+            Check(store.UpdateQuestTrigger(account.Id, role.Id, template, old.Archive, old.Quests, new(33, quest)).Trigger == 0,
+                "complete the delivery condition before switching the reward table");
+        QuestFinishResult Claim() => store.FinishQuest(account.Id, role.Id, current.Templates[0], current.Archive,
+            current.Quests, current.QuestRewards, new(34, quest));
+        var claim = Claim();
+        var saved = new LocalStore(path).LoadCharacter(account.Id, role.Id, current.Templates[0], current.Archive);
+        Check(claim.Error == 0 && claim.Experience == 500 && saved.State.Experience == leveled.State.Experience + 500
+            && saved.State.Money == leveled.State.Money + 100 && saved.State.ClearedQuests[quest] == 1
+            && saved.State.Items.All(item => item.ItemId != 3080) && Claim().Error == 22,
+            "the existing quest pays the revised EXP and gold exactly once, consumes its delivery item, and survives reopening");
+        var mailNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var parcels = store.MailPage(account.Id, role.Id, mailNow, new(), false).Rows;
+        Check(parcels.Count == 2 && parcels.All(p => p.SenderId == 0 && p.SenderName.AsSpan().SequenceEqual("r-quest\nsecond line"u8))
+            && parcels.Single(p => p.Item == null).Money == 37 && parcels.Single(p => p.Item != null).Item is { ItemId: 1055, Count: 2 },
+            "the new quest mail policy creates separate money and item letters with its localized sender");
+        foreach (var parcel in parcels)
+            Check(store.ClaimMail(account.Id, role.Id, current.Templates[0], current.Archive, (uint)parcel.Id, mailNow).Error == 0,
+                "both quest attachments can be claimed using the ordinary mailbox");
+        // One book crosses several actual mail milestones. The completion letter above must not be resent.
+        var book = NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(current.Archive).Get(1232), 1, 0);
+        var staged = store.PickupMonsterStackable(account.Id, role.Id, current.Templates[0], current.Archive, book);
+        var used = store.UseStatusItem(account.Id, role.Id, current, 0, staged.DestinationSlot, false);
+        Check(staged.Error == 0 && used.Status == 1 && used.Owner.Character.Level >= 19,
+            "use a real experience book to pass multiple quest mail levels");
+        var levelLetters = current.Quests.LevelMailQuests.Where(q => q.MinimumLevel > saved.Character.Level
+            && q.MinimumLevel <= used.Owner.Character.Level && q.CanSendMail(used.Owner with
+                { Character = used.Owner.Character with { Level = (byte)q.MinimumLevel } })).ToArray();
+        var reopened = new LocalStore(path).MailPage(account.Id, role.Id, mailNow + 30, new(), false);
+        Check(levelLetters.Length >= 2 && levelLetters.All(q => reopened.Rows.Count(p => p.Text.AsSpan().SequenceEqual(q.Mail!.Contents)) == 1),
+            "all crossed native quest levels deliver their own letter exactly once");
+    }
+
+    private static void VerifyStatusExperience(NativePvfResources old, NativePvfResources current, string directory)
+    {
+        const int book = 10013004;
+        var store = new LocalStore(Path.Combine(directory, "exp-books.db"));
+        var account = store.Login("exp-books", 20, 1); var template = old.Templates[0];
+        Check(store.Create(account, "ExpBook"u8.ToArray(), template) == 0, "create the isolated experience item user");
+        int id = store.Characters(account.Id).Single().Id;
+        var definition = NativeItemCatalog.For(old.Archive).Get(book);
+        var stocked = store.PickupMonsterStackable(account.Id, id, template, old.Archive,
+            NativeItemFactory.Standalone.CreateDefault(definition, 3, 0));
+        short slot = stocked.DestinationSlot;
+        NativeStatusItemResult Use(NativePvfResources resources, bool pvp = false) =>
+            store.UseStatusItem(account.Id, id, resources, 0, slot, pvp);
+        Check(stocked.Error == 0 && old.GrowthCapsuleItem == 8480 && current.GrowthCapsuleItem == book
+            && Use(current).Error == 17 && Use(old, true).Error == 19,
+            "updated capsule level requirement and the PvP skill-tree gate both preserve the book");
+        var baseline = Use(old);
+        Check(baseline.Status == 1 && baseline.Value == 600 && baseline.Owner.State.Experience == stocked.Loaded.State.Experience + 600,
+            "the ordinary experience item grants its old resource value");
+        if (baseline.Owner.Character.Level < 2)
+        {
+            var supplement = store.PickupMonsterStackable(account.Id, id, template, old.Archive,
+                NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(old.Archive).Get(1036), 1, 0));
+            Check(supplement.Error == 0 && store.UseStatusItem(account.Id, id, old, 0, supplement.DestinationSlot, false).Status == 1,
+                "the fixed native experience book raises the user past the capsule's new minimum");
+        }
+        var before = store.LoadCharacter(account.Id, id, current.Templates[0], current.Archive);
+        var revised = Use(current);
+        var saved = new LocalStore(Path.Combine(directory, "exp-books.db")).LoadCharacter(account.Id, id, current.Templates[0], current.Archive);
+        Check(revised.Status == 1 && revised.Value == 3500 && saved.State.Experience == before.State.Experience + 3500
+            && saved.State.Items.Single(i => i.ItemId == book).Count == 1
+            && saved.State.Sp == before.State.Sp + revised.SpGain && saved.State.Sfp == before.State.Sfp + revised.SfpGain,
+            "using the same saved stack after PVF replacement charges one item, awards updated experience and persists both level-up point deltas");
+        const int spBook = 1038;
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(directory, "exp-books.db") }.ToString()))
+        {
+            db.Open(); using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            var wide = saved.State with { Sp = 65530, InactiveSkillTree = saved.State.GetSkillTree(1) with { Sp = int.MaxValue - 5 } };
+            cmd.Parameters.AddWithValue("$state", System.Text.Json.JsonSerializer.Serialize(wide));
+            cmd.Parameters.AddWithValue("$id", id); cmd.ExecuteNonQuery();
+        }
+        var spStack = store.PickupMonsterStackable(account.Id, id, template, current.Archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(current.Archive).Get(spBook), 1, 0));
+        Check(spStack.Error == 0 && store.UseStatusItem(account.Id, id, current, 0, spStack.DestinationSlot, true).Error == 19,
+            "the ordinary SP book is preserved in the PvP skill tree");
+        var read = store.UseStatusItem(account.Id, id, current, 0, spStack.DestinationSlot, false);
+        var reopened = store.LoadCharacter(account.Id, id, template, current.Archive);
+        Check(read is { Status: 0, Value: 20 } && reopened.State.Sp == 65550 && reopened.State.GetSkillTree(1).Sp == int.MaxValue
+            && BinaryPrimitives.ReadUInt16LittleEndian(WorldPackets.Skills(reopened, current.Skills)) == 14
+            && reopened.State.Items.All(i => i.ItemId != spBook),
+            "one SP book credits both full-width trees independently; the native skill packet writes the low word");
+    }
+
+    private static void VerifyUnlimitedFatigue(NativePvfResources previous, NativePvfResources current, string directory)
+    {
+        string path = Path.Combine(directory, "fatigue-events.db");
+        var store = new LocalStore(path);
+        var template = current.Templates[0];
+        var account = store.Login("fatigue-events", 20, 1);
+        Check(store.Create(account, "EventFatigue"u8.ToArray(), template) == 0, "create a fatigue event participant");
+        int role = store.Characters(account.Id).Single().Id;
+        var owner = store.LoadCharacter(account.Id, role, template, current.Archive);
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = path }.ToString()))
+        {
+            db.Open(); using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO dnf_event_log(event_type,server_id,start_time,end_time,parameter1,parameter2)
+                    VALUES (1,0,0,0,0,0),(15,0,0,0,0,0);
+                UPDATE character_world_state SET document=$doc WHERE character_id=$id;
+                """;
+            cmd.Parameters.AddWithValue("$doc", System.Text.Json.JsonSerializer.Serialize(owner.State with { UsedFatigue = 120, Fatigue = 100 }));
+            cmd.Parameters.AddWithValue("$id", role);
+            cmd.ExecuteNonQuery();
+        }
+        var active = new LocalStore(path);
+        var result = active.EnterNewRoom(account.Id, role, template, current.Archive, current.Luck, current.Fatigue);
+        var oldResult = active.EnterNewRoom(account.Id, role, previous.Templates[0], previous.Archive, previous.Luck, previous.Fatigue);
+        Check(!store.UnlimitedFatigueEvent && active.UnlimitedFatigueEvent && active.ClearRewardEvents.BurningFatigue
+            && !result.Refilled && result.Owner.State is { UsedFatigue: 121, Fatigue: 100 }
+            && current.Luck.EventPointPerFatigue == 73 && previous.Luck.EventPointPerFatigue != 73
+            && result.Owner.State.LuckPoint == owner.State.LuckPoint + 73
+            && oldResult.Owner.State.LuckPoint == result.Owner.State.LuckPoint + previous.Luck.EventPointPerFatigue
+            && new LocalStore(path).LoadCharacter(account.Id, role, template, current.Archive).State is { UsedFatigue: 122, Fatigue: 100 },
+            "event 1 counts actual usage and awards the bound event luck rate before event 15 can refill");
+    }
+
+    private static void VerifyTeleportUpdate(NativePvfResources old, NativePvfResources current, string directory)
+    {
+        const int id = NativeStackableUseCatalog.TeleportPotionId;
+        var oldDefinitions = NativeStackableUseCatalog.For(old.Archive);
+        var newDefinitions = NativeStackableUseCatalog.For(current.Archive);
+        var changed = newDefinitions.Get(id);
+        Check(oldDefinitions.Get(id).TeleportVillages.Contains(2) && changed.TeleportVillages.SequenceEqual(new[] { 1 })
+            && changed.UsablePlaces.SequenceEqual(new[] { 1, 4 }) && changed.CoolTimeEnabled && changed.CoolTimeMilliseconds == 9075
+            && newDefinitions.Get(8474).HpRecovery is { Value: 421, Duration: 640 }
+            && oldDefinitions.Get(8474).HpRecovery is { Value: 300, Duration: 1000 }, "repeated potion settings follow their PVF generation");
+        var store = new LocalStore(Path.Combine(directory, "travel-consumption.db"));
+        var account = store.Login("travel-update", 20, 1);
+        var template = current.Templates[0];
+        Check(store.Create(account, "TravelPvf"u8.ToArray(), template) == 0, "create isolated travel fixture");
+        var role = store.Characters(account.Id).Single();
+        var owner = store.LoadCharacter(account.Id, role.Id, template, current.Archive);
+        var town = current.Towns.Towns[1];
+        var permission = town.JobPermissions.GetValueOrDefault(role.Job) ?? town.Permission;
+        var completed = owner.State.ClearedQuests.ToArray();
+        foreach (int q in permission.CompletedQuests) completed[q] = 1;
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(directory, "travel-consumption.db") }.ToString()))
+        {
+            db.Open(); using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE characters SET level=$lv WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$lv", Math.Max(1, permission.MinimumLevel));
+            cmd.Parameters.AddWithValue("$id", role.Id);
+            cmd.Parameters.AddWithValue("$doc", System.Text.Json.JsonSerializer.Serialize(owner.State with { Village = 1, Area = 0, ClearedQuests = completed }));
+            cmd.ExecuteNonQuery();
+        }
+        var item = NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(current.Archive).Get(id), 3, 0);
+        var pickup = store.PickupMonsterStackable(account.Id, role.Id, template, current.Archive, item);
+        Check(pickup.Error == 0, "stock the real potion in an isolated inventory");
+        var request = new NativeTeleportRequest((ushort)pickup.DestinationSlot, id, 0, 1);
+        var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        TownTeleportResult? Use(NativePvfResources generation, NativeTeleportRequest destination, DateTimeOffset time) =>
+            store.TeleportWithPotion(account.Id, role.Id, generation.Templates[0], generation, destination, 1, time, []);
+        Check(Use(old, request, now) == null && Use(current, request with { Village = 2 }, now) == null,
+            "old minimum level and new destination list both reject use without consuming a dose");
+        var arrived = Use(current, request, now);
+        var oldCenter = old.TownTravel.Areas[(1, town.GateArea)].GateCenter();
+        var newCenter = current.TownTravel.Areas[(1, town.GateArea)].GateCenter();
+        Check(arrived is { AreaChanged: true, Use.Error: 0 } && newCenter.X == oldCenter.X + 100
+            && (arrived.Use.Loaded.State.X, arrived.Use.Loaded.State.Y) == newCenter
+            && arrived.Use.Loaded.State.Items.Single(i => i.ItemId == id).Count == 2
+            && arrived.Use.Loaded.State.CoolTimeItems.Single(i => i.ItemId == id).ExpireUtcSecond == now.ToUnixTimeSeconds() + 9,
+            "changed server geometry, expiry and consumption commit together");
+        Check(Use(current, request, now.AddSeconds(8)) is { Use.Error: 19 }
+            && Use(current, request, now.AddSeconds(9)) is { AreaChanged: false, Use.Error: 0 } renewed
+            && renewed.Use.Loaded.State.Items.Single(i => i.ItemId == id).Count == 1,
+            "the current cooldown rejects the early reuse and permits same-area travel at expiry");
+    }
+
     private static void VerifyAmplificationUpdate(NativePvfResources old, NativePvfResources current, string directory)
     {
         var item = NativeItemCatalog.For(current.Archive).Get(104000023);
@@ -41,7 +294,12 @@ internal static class NativePvfRuntimeSelfTest
         var account = store.Login("amp-reload", 20, 1);
         Check(store.Create(account, "AmpReload"u8.ToArray(), template) == 0, "create amplification owner");
         int role = store.Characters(account.Id).Single().Id;
-        var pickup = store.PickupMonsterEquipment(account.Id, role, template, current.Archive, dropped, objectDrop: true);
+        var monsterDrop = run.PrepareGroundItems([dropped], 2).Single();
+        var deathRow = MonsterDropPackets.EquipmentRow(monsterDrop, item);
+        Check(deathRow[13] == 0x80 && BinaryPrimitives.ReadUInt16LittleEndian(deathRow.AsSpan(14)) == 0
+            && BinaryPrimitives.ReadUInt16LittleEndian(deathRow.AsSpan(27)) == 2,
+            "a dungeon-assigned monster drop conceals the true ability and retains its monster source");
+        var pickup = store.PickupMonsterEquipment(account.Id, role, template, current.Archive, monsterDrop.Item);
         Check(pickup.Error == 0, "pick up a real type1 assigned equipment instance with add_info 1");
         var packed = InventoryPackets.UpdatedSlot(pickup.Loaded.State, new(0, pickup.DestinationSlot, 1));
         Check(packed[21] == 0x80 && BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(22)) == 0,
@@ -109,6 +367,8 @@ internal static class NativePvfRuntimeSelfTest
         const string includeParent = "equipment/character/swordman/avatar/face/601570061.equ";
         const string includeChild = "equipment/character/swordman.lay";
         const string gloveDrop = "equipment/character/fighter/weapon/boxglove/bglove_aprrentice.equ";
+        string shadowMaze = old.Resources.Dungeons.Get(37).Resource;
+        string experienceBook = NativeItemCatalog.For(source).Get(10013004).Resource;
         const string accountCoat = "equipment/character/common/jacket/cloth/coat_10194.equ";
         const string indexedItemQuest = "n_quest/shonan/timegate/bossunique_ex.qst";
         var originalParent = old.Resources.Archive.Tokens(includeParent); // warm the actual child cache
@@ -157,10 +417,16 @@ internal static class NativePvfRuntimeSelfTest
         var upgradeTokens = source.Tokens(upgradeTable);
         int repairRate = NativePvfSections.FindUnique(repairTokens, repairTable, repairTag) + 1;
         int firstUpgradeRate = NativePvfSections.FindUnique(upgradeTokens, upgradeTable, upgradeRepairTag) + 1;
-        byte[] changedClearRewards = NativePvfFixture.ChangeAfter(source, clearRewards, "[gold card cost table]", 2, 77);
         var clearRewardTokens = source.Tokens(clearRewards);
-        int probabilityAt = clearRewardTokens.Select((token, at) => (token, at)).Single(pair => pair.token.Text == "[drop prob]").at + 4;
-        BinaryPrimitives.WriteUInt32LittleEndian(changedClearRewards.AsSpan(3 + 5 * probabilityAt), 3333);
+        int feeAt = NativePvfSections.FindUnique(clearRewardTokens, clearRewards, "[gold card cost table]") + 2;
+        byte[] changedClearRewards = NativePvfFixture.ChangeTokenType(source, clearRewards, clearRewardTokens[feeAt],
+            4, BitConverter.SingleToUInt32Bits(77.75f));
+        int probabilityAt = NativePvfSections.FindUnique(clearRewardTokens, clearRewards, "[drop prob]") + 4;
+        NativePvfFixture.ChangeTokenType(source, clearRewards, clearRewardTokens[probabilityAt],
+            4, BitConverter.SingleToUInt32Bits(3333.75f), changedClearRewards);
+        const string commonGold = "etc/itemdropinfo_common.etc";
+        var goldTokens = source.Tokens(commonGold);
+        int baseGoldAt = NativePvfSections.FindUnique(goldTokens, commonGold, "[gold drop ref table]") + 2;
         int createAt = NativePvfSections.FindUnique(clearRewardTokens, clearRewards, "[gold card create rate]") + 1;
         NativePvfFixture.ChangeTokenType(source, clearRewards, clearRewardTokens[createAt], 4, 0, changedClearRewards);
         const string blankTag = "[gold card blank item]";
@@ -175,6 +441,19 @@ internal static class NativePvfRuntimeSelfTest
         changedClearRewards = NativePvfFixture.AppendCopiedSection(source, clearRewards, blankTag,
             new[] { 1, -1, 0, 0, 8474, 3 }.Select(value => new ScriptToken(2, unchecked((uint)value), null)).ToArray(),
             withoutBlankRows);
+        changedClearRewards = NativePvfFixture.AppendCopiedSection(source, clearRewards, blankTag,
+            [new(2, 1, null), new(2, 8474, null), new(2, 7, null)], changedClearRewards);
+        changedClearRewards = NativePvfFixture.AppendCopiedSection(source, clearRewards, "[gold card cost table]",
+            [new(2, 5, null), new(4, BitConverter.SingleToUInt32Bits(44.75f), null)], changedClearRewards);
+        int dropCount = clearRewardTokens[NativePvfSections.FindUnique(clearRewardTokens, clearRewards, "[drop prob count]") + 1]
+            .ScanInt("[drop prob count]") + 1;
+        changedClearRewards = NativePvfFixture.AppendCopiedSection(source, clearRewards, "[drop prob count]",
+            [new(2, checked((uint)dropCount), null)], changedClearRewards);
+        var rewardKind = clearRewardTokens.First(token => token.Type == 7 && token.Text == "pcroom bonus");
+        var bonusRows = Enumerable.Repeat(new[] { new ScriptToken(2, 1, null), new(2, 200, null), new(2, 2567, null) },
+            dropCount).SelectMany(row => row);
+        changedClearRewards = NativePvfFixture.AppendCopiedSection(source, clearRewards, "[drop prob]",
+            [rewardKind, ..bonusRows], changedClearRewards);
         string dungeon = "dungeon/tutorial/tutorial_atslayer.dgn";
         var serverTokens = source.Tokens(server);
         int tutorialRewardAt = NativePvfSections.FindUnique(serverTokens, server, "[escalade tutorial reward]") + 1;
@@ -208,6 +487,10 @@ internal static class NativePvfRuntimeSelfTest
         script = NativePvfFixture.ChangeTokenType(source, server, serverTokens[dungeonMultiplierAt],
             4, BitConverter.SingleToUInt32Bits(0.7f), script);
         script = NativePvfFixture.ChangeAfter(source, server, "[weekend bonus fatigue]", 1, 47, script);
+        script = NativePvfFixture.AppendNumericSetting(source, server, "[event point per fatigue]", 4,
+            BitConverter.SingleToUInt32Bits(73.5f), script);
+        script = NativePvfFixture.ChangeAfter(source, server, "[burning fatigue event param]", 42, 37, script);
+        script = NativePvfFixture.ChangeAfter(source, server, "[burning fatigue event param]", 43, 13, script);
         const string auctionItems = "etc/iteminfo.dat";
         const int auctionTestItem = 100260012;
         var itemRows = source.Tokens(auctionItems);
@@ -261,8 +544,28 @@ internal static class NativePvfRuntimeSelfTest
         var experienceRows = source.Tokens(experiencePath);
         byte[] changedExp = NativePvfFixture.ChangeTokenType(source, experiencePath, experienceRows[0], 4,
             BitConverter.SingleToUInt32Bits(1234.75f));
+        const string purchaseRewardsPath = NativeCeraCatalog.PurchaseRewardsPath;
+        var countTokens = source.Tokens(purchaseRewardsPath);
+        int countStart = Enumerable.Range(0, countTokens.Count).First(i => countTokens[i].Text == "[bonus]") + 1;
+        uint countOffer = unchecked((uint)countTokens[countStart].ScanInt(purchaseRewardsPath));
+        ushort oldCountValue = unchecked((ushort)countTokens[countStart + 3].ScanInt(purchaseRewardsPath));
+        ushort newCountValue = unchecked((ushort)(oldCountValue + 1));
+        var gmTokens = source.Tokens(NativeGameMasterCommands.Resource);
+        int gmStartAt = Enumerable.Range(0, gmTokens.Count - 5).Single(i =>
+            gmTokens[i].Text == "[command]" && gmTokens[i + 1].Integer == 1);
+        var (gmStrings, changedGmStart) = NativePvfFixture.AppendTableString(source, "//測試模式");
         var replacements = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
         {
+            ["stringtable.bin"] = gmStrings,
+            ["event/growthcapsule.evt"] = NativePvfFixture.ChangeAfter(source, "event/growthcapsule.evt", "[capsule id]", 1, 10013004),
+            [experienceBook] = NativePvfFixture.AppendNumericSetting(source, experienceBook, "[minimum level]", 2, 2,
+                NativePvfFixture.ChangeAfter(source, experienceBook, "[increase status type]", 2, 3500)),
+            [shadowMaze] = NativePvfFixture.ChangeAfter(source, shadowMaze, "[boss room entrance condition]", 5, 2,
+                NativePvfFixture.ChangeAfter(source, shadowMaze, "[boss room entrance condition]", 4, 2)),
+            [NativeGameMasterCommands.Resource] = NativePvfFixture.ChangeToken(source, NativeGameMasterCommands.Resource,
+                gmTokens[gmStartAt + 4], changedGmStart),
+            [purchaseRewardsPath] = NativePvfFixture.ChangeToken(source, purchaseRewardsPath, countTokens[countStart + 3], newCountValue),
+            [NativeCeraMileage.Resource] = "[default]\tpercent\n0\t1000\n[item]\tipg_no\tpercent\n"u8.ToArray(),
             [amplifyItem] = newAmplifier,
             [amplifyUpgrade] = NativePvfFixture.ChangeAfter(source, amplifyUpgrade, "[cost]", 73, 12345),
             [NativePvpGrades.Resource] = RevisedGradeThreshold(),
@@ -288,15 +591,17 @@ internal static class NativePvfRuntimeSelfTest
             [server] = script,
             [includeParent] = NativePvfFixture.ChangeAfter(source, includeParent, "[equipment type]", 2, 1),
             [includeChild] = NativePvfFixture.ChangeToken(source, includeChild, includedInteger, includedInteger.Raw + 1),
-            [gloveDrop] = NativePvfFixture.PrependIntegerTag(source, gloveDrop, "[creation rate]", 41),
+            [gloveDrop] = NativePvfFixture.AppendCopiedSection(source, gloveDrop, "[equipment type]",
+                [new(7, NativePvfFixture.StringIndex(source, "[shoulder]"), null), new(2, 0, null)],
+                NativePvfFixture.AppendNumericSetting(source, gloveDrop, "[creation rate]", 4, BitConverter.SingleToUInt32Bits(41.75f))),
             [accountCoat] = NativePvfFixture.ChangeAfter(source, accountCoat, "[maximum level]", 1, 50),
             [indexedItemQuest] = NativePvfFixture.ChangeAfter(source, indexedItemQuest, "[int data]", 1, 101040135),
             [clearRewards] = changedClearRewards,
             [repairTable] = NativePvfFixture.ChangeTokenType(source, repairTable, repairTokens[repairRate], 2, 1),
             [upgradeTable] = NativePvfFixture.ChangeTokenType(source, upgradeTable, upgradeTokens[firstUpgradeRate], 3, 2),
             [goldLimits] = changedGoldLimits,
-            ["etc/itemdropinfo_common.etc"] = NativePvfFixture.ChangeAfter(source,
-                "etc/itemdropinfo_common.etc", "[gold drop ref table]", 2, 39),
+            [commonGold] = NativePvfFixture.ChangeTokenType(source, commonGold, goldTokens[baseGoldAt],
+                4, BitConverter.SingleToUInt32Bits(39.75f)),
             [potion] = NativePvfFixture.ChangeAfter(source, potion, "[stack limit]", 1, 9),
             [dungeon] = NativePvfFixture.ChangeAfter(source, dungeon, "[basis level]", 1, 4),
             ["worldmap/Lorien.wdm"] = NativePvfFixture.ChangeAfter(source, "worldmap/Lorien.wdm", "[dungeon]", 1, 3),
@@ -306,6 +611,7 @@ internal static class NativePvfRuntimeSelfTest
             [activeSkill.Resource] = changedSkill,
             [keyIndexPath] = newKeyIndex,
             ["etc/ranksysteminfo.etc"] = NativePvfFixture.ChangeAfter(source, "etc/ranksysteminfo.etc", "[rank grade]", 1, 97),
+            ["etc/ultimatedungeonlist.etc"] = NativePvfFixture.ChangeAfter(source, "etc/ultimatedungeonlist.etc", "[apply ultimate]", 1, 1),
             [old.Resources.Templates[11].Town.Resource] = NativePvfFixture.ChangeAfter(source,
                 old.Resources.Templates[11].Town.Resource, "[exceptional character]", 3, 3),
             [old.Resources.Templates[11].Resource.ToLowerInvariant()] = NativePvfFixture.ChangeAfter(source,
@@ -359,14 +665,148 @@ internal static class NativePvfRuntimeSelfTest
             new Dictionary<string, int> { ["[usable period]"] = 3, ["[trade limit max]"] = 5 }, changedPotion);
         replacements[potion] = NativePvfFixture.AppendStringSections(source, potion,
             "[impossible contents]", [["charac cargo"]], replacements[potion]);
+        var hpTokens = source.Tokens(potion);
+        int teleportHpAt = NativePvfSections.FindUnique(hpTokens, potion, "[hp recovery]");
+        replacements[potion] = NativePvfFixture.AppendCopiedSection(source, potion, "[hp recovery]",
+            [hpTokens[teleportHpAt + 1], new(4, BitConverter.SingleToUInt32Bits(421.75f), null),
+                new(3, 640, null), hpTokens[teleportHpAt + 4]], replacements[potion]);
+        const string travelPotion = "stackable/professional/potion/ptn_instantmovement.stk";
+        byte[] travelData = NativePvfFixture.AppendNumericSetting(source, travelPotion, "[minimum level]", 3, 1);
+        travelData = NativePvfFixture.AppendCopiedSection(source, travelPotion, "[int data]", [new(3, 1, null)], travelData);
+        travelData = NativePvfFixture.AppendStringSections(source, travelPotion, "[action usable place]",
+            [["[village]"], ["[seria room]"]], travelData);
+        travelData = NativePvfFixture.AppendNumericSetting(source, travelPotion, "[cool time]", 4,
+            BitConverter.SingleToUInt32Bits(9075.75f), travelData);
+        travelData = NativePvfFixture.AppendCopiedSection(source, travelPotion, "[cooltime maintenance]",
+            [new(2, 0, null), new(2, 0, null), new(2, 0, null)], travelData);
+        replacements[travelPotion] = NativePvfFixture.AppendCopiedSection(source, travelPotion, "[cooltime maintenance]",
+            [new(2, 0, null), new(2, 0, null), new(4, BitConverter.SingleToUInt32Bits(1.75f), null)], travelData);
+        const string serverGate = "map/elvengard/(r)gate.map";
+        const string rainbowPath = NativeRainbowRewards.Resource;
+        var rainbowTokens = source.Tokens(rainbowPath);
+        var prizeTable = source.Read(rainbowPath);
+        for (int i = 0; i < rainbowTokens.Count; i++)
+        {
+            if (rainbowTokens[i] is not { Type: 5, Text: "[step]" }) continue;
+            int step = rainbowTokens[i + 1].ScanInt(rainbowPath);
+            if (step == 8)
+                prizeTable = NativePvfFixture.ChangeToken(source, rainbowPath, rainbowTokens[i + 3], 63229, prizeTable);
+            if (step != 1) continue;
+            for (int j = i + 2; rainbowTokens[j].Type != 5; j += 3)
+            {
+                prizeTable = NativePvfFixture.ChangeToken(source, rainbowPath, rainbowTokens[j + 1], 1055, prizeTable);
+                prizeTable = NativePvfFixture.ChangeToken(source, rainbowPath, rainbowTokens[j + 2], 2, prizeTable);
+            }
+        }
+        replacements[rainbowPath] = prizeTable;
+        const string lorienWorld = "worldmap/Lorien.wdm";
+        var worldTokens = source.Tokens(lorienWorld);
+        int worldDungeons = NativePvfSections.FindUnique(worldTokens, lorienWorld, "[dungeon]");
+        var worldData = NativePvfFixture.ChangeTokenType(source, lorienWorld, worldTokens[worldDungeons + 1],
+            4, BitConverter.SingleToUInt32Bits(3.75f), replacements[lorienWorld]);
+        worldData = NativePvfFixture.ChangeTokenType(source, lorienWorld, worldTokens[worldDungeons + 2], 3, 2603, worldData);
+        replacements[lorienWorld] = NativePvfFixture.AppendCopiedSection(source, lorienWorld, "[item condition]",
+            [new(3, 7913, null), new(4, BitConverter.SingleToUInt32Bits(15.5f), null), new(2, 1055, null)], worldData);
+        replacements[serverGate] = NativePvfFixture.ChangeAfter(source, serverGate, "[virtual movable area]", 1, 498);
         const string ordinaryDungeon = "dungeon/Act1/Lorien.dgn";
+        uint dungeonObjectTag = NativePvfFixture.EnsureString(source, replacements, "[dungeon object drop]");
+        replacements[ordinaryDungeon] = NativePvfFixture.AppendIntegerSection(replacements[ordinaryDungeon], dungeonObjectTag, 1055, 10001);
         string quest201 = old.Resources.Quests.Find(201)!.Resource;
+        const string cashItems = "etc/newcashshop.etc";
+        var cashTokens = source.Tokens(cashItems);
+        int styleRow = cashTokens.ToList().FindIndex(t => t.Type == 2 && t.Integer == 31200);
+        Check(styleRow >= 0 && cashTokens[styleRow + 1].Integer == 821, "locate the native skill style offer");
+        byte[] changedStyle = NativePvfFixture.ChangeToken(source, cashItems, cashTokens[styleRow + 3], 7);
+        int giftRules = NativePvfSections.FindUnique(cashTokens, cashItems, "[gift disallowance]");
+        var giftRestriction = cashTokens.Skip(giftRules + 1).TakeWhile(t => t.Type != 5).Single(t => t.Integer == 31200);
+        replacements[cashItems] = NativePvfFixture.ChangeToken(source, cashItems, giftRestriction, uint.MaxValue, changedStyle);
+        const uint coinOffer = 4010202;
+        replacements[cashItems] = NativePvfFixture.AppendCopiedSection(source, cashItems, "[avatar coin]",
+            [new(2, coinOffer, null), new(2, 8474, null), new(2, 3, null), new(2, 2, null), new(2, 0, null),
+             new(2, 0, null), new(7, NativePvfFixture.StringIndex(source, "[etc]"), null), new(2, 0, null), new(2, 0, null)],
+            replacements[cashItems]);
+        replacements[NativeCeraCatalog.AvatarRoulettePath] = NativePvfFixture.ChangeAfter(source, NativeCeraCatalog.AvatarRoulettePath,
+            "[avatar coin info]", 1, 8474);
         replacements[quest201] = NativePvfFixture.PrependIntegerList(source, quest201, "[clear reward item]",
             [1, -1, 8474, 2, 100, 0], source.Read(quest201));
         replacements[quest201] = NativePvfFixture.AppendCopiedSection(source, quest201, "[depend give item]",
             [new(3, 3080, null), new(4, BitConverter.SingleToUInt32Bits(3.75f), null)], replacements[quest201]);
+        uint lightQuestItems = NativePvfFixture.EnsureString(source, replacements, "[light enemy reward item]");
+        replacements[quest201] = NativePvfFixture.AppendIntegerSection(replacements[quest201], lightQuestItems,
+            1, 1, 1, 0, 3080, 2, 51, 3, 2, 2, 1, 0, 3080, 1, 101, -1);
+        const string questEconomy = "n_quest/questparameter.etc";
+        var rewardTableTokens = source.Tokens(questEconomy);
+        uint questKey = NativePvfFixture.EnsureString(source, replacements, "native_test_quest_tier");
+        uint weightKey = NativePvfFixture.EnsureString(source, replacements, "Reward");
+        replacements[quest201] = NativePvfFixture.AppendCopiedSection(source, quest201, "[difficulty]",
+            [new(9, 4, null), new(10, questKey, null)], replacements[quest201]);
+        replacements[quest201] = NativePvfFixture.AppendNumericSetting(source, quest201, "[mail time]", 2, 1, replacements[quest201]);
+        replacements[quest201] = NativePvfFixture.AppendCopiedSection(source, quest201, "[mail title]",
+            [new(9, 4, null), new(10, questKey, null)], replacements[quest201]);
+        replacements[quest201] = NativePvfFixture.AppendCopiedSection(source, quest201, "[mail contents]",
+            [new(7, weightKey, null)], replacements[quest201]);
+        replacements[quest201] = NativePvfFixture.AppendIntegerSection(replacements[quest201],
+            NativePvfFixture.StringIndex(source, "[mail enclose]"), 0, 37, 1055, 2);
+        NativePvfFixture.AppendIntegerSetting(source, replacements, quest201, "[PVP RANK]", 3);
+        string realmHunt = old.Resources.Quests.Find(711)!.Resource;
+        byte[] realmScript = NativePvfFixture.AppendIntegerSection(source.Read(realmHunt),
+            NativePvfFixture.EnsureString(source, replacements, "[light level]"), 44, 45);
+        realmScript = NativePvfFixture.AppendIntegerSection(realmScript,
+            NativePvfFixture.EnsureString(source, replacements, "[light exposed by npc]"), 0);
+        replacements[realmHunt] = NativePvfFixture.AppendIntegerSection(realmScript,
+            NativePvfFixture.EnsureString(source, replacements, "[light int data]"), 41, 2, 50080, 1, 4);
+        string rewardText = NativeCharacterInitialData.Index(source, "n_string.lst")[4];
+        replacements[rewardText] = [..replacements.GetValueOrDefault(rewardText) ?? source.Read(rewardText),
+            .."\r\n\tnative_test_quest_tier>r-quest\\nsecond line\r\n"u8];
+        byte[] rewardScript = replacements[questEconomy];
+        // Insert a second physical section before level 14 in both tables.
+        var cuts = new List<(int Offset, int Tag, uint Value)>();
+        foreach (var (tag, value) in new[] { ("[exp reward table]", 400u), ("[gold reward table]", 1000u) })
+        {
+            int tagAt = NativePvfSections.FindUnique(rewardTableTokens, questEconomy, tag);
+            cuts.Add((rewardTableTokens[tagAt + 15].SourceOffset, rewardTableTokens[tagAt].SourceOffset, value));
+        }
+        foreach (var cut in cuts.OrderByDescending(cut => cut.Offset))
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(rewardScript.AsSpan(cut.Offset + 1), cut.Value);
+            rewardScript = [..rewardScript[..cut.Offset], ..rewardScript[cut.Tag..(cut.Tag + 5)], ..rewardScript[cut.Offset..]];
+        }
+        rewardScript = NativePvfFixture.AppendCopiedSection(source, questEconomy, "[difficulty]",
+            [new(7, weightKey, null), new(4, BitConverter.SingleToUInt32Bits(125.75f), null),
+             new(7, weightKey, null), new(2, 15, null), new(5, NativePvfFixture.StringIndex(source, "[/difficulty]"), null)], rewardScript);
+        rewardScript = NativePvfFixture.AppendNumericSetting(source, questEconomy, "[green level penalty]", 2, 60, rewardScript);
+        replacements[questEconomy] = NativePvfFixture.AppendNumericSetting(source, questEconomy, "[grey level penalty]", 2, 10, rewardScript);
+        int wornWeapon = original.State.Items.Single(item => item.Location == "equipment" && item.Slot == 11).ItemId;
+        string weaponResource = NativeItemCatalog.For(source).Get(wornWeapon).Resource;
+        NativePvfFixture.AppendIntegerSetting(source, replacements, weaponResource, "[quest item drop rate bonus]", 100);
         string startMapResource = "map/" + NativeCharacterInitialData.Index(source, "map/map.lst")[61022];
+        const string lorienMap = "map/lorien/s2.map";
+        var fixtureMap = NativePvfFixture.AppendNumericSetting(source, lorienMap, "[champion]", 4,
+            BitConverter.SingleToUInt32Bits(2.75f));
+        fixtureMap = NativePvfFixture.AppendCopiedSection(source, lorienMap, "[fix champion]", [], fixtureMap);
+        var objectAction = new ScriptToken(7, NativePvfFixture.StringIndex(source, "[monster]"), "[monster]");
+        // Object zero has no actions, object one always spawns a level-seven goblin.
+        var boxRows = new List<ScriptToken>();
+        foreach (int n in new[] { 5, 100, 200, 0, 0, 5, 120, 220, 0, 1 }) boxRows.Add(new(2, (uint)n, null));
+        boxRows.Add(objectAction);
+        foreach (int n in new[] { 1, 7, 101, 100, 0 }) boxRows.Add(new(2, (uint)n, null));
+        fixtureMap = NativePvfFixture.AppendCopiedSection(source, lorienMap, "[special passive object]", boxRows, fixtureMap);
+        replacements[lorienMap] = NativePvfFixture.AppendCopiedSection(source, lorienMap, "[/special passive object]", [], fixtureMap);
+        var startAreas = source.Tokens(lorienMap);
+        int startRectangle = NativePvfSections.FindUnique(startAreas, lorienMap, "[dungeon start area]");
+        replacements[lorienMap] = NativePvfFixture.ChangeTokenType(source, lorienMap, startAreas[startRectangle + 3],
+            4, BitConverter.SingleToUInt32Bits(2.75f), replacements[lorienMap]);
+        replacements[lorienMap] = NativePvfFixture.AppendCopiedSection(source, lorienMap, "[dungeon]",
+            [new(4, BitConverter.SingleToUInt32Bits(1.75f), null), new(3, 130, null)], replacements[lorienMap]);
         NativePvfFixture.AppendIntegerSetting(source, replacements, server, "[max monster drop per map]", 1);
+        replacements[server] = NativePvfFixture.AppendNumericSetting(source, server, "[light server no]", 2,
+            ChannelCatalog.ActiveServerGroup, replacements[server]);
+        uint capTag = NativePvfFixture.EnsureString(source, replacements, "[max monster drop per map]");
+        uint exceptionTag = NativePvfFixture.EnsureString(source, replacements, "[max monster drop exception]");
+        replacements[server] = NativePvfFixture.AppendNumericSetting(replacements[server], capTag, 3, 1);
+        replacements[lorienMap] = NativePvfFixture.AppendNumericSetting(replacements[lorienMap], exceptionTag, 2, 3);
+        replacements[lorienMap] = NativePvfFixture.AppendNumericSetting(replacements[lorienMap], exceptionTag, 4,
+            BitConverter.SingleToUInt32Bits(2.75f));
         replacements[server] = NativePvfFixture.AppendNumericSetting(source, server,
             "[damaged equipment ratio]", 4, BitConverter.SingleToUInt32Bits(50.9f), replacements[server]);
         replacements[server] = NativePvfFixture.AppendNumericSetting(source, server, "[point per fatigue]", 2, 317,
@@ -401,12 +841,44 @@ internal static class NativePvfRuntimeSelfTest
                 replacements[server]);
         replacements[server] = NativePvfFixture.AppendCopiedSection(source, server, "[point per play time]",
             [new(2, 23, null), new(2, 4, null)], replacements[server]);
+        replacements[server] = NativePvfFixture.AppendCopiedSection(source, server, "[drop routin by party]",
+            [new(3, 257, null), new(4, BitConverter.SingleToUInt32Bits(7.75f), null)], replacements[server]);
+        replacements[server] = NativePvfFixture.AppendCopiedSection(source, server, "[drop bonusrate of monster kind]",
+            [new(2, 1, null), new(2, 2, null), new(2, 2, null), new(3, 8, null)], replacements[server]);
+        replacements[server] = NativePvfFixture.AppendNumericSetting(source, server, "[weekend bonus exp]", 2, 50, replacements[server]);
         script = replacements[server];
+        replacements[ordinaryDungeon] = NativePvfFixture.AppendIntegerSection(replacements.GetValueOrDefault(ordinaryDungeon)
+            ?? source.Read(ordinaryDungeon), NativePvfFixture.StringIndex(source, "[event monster]"), 80, 10000, 1, 15, 100, 3, 4);
         NativePvfFixture.AppendIntegerSetting(source, replacements, startMapResource, "[max monster count exception]", 2);
         replacements[ordinaryDungeon] = NativePvfFixture.PrependIntegerList(source, ordinaryDungeon, "[item]",
             [1004, 25, 1055, 75, 0, 50], replacements[ordinaryDungeon]);
         replacements[ordinaryDungeon] = NativePvfFixture.PrependIntegerList(source, ordinaryDungeon, "[required item]",
             [-1, 0, 0], replacements[ordinaryDungeon]);
+        replacements[ordinaryDungeon] = NativePvfFixture.AppendIntegerSection(replacements[ordinaryDungeon],
+            NativePvfFixture.EnsureString(source, replacements, "[dungeon drop]"), 1004, 10001);
+        const string goblinResource = "monster/Goblin/Goblin.mob";
+        const string independentResource = "etc/independent_drop.etc";
+        var independentTokens = source.Tokens(independentResource);
+        int goblinRow = Enumerable.Range(0, independentTokens.Count - 16).Single(i =>
+            independentTokens[i] is { Type: 2, Raw: 0 } && independentTokens[i + 1] is { Type: 2, Raw: 1 }
+            && independentTokens[i + 2] is { Type: 2, Raw: 3015 } && independentTokens[i + 3] is { Type: 2, Raw: 10000 });
+        var independentBytes = NativePvfFixture.ChangeTokenType(source, independentResource, independentTokens[goblinRow], 3, 0);
+        independentBytes = NativePvfFixture.ChangeTokenType(source, independentResource, independentTokens[goblinRow + 3], 3, 1000001, independentBytes);
+        independentBytes = NativePvfFixture.ChangeToken(source, independentResource, independentTokens[goblinRow + 8], 3, independentBytes);
+        replacements[independentResource] = NativePvfFixture.ChangeToken(source, independentResource, independentTokens[goblinRow + 12], 2, independentBytes);
+        replacements[goblinResource] = NativePvfFixture.PrependMonsterSpecificRate(source, goblinResource, 1, [(1047, 2)]);
+        replacements[goblinResource] = NativePvfFixture.AppendCopiedSection(source, goblinResource, "[catch item]",
+            [new(3, 1000, null), new(4, BitConverter.SingleToUInt32Bits(2.75f), null), new(3, 101, null),
+             new(5, NativePvfFixture.StringIndex(source, "[/catch item]"), "[/catch item]")], replacements[goblinResource]);
+        const string warWorldResource = "etc/worlddropwararea.etc";
+        replacements[warWorldResource] = NativePvfFixture.AppendCopiedSection(source, warWorldResource, "[world drop]",
+            [new(3, 1, null), new(2, 0, null), new(2, 1055, null),
+             new(4, BitConverter.SingleToUInt32Bits(200000.75f), null), new(2, uint.MaxValue, null)], source.Read(warWorldResource));
+        ScriptToken ClearTag(string name) => new(5, NativePvfFixture.StringIndex(source, name), name);
+        replacements[ordinaryDungeon] = NativePvfFixture.AppendCopiedSection(source, ordinaryDungeon, "[clear condition]",
+            [ClearTag("[clear map]"), new(3, 3, null), new(2, 17, null),
+             ClearTag("[destroy object]"), new(2, 5, null), new(4, BitConverter.SingleToUInt32Bits(2.75f), null),
+             ClearTag("[/clear condition]")], replacements[ordinaryDungeon]);
         int noFatigueAt = source.Tokens(dungeon).Select((token, at) => (token, at)).Single(pair => pair.token.Text == "[no fatigue]").at;
         byte[] dgnBytes = replacements[dungeon];
         replacements[dungeon] = dgnBytes.Take(2 + 5 * noFatigueAt).Concat(dgnBytes.Skip(2 + 5 * (noFatigueAt + 1))).ToArray();
@@ -421,8 +893,28 @@ internal static class NativePvfRuntimeSelfTest
         NativePvfFixture.AppendIntegerSetting(source, replacements, dungeon, "[move map even enemy]", 1);
         int bonusAt = source.Tokens("etc/ranksysteminfo.etc").Select((token, at) => (token, at))
             .First(pair => pair.token.Type == 5 && pair.token.Text == "[dungeon clear time reduction bonus]").at;
+        const string rankScript = "etc/ranksysteminfo.etc";
+        var rankTokens = source.Tokens(rankScript);
+        int hardThreshold = NativePvfSections.FindUnique(rankTokens, rankScript, "[rank grade]") + 3;
+        replacements[rankScript] = NativePvfFixture.ChangeTokenType(source, rankScript, rankTokens[hardThreshold],
+            4, BitConverter.SingleToUInt32Bits(81.75f), replacements[rankScript]);
         BinaryPrimitives.WriteUInt32LittleEndian(replacements["etc/ranksysteminfo.etc"].AsSpan(3 + 5 * (bonusAt + 4)), 4);
+        replacements[rankScript] = NativePvfFixture.AppendCopiedSection(source, rankScript, "[rank grade]",
+            [new(3, 65536 + 97, null)], replacements[rankScript]);
+        replacements[rankScript] = NativePvfFixture.AppendCopiedSection(source, rankScript, "[dungeon clear time reduction bonus]",
+            [new(2, 40000, null), new(2, 7, null)], replacements[rankScript]);
+        int extraRankDungeon = old.Resources.Dungeons.Index.Keys.First(id => old.Resources.Ranks.AverageColumns(id, 1).Count == 0);
+        replacements[rankScript] = NativePvfFixture.AppendCopiedSection(source, rankScript, "[dungeon clear time average]",
+            [new(2, (uint)extraRankDungeon, null), new(2, 1, null), new(2, 90000, null),
+                new(2, 91000, null), new(2, 92000, null), new(2, 93000, null), new(2, 94000, null)], replacements[rankScript]);
         var targetQuest = old.Resources.Quests.Find(7744)!;
+        string rideQuest = old.Resources.Quests.Find(5486)!.Resource;
+        replacements[rideQuest] = NativePvfFixture.ChangeAfter(source, rideQuest, "[exposed by npc]", 1, 1);
+        foreach (var (id, targetSlot) in new[] { (649, 22u), (650, 21u) })
+        {
+            string resource = old.Resources.Quests.Find(id)!.Resource;
+            replacements[resource] = NativePvfFixture.ChangeAfter(source, resource, "[reward int data]", 1, targetSlot);
+        }
         var adventure = old.Resources.Quests.Find(102)!;
         var opening = old.Resources.Quests.Find(4634)!;
         replacements[opening.Resource] = NativePvfFixture.AppendCopiedSection(source, opening.Resource, "[level]",
@@ -459,12 +951,135 @@ internal static class NativePvfRuntimeSelfTest
             Check(changeSourceAfterParse == null && changed.Resources.Generation == 2
                 && runtime.ParseAttemptCount == parsesBeforeReplacement + 1,
                 "a byte-identical source replacement after parsing still publishes the candidate once");
+            using (var commandText = new PacketWriter())
+            {
+                commandText.Dstr(Encoding.UTF8.GetBytes("//測試模式"));
+                string parsed = GameMasterPackets.ReadDebugCommand(commandText.ToArray());
+                Check(changed.Resources.GameMasterCommands.StartMode == parsed && old.Resources.GameMasterCommands.StartMode != parsed
+                    && changed.Resources.GameMasterCommands.KillRoom == old.Resources.GameMasterCommands.KillRoom,
+                    "the debug command writer's Unicode text matches the updated PVF command only in the new generation");
+            }
             long readsAfterReplacement = runtime.ContentHashReadCount;
             using (var same = runtime.Acquire())
                 Check(ReferenceEquals(same.Resources, changed.Resources)
                     && runtime.ContentHashReadCount == readsAfterReplacement + (runtime.UsesLocalFileIdentityCache ? 0 : 1),
                     "the published snapshot uses the final stable source identity");
             VerifyAmplificationUpdate(old.Resources, changed.Resources, directory);
+            VerifyTeleportUpdate(old.Resources, changed.Resources, directory);
+            VerifyUnlimitedFatigue(old.Resources, changed.Resources, directory);
+            VerifyStatusExperience(old.Resources, changed.Resources, directory);
+            TutorialScene SealScene(NativePvfResources generation)
+            {
+                var dungeon = generation.Dungeons.Get(37);
+                var layout = dungeon.Mazes[0];
+                return NativeDungeonSceneLoader.Load(generation.Archive, 0, dungeon, layout, layout.Starts[0], layout.Bosses[0]);
+            }
+            var oldSeal = SealScene(old.Resources);
+            var newSeal = SealScene(changed.Resources);
+            Check(oldSeal.BossRoomHunts.Single() == new NativeBossRoomHunt(50097, 1, 1)
+                && newSeal.BossRoomHunts.Single() == new NativeBossRoomHunt(50097, 2, 2)
+                && oldSeal.BossHuntPlacements.Values.Sum(list => list.Count) == 1
+                && newSeal.BossHuntPlacements.Values.Sum(list => list.Count) == 2,
+                "changed dungeon seal placement and boss admission both come from the bound PVF");
+            Check(!old.Resources.LightServerGroups.Contains(ChannelCatalog.ActiveServerGroup)
+                && changed.Resources.LightServerGroups.SetEquals(old.Resources.LightServerGroups.Append(ChannelCatalog.ActiveServerGroup)),
+                "repeated light server sections extend the changed snapshot's realm exemptions");
+            TutorialRun OpenLorien(NativePvfResources resources)
+            {
+                var definition = resources.Dungeons.Get(1);
+                var maze = definition.Mazes[0];
+                var start = maze.Starts.First(cell => resources.Maps.StartMaps(1, maze.Grids[cell]).Contains(3));
+                var scene = NativeDungeonSceneLoader.Load(resources.Archive, 0, definition, maze, start, maze.Bosses[0], resources.Maps);
+                return new TutorialRun(scene, 2000, monsterDrops: NativeTutorialMonsterDropGenerator.For(resources.Archive),
+                    startMapForTest: 3);
+            }
+            var oldLorien = OpenLorien(old.Resources);
+            var newLorien = OpenLorien(changed.Resources);
+            int entryGrid = newLorien.Scene.GridTypes[(newLorien.Scene.StartX, newLorien.Scene.StartY)];
+            Check(!old.Resources.Maps.StartMaps(130, entryGrid).Contains(3)
+                && changed.Resources.Maps.StartMaps(130, entryGrid).Contains(3)
+                && changed.Resources.Maps.StartMaps(1, entryGrid).Contains(3),
+                "a float start rectangle and mixed numeric dungeon IDs publish the updated map membership");
+            var objectRoom = newLorien.Scene.SpecialPassiveItemDrops.First(pair => pair.Value.Length > 0);
+            var objectGenerator = NativeTutorialMonsterDropGenerator.For(changed.Resources.Archive);
+            var objectRewards = objectGenerator.GenerateObjectDrops(newLorien.Scene, objectRoom.Key);
+            Check(old.Resources.Dungeons.Get(1).ObjectDropItems.Count == 0
+                && changed.Resources.Dungeons.Get(1).ObjectDropItems.Single() == new NativeDungeonItemRate(1055, 10001)
+                && objectRewards.Count(row => row.Item.ItemId == 1055) >= objectRoom.Value.Length,
+                "published DGN object drops grant the configured material for each real map action");
+            var eventDefinition = changed.Resources.Dungeons.Get(1);
+            var eventCells = NativeSoloDungeon.AssignEventMonsters(eventDefinition, eventDefinition.Mazes[0], new NativeLibcRandom(19));
+            var activeEvent = newLorien.Scene with { EventMonsters = eventCells, EventMonsterPositions = new Dictionary<int, int> { [3] = 2 } };
+            var eventRoom = new TutorialRun(activeEvent, 2000, monsterDrops: NativeTutorialMonsterDropGenerator.For(changed.Resources.Archive),
+                startMapForTest: 3).Current;
+            var eventActors = eventRoom.Monsters.Where(pair => pair.Value.SpawnOrder >= 10000).ToArray();
+            Check(old.Resources.Dungeons.Get(1).EventMonsters.Count == 0 && eventCells.Count == eventDefinition.Mazes[0].Grids.Count(g => g.Value != 0)
+                && eventActors.Length == newLorien.Current.Monsters.Count
+                && eventActors.Select(pair => pair.Value.SpawnOrder).SequenceEqual(Enumerable.Range(0, eventActors.Length).Select(i => 10000 + i % 2))
+                && eventActors.All(pair => pair.Value is { SpecificDropCount: 4, RandomDropCount: 3, Kind: 0 }
+                    && !eventRoom.DropLimitExcluded.Contains(pair.Key)) && eventRoom.DropLimitExcluded.Count == newLorien.Current.DropLimitExcluded.Count,
+                "changed event rows fill distinct maze cells, use physical positions cyclically and preserve ordinary drop-limit places");
+            Check(newLorien.Current.Monsters.Values.Count(m => m.Kind == 1 && m.SpecialObjectIndex == null) == 2
+                && newLorien.Current.Monsters.Values.Single(m => m.SpecialObjectIndex.HasValue) is { Level: 7, SpecialObjectIndex: 1 }
+                && newLorien.Current.EnemiesRemaining == 4 && oldLorien.Current.Monsters.Count == 4
+                && oldLorien.Current.Monsters.Values.All(m => m.Kind == 0 && m.SpecialObjectIndex == null),
+                "PVF map champion count and object spawns affect new rooms while the old archive keeps its roster");
+            Check(oldLorien.Current.DropLimitExcluded.Count == 0
+                && newLorien.Current.Monsters.Count - newLorien.Current.DropLimitExcluded.Count == 2
+                && newLorien.Scene.KillRules.DropLimitForMap(3) == 2 && newLorien.Scene.KillRules.MaximumForMap(3) == 1,
+                "a map drop exception changes its spawn selection independently of the kill-credit limit and the old run");
+            foreach (var (uid, actor) in newLorien.Current.Monsters)
+            {
+                var death = new TutorialDieMonsterRequest(uid, 0, 0, 0, 0, 0, 0, 0);
+                var drops = newLorien.GenerateMonsterDrops(death, actor, 1, 0, 0);
+                Check(drops.Any(item => item.ItemId == 1004 && item.Count == 1)
+                    && (!newLorien.Current.DropLimitExcluded.Contains(uid) || drops.Count == 1)
+                    && newLorien.GenerateMonsterDrops(death with { SuppressRewards = 1 }, actor, 1, 0, 0).Count == 0,
+                    "both selected and excluded room UIDs use the dungeon table, and a suppressed death produces no drops");
+            }
+            var changedGenerator = NativeTutorialMonsterDropGenerator.CreateForTest(changed.Resources.Archive, 5489);
+            var fixtureGoblin = oldLorien.Current.Monsters.Values.First(actor => actor.Id == 1) with
+                { Level = 1, Kind = 0, SpecificDropCount = 1, RandomDropCount = 0 };
+            var sourcedDrops = changedGenerator.Generate(newLorien.Scene, 3, fixtureGoblin, 0);
+            Check(NativeMonsterDropRules.For(changed.Resources.Archive, changed.Resources.ClearRewards).DropRoutineByParty.SequenceEqual(new byte[] { 1, 7, 0, 3 })
+                && NativeMonsterDropRules.For(old.Resources.Archive, old.Resources.ClearRewards).DropRoutineByParty.SequenceEqual(new byte[] { 1, 2, 2, 3 }),
+                "the repeated short world-drop party setting overwrites converted bytes, zeros the missing field, and retains its prior tail");
+            Check(sourcedDrops.Select(item => item.ItemId).SequenceEqual(new[] { 3015, 3015, 1047, 1004, 1055 })
+                && NativeIndependentDropCatalog.For(old.Resources.Archive).ForBaseMonster(1).Single().DifficultyRates[0] == 10000
+                && NativeMonsterDropRules.For(old.Resources.Archive, old.Resources.ClearRewards).WorldWarArea.At(1).TotalWeight == 0
+                && !NativeMonsterDropScriptCatalog.For(old.Resources.Archive).Get(1).UsesSpecificRateItems,
+                "a changed goblin produces its specific item, dungeon item and world item in native order while the bound old tables retain their original rows");
+            var catchGenerator = NativeTutorialMonsterDropGenerator.CreateForTest(changed.Resources.Archive, 5489);
+            var captured = catchGenerator.Generate(newLorien.Scene, 3, fixtureGoblin, 0, markCompleted: true);
+            Check(captured.Select(item => item.ItemId).SequenceEqual(new[] { 3015, 3015, 1000, 1000, 1047, 1004, 1055 })
+                && captured[2].Count == 1 && captured[3].Count == 1,
+                "a completed capture creates the configured number of separate drops before the ordinary specific, dungeon and world items");
+            foreach (var candidate in new[] { oldLorien, newLorien })
+            {
+                Check(candidate.FinishLoading(), "load the map before accepting clear events");
+                foreach (var (uid, targetMonster) in candidate.Current.Monsters.ToArray())
+                    if (targetMonster.Team == 100 && !targetMonster.SpecialObjectIndex.HasValue)
+                        Check(candidate.TryKill(new(uid, 0, 0, 0, 0, 0, 0, 0), out _), "ordinary kills count toward clearing the map");
+                Check(!candidate.TryComplete() && !candidate.TryDestroyObject(ushort.MaxValue, 11)
+                    && candidate.TryDestroyObject(5, 12) && !candidate.TryDestroyObject(5, 12)
+                    && !candidate.TryComplete() && candidate.TryDestroyObject(5, 13),
+                    "only current-map passive objects and separate accepted reports advance the destruction count");
+            }
+            Check(newLorien.Scene.ClearConditions.SequenceEqual(new NativeDungeonClearCondition[]
+                { new("[clear map]", 3, 1), new("[destroy object]", 5, 2) })
+                && newLorien.TryComplete() && newLorien.CanReportResult && !newLorien.TryComplete()
+                && !newLorien.TryDestroyObject(5, 14) && !newLorien.TryKill(
+                    new(newLorien.Current.Monsters.Keys.Single(), 0, 0, 0, 0, 0, 0, 0), out _)
+                && !oldLorien.TryComplete() && !oldLorien.CanReportResult,
+                "new PVF clear conditions finish outside the boss room exactly once while the original run continues");
+            var oldShop = NativeCeraCatalog.For(old.Resources.Archive);
+            var newShop = NativeCeraCatalog.For(changed.Resources.Archive);
+            Check(oldShop.PurchaseRewards[countOffer][0].Value == oldCountValue
+                && newShop.PurchaseRewards[countOffer][0].Value == newCountValue,
+                "active and retained PVF leases use their respective purchase-count rewards");
+            var paid = oldShop.Goods.Values.First(g => g.Group != 11 && g.Cera > 0 && oldShop.EarnedMileage(g) < g.Cera);
+            Check(newShop.EarnedMileage(newShop.Goods[paid.GoodsNo]) == paid.Cera
+                && oldShop.EarnedMileage(paid) < paid.Cera, "each PVF lease uses its own published mileage table");
             foreach (var (job, template) in changed.Resources.Templates)
             {
                 for (int first = 0; first <= 5; first++)
@@ -503,6 +1118,72 @@ internal static class NativePvfRuntimeSelfTest
                     original.Character.Level) == beforeRepair,
                 "published repair tables apply the new integer rates while the pinned generation retains its original price");
             var isolatedQuestOwner = original with { State = original.State with { ActiveQuests = [new(0, 201, 1)] } };
+            var sender = store.Login("gift-style-wire", 20, 1);
+            Check(store.Create(sender, "StyleSender"u8.ToArray(), old.Resources.Templates[0]) == 0, "create an isolated style sender");
+            var senderRole = store.Characters(sender.Id).Single();
+            var senderInput = store.LoadCharacter(sender.Id, senderRole.Id, old.Resources.Templates[0], old.Resources.Archive);
+            using (var giftDb = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+            {
+                giftDb.Open(); using var cmd = giftDb.CreateCommand();
+                cmd.CommandText = "UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                cmd.Parameters.AddWithValue("$id", senderRole.Id);
+                cmd.Parameters.AddWithValue("$doc", System.Text.Json.JsonSerializer.Serialize(senderInput.State with { Money = 100 }));
+                cmd.ExecuteNonQuery();
+            }
+            var gift = new NativeCeraBuyRequest(0, 1, character.Name, [new(0, 0, 31200, [], [])]);
+            var refused = store.BuyCeraItems(sender.Id, senderRole.Id, old.Resources.Templates[0], old.Resources.Archive, gift, "old-style-gift");
+            var sent = store.BuyCeraItems(sender.Id, senderRole.Id, changed.Resources.Templates[0], changed.Resources.Archive, gift, "new-style-gift");
+            long giftNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var parcel = store.MailPage(account.Id, character.Id, giftNow, new(), false).Rows.Single(row => row.Item?.ItemId == 821);
+            var received = store.ClaimMail(account.Id, character.Id, changed.Resources.Templates[11], changed.Resources.Archive, (uint)parcel.Id, giftNow);
+            Check(refused.Lines.Single().Error == 8 && sent.Lines.Single().Error == 0 && !sent.Lines.Single().UnlockedSkillStyle
+                && sent.Loaded.State.Money == 93 && sent.Loaded.State.SkillTreeIndex == -1
+                && received.SkillStyleActivated && received.Loaded.State.SkillTreeIndex == 0
+                && !received.Loaded.State.Items.Any(item => item.ItemId == 821)
+                && store.ClaimMail(account.Id, character.Id, changed.Resources.Templates[11], changed.Resources.Archive, (uint)parcel.Id, giftNow).Error == 21,
+                "replacing the gift restriction and price enables one purchased parcel and activates only the recipient's style");
+            var coinShop = NativeCeraCatalog.For(changed.Resources.Archive);
+            Check(NativeCeraCatalog.For(old.Resources.Archive).AvatarCoinItem == 202 && coinShop.AvatarCoinItem == 8474
+                && coinShop.Goods[coinOffer].Count == 3, "the changed roulette item and its cash goods belong to the active PVF");
+            var coinCart = new NativeCeraBuyRequest(0, 0, [], [new(0, 0, coinOffer, [], [])]);
+            var purchase = store.BuyCeraItems(sender.Id, senderRole.Id, changed.Resources.Templates[0], changed.Resources.Archive,
+                coinCart, "avatar-coins");
+            Check(purchase.AvatarCoins == 3 && purchase.Lines.Single().Error == 0 && purchase.Loaded.State.Money == 91
+                && purchase.Changed.Length == 0 && store.BuyCeraItems(sender.Id, senderRole.Id, changed.Resources.Templates[0],
+                    changed.Resources.Archive, coinCart, "avatar-coins").Replayed && store.AvatarCoins(sender.Id) == 3,
+                "three account avatar coins are purchased once and bypass character storage");
+            var mailedCoins = store.BuyCeraItems(sender.Id, senderRole.Id, changed.Resources.Templates[0], changed.Resources.Archive,
+                coinCart with { Gift = 1, Receiver = character.Name }, "avatar-coins-gift");
+            var coinParcel = store.MailPage(account.Id, character.Id, giftNow + 10, new(), false).Rows.Single(row => row.Item?.ItemId == 8474);
+            var claim = store.ClaimMail(account.Id, character.Id, changed.Resources.Templates[11], changed.Resources.Archive,
+                (uint)coinParcel.Id, giftNow + 10);
+            Check(mailedCoins.Lines.Single().Error == 0 && mailedCoins.AvatarCoins == null && claim.AvatarCoins == 3 && claim.Slots.Count == 0
+                && store.ClaimMail(account.Id, character.Id, changed.Resources.Templates[11], changed.Resources.Archive,
+                    (uint)coinParcel.Id, giftNow + 10).Error == 21 && new LocalStore(Path.Combine(directory, "native85.db")).AvatarCoins(account.Id) == 3,
+                "a purchased gift credits only the recipient account on a committed claim and retains its balance on reconnect");
+            var materialOwner = isolatedQuestOwner with { State = isolatedQuestOwner.State with
+                { Items = isolatedQuestOwner.State.Items.Where(item => item.ItemId != 3080).ToArray() } };
+            var questMob = new TutorialMonster(1, 1, 0, 100, 0);
+            var materialFactory = new NativeItemFactory(17, 1);
+            var legacyMaterial = NativeQuestMonsterRewards.Apply(materialOwner, old.Resources, oldLorien.Scene, questMob, materialFactory);
+            var freshMaterial = NativeQuestMonsterRewards.Apply(materialOwner, changed.Resources, newLorien.Scene, questMob, materialFactory);
+            var secondMaterial = NativeQuestMonsterRewards.Apply(materialOwner with { State = freshMaterial.State },
+                changed.Resources, newLorien.Scene, questMob, materialFactory);
+            Check(legacyMaterial.Updates.Count == 0 && freshMaterial.Updates.Single() is { ItemId: 3080, Count: 2 }
+                && secondMaterial.Updates.Single() is { ItemId: 3080, Count: 3, Slot: >= 177 },
+                "a new quest and weapon PVF changes actual kill rewards while the old run keeps its original table");
+            var unchanged = NativeQuestMonsterRewards.Apply(materialOwner with { State = secondMaterial.State },
+                changed.Resources, newLorien.Scene, questMob, materialFactory);
+            Check(unchanged.Updates.Count == 0 && NativeQuestMonsterRewards.Apply(materialOwner, changed.Resources,
+                newLorien.Scene, questMob with { Id = 2 }, materialFactory).Updates.Count == 0,
+                "the capped entry and a mismatched enemy type cannot grant an extra quest material");
+            var large = freshMaterial.Updates.Single() with { Count = freshMaterial.Updates.Single().StackLimit };
+            var cappedState = materialOwner.State with { Items = [..materialOwner.State.Items, large] };
+            var overStack = NativeQuestMonsterRewards.Apply(materialOwner with { State = cappedState }, changed.Resources,
+                newLorien.Scene, questMob with { Id = 2, Kind = 5 }, materialFactory);
+            Check(overStack.Updates.Single().Count == large.Count + 1 && overStack.Updates.Single().Slot == large.Slot,
+                "the uncapped APC reward updates the existing quest slot directly even at the ordinary insertion limit");
             var beforeQuestClear = NativeQuestClearRewards.Generate(isolatedQuestOwner, 1, 0, old.Resources.Archive, new(17, 1));
             var afterQuestClear = NativeQuestClearRewards.Generate(isolatedQuestOwner, 1, 0, changed.Resources.Archive, new(17, 1));
             Check(beforeQuestClear.Items.Length == 0 && afterQuestClear.Items.Single().Item is { ItemId: 8474, Count: 2 }
@@ -532,6 +1213,16 @@ internal static class NativePvfRuntimeSelfTest
                 && old.Resources.Tutorial.KillRules.MaximumOrdinaryDropsPerMap != 1,
                 "actual room kills retain old-generation limits and consume the new map-specific override without issuing an inventory reward");
             var expContext = new NativeClearExpContext(10, 1, 1, 1, 1, 0, false);
+            var bossForExp = new TutorialMonster(1, 1, 3, 100, 0);
+            NativeHuntingExperience Hunt(NativePvfResources resources, TutorialMonster mob, bool weekend)
+            {
+                var definition = resources.Dungeons.Get(1);
+                return resources.Economy.SoloMonsterExperience(definition, 0, mob, definition.BasisLevel, syntheticExperience, weekend);
+            }
+            Check(Hunt(old.Resources, bossForExp, true) == new NativeHuntingExperience(288, 0, 48)
+                && Hunt(changed.Resources, bossForExp, true) == new NativeHuntingExperience(720, 0, 240)
+                && Hunt(old.Resources, bossForExp with { Id = 50000 }, false).Total == 720,
+                "boss and named monster kill XP use the bound kind rates, actual reward reference and enabled weekend percentage");
             Check(old.Resources.Economy.BaseClearExperience(old.Resources.Dungeons.Get(1), syntheticExperience, expContext) == 1020
                 && changed.Resources.Economy.BaseClearExperience(changed.Resources.Dungeons.Get(1), syntheticExperience, expContext) == 1500
                 && old.Resources.Economy.RankBonus(4) == 0.2f && changed.Resources.Economy.RankBonus(4) == 0.4f,
@@ -626,6 +1317,8 @@ internal static class NativePvfRuntimeSelfTest
                 return selection;
             }
             Check(changed.Resources.ClearRewards.PcRoomCardBlankItems.Count == 0
+                && changed.Resources.ClearRewards.GoldCardBlankItems.Select(row => row.AddInfo).SequenceEqual(new[] { 0, 3, 7 })
+                && changed.Resources.ClearRewards.GoldCardBlankDrawWeight == 1
                 && changed.Resources.Dungeons.Get(1).RequiredItem == null
                 && old.Resources.ClearRewards.GoldCardCreateRate > 0 && GoldCard(false, false) == null
                 && GoldCard(true, false)?.ItemId == newGenerated!.ItemId
@@ -654,6 +1347,12 @@ internal static class NativePvfRuntimeSelfTest
                 "an edited include changes new-generation expansion while old cached children and parent tail values remain isolated");
             var updatedDropPool = changed.Resources.ItemDrops.ClearPool(2, 1, 20);
             int gloveRow = updatedDropPool.Rows.Select((row, at) => (row, at)).Single(pair => pair.row.Item.Id == 30201).at;
+            var oldGlove = NativeItemCatalog.For(old.Resources.Archive).Get(30201);
+            var newGlove = NativeItemCatalog.For(changed.Resources.Archive).Get(30201);
+            Check(oldGlove.EquipmentSlot == 11 && newGlove.EquipmentSlot == 14
+                && updatedDropPool.Rows[gloveRow].Item.Type == "[shoulder]"
+                && old.Resources.ItemDrops.Definitions[30201].Type == "[weapon]",
+                "ordinary equipment and reward generation read the final root type from their own PVF generation");
             uint preceding = gloveRow == 0 ? 0 : updatedDropPool.Rows[gloveRow - 1].CumulativeWeight;
             Check(updatedDropPool.TotalWeight == oldDropPool.TotalWeight + 41
                 && updatedDropPool.Rows.Count == oldDropPool.Rows.Count + 1
@@ -667,11 +1366,17 @@ internal static class NativePvfRuntimeSelfTest
                 "an explicit PVF maximum-level edit overrides the EXE default and governs equipment without changing the retained reader");
             Check(old.Resources.WorldMaps.Maps[1].HasDungeon(1) && !old.Resources.WorldMaps.Maps[1].HasDungeon(3)
                 && !changed.Resources.WorldMaps.Maps[1].HasDungeon(1) && changed.Resources.WorldMaps.Maps[1].HasDungeon(3)
+                && changed.Resources.WorldMaps.Maps[1].Dungeons[0] == new NativeWorldMapDungeon(3, 2603, false)
+                && changed.Resources.WorldMaps.Maps[1].ItemConditions.SequenceEqual(old.Resources.WorldMaps.Maps[1].ItemConditions.Concat(new[] { 7913, 1055 }))
                 && old.Resources.Dungeons.Get(1).MinimumRequiredLevel == 1 && changed.Resources.Dungeons.Get(1).MinimumRequiredLevel == 4,
                 "real world-map membership and dungeon admission edits refresh together without overwriting a retained generation");
             Check(old.Resources.ClearRewards.GoldCardCommission(1) == 100 && changed.Resources.ClearRewards.GoldCardCommission(1) == 77
+                && old.Resources.ClearRewards.GoldCardCommission(5) == 580 && changed.Resources.ClearRewards.GoldCardCommission(5) == 44
+                && Enumerable.Range(0, dropCount).All(i => changed.Resources.ClearRewards.DropProbabilities["pcroom bonus"][i].Probability == 2567)
                 && old.Resources.ClearRewards.DropProbabilities["default"][0].Probability == 9000
-                && changed.Resources.ClearRewards.DropProbabilities["default"][0].Probability == 3333,
+                && changed.Resources.ClearRewards.DropProbabilities["default"][0].Probability == 3333
+                && changed.Resources.ClearRewards.DropProbabilities["default"].Length == dropCount
+                && changed.Resources.ClearRewards.DropProbabilities["default"][^1] == new NativeClearDropProbability(0, 0, 0),
                 "card costs and level-specific reward probabilities follow real archive edits without resetting the selected generation");
             Check(changed.Resources.Tutorial.Maps[(1, 0)].SequenceEqual(new[] { 61022, 61023 }),
                 "PVF map specifications retain every candidate instead of assuming three-integer rows");
@@ -760,9 +1465,29 @@ internal static class NativePvfRuntimeSelfTest
             Check(old.Resources.Ranks.GradeScore(98) == 90 && changed.Resources.Ranks.GradeScore(98) == 97
                 && old.Resources.Ranks.TimeBonus(139000, 124000) == 0 && changed.Resources.Ranks.TimeBonus(139000, 124000) == 4,
                 "rank thresholds and time bonuses reload from real PVF edits while selected old-generation rules remain intact");
+            Check(changed.Resources.Ranks.AverageTime(extraRankDungeon, 1, 3) == 93000
+                && old.Resources.Ranks.AverageTime(extraRankDungeon, 1, 3) == 0
+                && changed.Resources.Ranks.TimeBonus(93000, 53000) == 7 && old.Resources.Ranks.TimeBonus(93000, 53000) == 0
+                && changed.Resources.Ranks.Grades[1] == old.Resources.Ranks.Grades[1],
+                "later rank sections append distinct dungeon rows and time bonuses, and overwrite only the supplied grade prefix");
+            var hard = new NativeDungeonResult(51, 1, 0, 80, 0, 80, false);
+            var ultimate = hard with { Difficulty = 2, GradeScore = 99 };
+            Check(old.Resources.Ranks.UnlockedDifficulty(hard, false) == 2
+                && changed.Resources.Ranks.UnlockedDifficulty(hard, false) == 0
+                && changed.Resources.Ranks.UnlockedDifficulty(hard with { GradeScore = 81 }, false) == 2
+                && old.Resources.Ranks.UnlockedDifficulty(ultimate, true) == 3
+                && old.Resources.Ranks.UnlockedDifficulty(ultimate, false) == 0
+                && changed.Resources.Ranks.UnlockedDifficulty(ultimate, true) == 0
+                && changed.Resources.Ranks.UnlockedDifficulty(ultimate with { DungeonId = 1, GradeScore = 97 }, true) == 3,
+                "difficulty permissions follow the bound grade thresholds, eligible member and ultimate dungeon list");
             Check(old.Resources.Fatigue.WeekendBonus != 47 && changed.Resources.Fatigue.WeekendBonus == 47
                 && changed.Resources.Fatigue.Maximum(100, true) == 203 && changed.Resources.Fatigue.Maximum(100, false) == 156,
                 "the active PVF changes the cap only while event 87 is active");
+            Check(old.Resources.Fatigue.BurningBonus(120) == 75 && old.Resources.Fatigue.BurningBonus(121) == 100
+                && changed.Resources.Fatigue.BurningBonus(121) == 37 && changed.Resources.Fatigue.BurningBonus(210) == 37
+                && changed.Resources.Fatigue.BurningBonus(390) == 0 && old.Resources.Fatigue.BurningRefill(121, 1) == 44
+                && changed.Resources.Fatigue.BurningRefill(121, 1) == 13 && changed.Resources.Fatigue.BurningRefill(122, 1) == 0,
+                "each bound PVF owns its burning-fatigue thresholds, rate and one-time refill");
             Check(old.Resources.CharacterNames.AllowsCreation("一一"u8.ToArray())
                 && !changed.Resources.CharacterNames.AllowsCreation("一一"u8.ToArray())
                 && !old.Resources.CharacterNames.HasInvalidByte("Qiao"u8.ToArray())
@@ -781,6 +1506,26 @@ internal static class NativePvfRuntimeSelfTest
             var pvpChannel = old.Resources.Channels.Single(c => c.ChannelId == 52);
             var oldManage = old.Resources.CharacterManage.Calculate([39,40,41]);
             var linusQuest = old.Resources.Quests.Find(101)!;
+            var tierQuest = changed.Resources.Quests.Find(201)!;
+            Check(tierQuest.Difficulty == (byte)'R' && changed.Resources.QuestRewards.Calculate(tierQuest, 14) == (500, 100)
+                && changed.Resources.QuestRewards.Calculate(tierQuest, 21) == (300, 60)
+                && changed.Resources.QuestRewards.Calculate(tierQuest, 26) == (50, 10)
+                && old.Resources.QuestRewards.Calculate(old.Resources.Quests.Find(201)!, 14) != (500, 100),
+                "split tables append levels and repeated weights, quest initials and level penalties retain native precedence");
+            Check(NativeScriptStrings.For(changed.Resources.Archive).Lookup(4, "native_test_quest_tier"u8, true).Span
+                    .SequenceEqual("r-quest\nsecond line"u8)
+                && NativeScriptStrings.For(old.Resources.Archive).Lookup(4, "native_test_quest_tier"u8, false).Span
+                    .SequenceEqual("native_test_quest_tier"u8), "localized keys and native escaped newlines follow their own resource generation");
+            VerifyRevisedQuestPayout(old.Resources, changed.Resources, directory);
+            NativeQuestSelfTest.VerifyEquipmentSlotQuests(source, directory, old.Resources.Templates[0], old.Resources.Quests, changed.Resources);
+            NativeQuestSelfTest.VerifyRidableQuest(old.Resources, changed.Resources, directory);
+            VerifyRevisedRainbowRewards(old.Resources, changed.Resources, directory);
+            var ordinaryHunt = old.Resources.Quests.Find(711)!;
+            var lightHunt = changed.Resources.Quests.Find(711)!;
+            Check(ordinaryHunt is { Exposed: true, MinimumLevel: 43, MaximumLevel: 46 }
+                && lightHunt is { Exposed: false, MinimumLevel: 44, MaximumLevel: 45 }
+                && ordinaryHunt.InitialTrigger() == (2 | (2 << 9)) && lightHunt.InitialTrigger() == 4,
+                "the active light realm selects its own exposure, level and actual packed hunting objective");
             var baseReward = old.Resources.QuestRewards.Calculate(linusQuest, 1);
             Check(baseReward.Experience > 0 && baseReward.Gold > 0
                 && old.Resources.QuestRewards.Calculate(linusQuest, 1, 59999) == baseReward
@@ -906,7 +1651,7 @@ internal static class NativePvfRuntimeSelfTest
                 && changed.Resources.Skills.Get(11, activeSkill.Id).Learning.Cost(1, 3, 0, 0) == 14,
                 "a real PVF cost edit refreshes the native padded point table without leaking into the retained old generation");
             var charged = store.TryEnterDungeon(account.Id, character.Id, changed.Resources.Templates[11],
-                changed.Resources.Archive, changed.Resources.Tutorial, changed.Resources.Luck);
+                changed.Resources.Archive, changed.Resources.Tutorial, changed.Resources.Luck, changed.Resources.Fatigue)?.Owner;
             Check(!changed.Resources.Tutorial.NoFatigue && charged?.State.Fatigue == 1 && charged.State.UsedFatigue == 1,
                 "removing the PVF no-fatigue marker changes the actual persistent dungeon-entry charge");
             Check(changed.Resources.Luck.PointPerFatigue == 317 && old.Resources.Luck.PointPerFatigue != 317
@@ -1072,6 +1817,10 @@ internal static class NativePvfRuntimeSelfTest
             utcUnderflow = NativePvfFixture.ChangeToken(source, shopRestrictions,
                 restrictionTokens[restrictionStart + 4 + part], underflowDate[part], utcUnderflow);
         RejectConfiguration(shopRestrictions, utcUnderflow!, "商城商品");
+        RejectConfiguration(NativeCeraMileage.Resource, "[default]\tpercent\n0\t1001\n[item]\tipg_no\tpercent\n"u8.ToArray(),
+            "默认里程");
+        RejectConfiguration(purchaseRewardsPath, NativePvfFixture.ChangeToken(source, purchaseRewardsPath,
+            countTokens[countStart + 4], unchecked((uint)(256 + countTokens[countStart + 1].ScanInt(purchaseRewardsPath)))), "重复");
         const string questParameters = "n_quest/questparameter.etc";
         const string characterList = "character/character.lst";
         const string emoticonList = "chatemoticon/chatemoticon.lst";
@@ -1234,10 +1983,22 @@ internal static class NativePvfRuntimeSelfTest
 
         byte[] changedMap = NativePvfFixture.AppendCopiedSection(source, resource, "[dungeon]",
             dungeonRows, source.Read(resource));
-        changedMap = NativePvfFixture.AppendCopiedSection(source, resource, "[monster]", row, changedMap);
+        int expectedMonster = row[0].Integer;
+        row[0] = new(4, BitConverter.SingleToUInt32Bits(expectedMonster + 0.75f), null);
+        row[1] = new(3, 0, null);
+        row[2] = new(4, BitConverter.SingleToUInt32Bits(7.5f), null);
+        row[6] = new(4, BitConverter.SingleToUInt32Bits(258.5f), null);
+        row[7] = new(3, 257, null);
+        ScriptToken Text(string value) => new(7, NativePvfFixture.StringIndex(source, value), value);
+        var (stringTable, superChampionIndex) = NativePvfFixture.AppendTableString(source, "[super champion]");
+        var scripted = row.Take(9).Concat(new ScriptToken[] { Text("[NPC]"), new(2, 4, null),
+            new(7, superChampionIndex, "[super champion]"), new(4, BitConverter.SingleToUInt32Bits(1.75f), null), Text("[normal]") }).ToArray();
+        changedMap = NativePvfFixture.AppendCopiedSection(source, resource, "[monster]", scripted, changedMap);
+        changedMap = NativePvfFixture.AppendCopiedSection(source, resource, "[monster team]",
+            [new(4, BitConverter.SingleToUInt32Bits(100.5f), null)], changedMap);
         changedMap = NativePvfFixture.AppendCopiedSection(source, resource, "[greed]", greedRows, changedMap);
         string path = Path.Combine(directory, "Script.pvf");
-        NativePvfFixture.Write(source, path, new Dictionary<string, byte[]> { [resource] = changedMap });
+        NativePvfFixture.Write(source, path, new Dictionary<string, byte[]> { [resource] = changedMap, ["stringtable.bin"] = stringTable });
         using var changed = new NativePvfArchive(path);
         var maps = NativeMapCatalog.For(changed);
         Check(maps.DungeonIds(mapId).SequenceEqual(dungeonRows.Select(token => token.Integer)),
@@ -1250,9 +2011,9 @@ internal static class NativePvfRuntimeSelfTest
         var parsed = NativeDungeonSceneLoader.Load(changed, originalScene.Job, dungeon, maze,
             (originalScene.StartX, originalScene.StartY), (originalScene.BossX, originalScene.BossY), maps);
         var replacement = parsed.Monsters[mapId];
-        Check(replacement is [{ SpawnOrder: 0, Team: 100 }]
-            && replacement[0].Id == row[0].Integer && originalScene.Monsters[mapId].Length > 1,
-            $"a later PVF [monster] section replaces the actual scene map's earlier spawn table (map={mapId}, old={originalScene.Monsters[mapId].Length}, new={replacement.Length}, expectedId={row[0].Integer}, actualId={replacement.FirstOrDefault()?.Id})");
+        Check(replacement is [{ SpawnOrder: 0, Team: 100, Kind: 2, Level: 7, RandomDropCount: 2, SpecificDropCount: 1 }]
+            && replacement[0].Id == expectedMonster && originalScene.Monsters[mapId].Length > 1,
+            $"replaced monster row reads the native numeric encodings, NPC prefix, champion features and team (map={mapId})");
         Console.WriteLine("PASS native repeated dungeon/map monster sections replace prior PVF values");
     }
 
@@ -1383,9 +2144,10 @@ internal static class NativePvfRuntimeSelfTest
     {
         const string root = "equipment/character/swordman/avatar/face/601570061.equ";
         const string middle = "equipment/character/swordman.lay";
-        const string leaf = "equipment/character/fighter/weapon/boxglove/bglove_aprrentice.equ";
+        const string logicalLeaf = "map/elvengard/gate.map";
+        const string leaf = "map/elvengard/(r)gate.map";
         byte[] middlePath = Encoding.ASCII.GetBytes(middle.Replace('/', '\\'));
-        byte[] leafPath = Encoding.ASCII.GetBytes(leaf + "\0unused suffix");
+        byte[] leafPath = Encoding.ASCII.GetBytes(logicalLeaf + "\0unused suffix");
         string maximumText = new string('a', 1021) + "\u53F0";
         byte[] longText = Encoding.GetEncoding(950).GetBytes(maximumText + "suffix");
         using var table = new MemoryStream();
@@ -1424,7 +2186,7 @@ internal static class NativePvfRuntimeSelfTest
         });
 
         using var archive = new NativePvfArchive(path);
-        Check(archive.String(0) == middle.Replace('/', '\\') && archive.String(1) == leaf
+        Check(archive.String(0) == middle.Replace('/', '\\') && archive.String(1) == logicalLeaf
             && archive.StringBytes(0).SequenceEqual(middlePath) && archive.StringBytes(1).SequenceEqual(leafPath),
             "text reads stop at the first NUL while raw reads preserve the full record after it");
         Check(archive.String(2) == maximumText && archive.StringBytes(2).SequenceEqual(longText),

@@ -14,6 +14,12 @@ internal sealed record ScriptToken(byte Type, uint Raw, string? Text)
     internal int SourceOffset { get; init; } = -1;
     internal int Integer => unchecked((int)Raw);
     internal float Float => BitConverter.Int32BitsToSingle(Integer);
+    internal float ScanFloat(string field) => Type switch
+    {
+        2 or 3 => Integer,
+        4 when float.IsFinite(Float) => Float,
+        _ => throw new InvalidDataException($"PVF 浮点数无效：{SourcePath} {field}")
+    };
     internal int ScanInt(string field) => Type switch
     {
         2 or 3 => Integer,
@@ -213,9 +219,21 @@ internal sealed class NativePvfArchive : IDisposable
 
     private sealed record StringTable(byte[] Bytes, uint Count, int DataStart, int Origin);
 
+    // LoadStreamFromPack tries the literal entry before findFileWithServerToken.
+    // Raw extraction and CRC verification keep addressing physical entries.
+    internal string? ResolveServerScript(string path)
+    {
+        string normalized = path.Replace('\\', '/');
+        if (_entries.ContainsKey(normalized)) return normalized;
+        int slash = normalized.LastIndexOf('/');
+        if (slash < 0) return null;
+        string serverPath = normalized.Insert(slash + 1, "(r)");
+        return _entries.ContainsKey(serverPath) ? serverPath : null;
+    }
+
     internal IReadOnlyList<ScriptToken> Tokens(string path)
     {
-        string root = path.Replace('\\', '/');
+        string root = ResolveServerScript(path) ?? throw new FileNotFoundException($"原生 85A PVF 缺少脚本：{path}");
         var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { root };
         var streams = new Stack<CompiledScript>();
         streams.Push(OpenCompiled(root, included: false));
@@ -251,9 +269,10 @@ internal sealed class NativePvfArchive : IDisposable
                     throw new InvalidDataException($"原生脚本include路径截断：{script.Path} @{offset}");
                 uint name = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(script.Offset));
                 script.Offset += 4;
-                string child = String(name).Replace('\\', '/');
-                if (string.IsNullOrWhiteSpace(child))
+                string requested = String(name);
+                if (string.IsNullOrWhiteSpace(requested))
                     throw new InvalidDataException($"原生脚本include路径为空：{script.Path}");
+                string child = ResolveServerScript(requested) ?? throw new FileNotFoundException($"原生 85A PVF 缺少脚本：{requested}");
                 if (_includedScripts.TryGetValue(child, out var cached)) script.Tokens.AddRange(cached);
                 else
                 {
@@ -294,6 +313,11 @@ internal sealed class NativePvfArchive : IDisposable
 
     // Raw entry extraction preserves the complete physical string-table record.
     internal byte[] StringBytes(uint index) => StringRange(index).ToArray();
+    internal byte StringFirstByte(uint index)
+    {
+        var bytes = StringRange(index);
+        return bytes.IsEmpty ? (byte)0 : bytes[0];
+    }
 
     internal static byte[] Decrypt(ReadOnlySpan<byte> encrypted, uint crc)
     {

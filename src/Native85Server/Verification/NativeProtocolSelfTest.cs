@@ -1293,7 +1293,9 @@ internal static class NativeProtocolSelfTest
             bool townStateRestored = restoredTownState.Body.Length >= 4 && restoredTownState.Body[3] == 0
                 && BinaryPrimitives.ReadUInt16LittleEndian(restoredTownState.Body.AsSpan(1)) == worldUid;
             bool fatigueRestored = restoredFatigue.Body.AsSpan(0, 8).SequenceEqual(new byte[] { 0, 0, 156, 0, 0, 0, 0, 0 });
-            Check(townStateRestored && fatigueRestored && restoredFatigueAcceleration.Body.AsSpan(0, 3).SequenceEqual(new byte[] { 0, 0, 0 })
+            Check(townStateRestored && fatigueRestored &&
+                BinaryPrimitives.ReadUInt16LittleEndian(restoredFatigueAcceleration.Body) == NativeFatigueAcceleration.For(archive).Limit &&
+                restoredFatigueAcceleration.Body[2] == 0
                 && restoredCharacterInfo.Body.Length > 0 && ReadLog().Contains("reason=back2-village132"),
                 $"post-introduction CMD132 restores town USER_STATE0, fatigue, acceleration and USERINFO after selection failure; state={Convert.ToHexString(restoredTownState.Body)} fatigue={Convert.ToHexString(restoredFatigue.Body)}");
             await Send(439, []);

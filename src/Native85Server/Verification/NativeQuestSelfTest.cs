@@ -23,6 +23,9 @@ internal static class NativeQuestSelfTest
             "native quest reward throttle resets only after the one-second window expires");
 
         Directory.CreateDirectory(directory); string path = Path.Combine(directory, "native85.db");
+        VerifyQuestMail(archive, directory, templates[0], catalog);
+        VerifyHellChallenge(archive, directory, templates[1], catalog);
+        VerifyEquipmentSlotQuests(archive, directory, templates[0], catalog);
         var store = new LocalStore(path); var account = store.Login("quest-regression", 20, 1);
         Check(store.Create(account, "QuestGirl"u8.ToArray(), templates[11]) == 0, "create quest fixture");
         var role = store.Characters(account.Id).Single();
@@ -232,7 +235,7 @@ internal static class NativeQuestSelfTest
         bool ScaleableSeekQuest(NativeQuestDefinition quest, IEnumerable<NativeQuestRewardItem> rewardRows)
         {
             if (quest.TriggerType != "[seeking]" || quest.Conditions.Length == 0 || quest.Conditions.Length % 2 != 0
-                || quest.HasComplexReward || quest.GivenItems.Length != 0 || quest.ReplacementRewards.Length != 0) return false;
+                || quest.Mail != null || quest.GivenItems.Length != 0 || quest.ReplacementRewards.Length != 0) return false;
             var rewards = rewardRows.ToArray();
             if (rewards.Length == 0 || rewards.Any(item => item.ItemId <= 0 || item.Count <= 0
                 || !itemCatalog.Get(item.ItemId).Stackable || (long)item.Count * 3 > itemCatalog.Get(item.ItemId).StackLimit)) return false;
@@ -247,7 +250,7 @@ internal static class NativeQuestSelfTest
             return true;
         }
         var gradeFourQuest = catalog.Quests.Values
-            .Where(quest => quest.Grade == 4 && quest.RewardType == "[item]" && !quest.HasComplexReward
+            .Where(quest => quest.Grade == 4 && quest.RewardType == "[item]" && quest.Mail == null
                 && quest.TriggerType == "[seeking]" && quest.Conditions.Length > 0 && quest.Conditions.Length % 2 == 0
                 && quest.SelectableRewards.Length == 0 && quest.ReplacementRewards.Length == 0
                 && quest.GivenItems.Length == 0
@@ -693,6 +696,169 @@ internal static class NativeQuestSelfTest
         transaction.Commit();
     }
 
+    internal static void VerifyEquipmentSlotQuests(NativePvfArchive archive, string directory, CharacterTemplate template,
+        NativeQuestCatalog catalog, NativePvfResources? revised = null)
+    {
+        string path = Path.Combine(directory, "equipment-slot-quests.db");
+        var store = new LocalStore(path);
+        var account = store.Login("slot-quests", 20, 1);
+        Check(store.Create(account, "SlotQuest"u8.ToArray(), template) == 0, "create isolated equipment-slot quest owner");
+        var role = store.Characters(account.Id).Single();
+        var owner = store.LoadCharacter(account.Id, role.Id, template, archive);
+        var ready = NativeExperience.Add(owner, NativeCharacterInitialData.LevelExperience(archive, 65) - owner.State.Experience, template, archive);
+        var cleared = (byte[])ready.State.ClearedQuests.Clone(); cleared[674] = cleared[675] = 1;
+        PersistUrgentProgress(path, role.Id, ready with { State = ready.State with { Money = 1200000, ClearedQuests = cleared } });
+        var items = NativeItemCatalog.For(archive);
+        var rules = NativeQuestRewardRules.Load(archive);
+        foreach (ushort id in new ushort[] { 650, 649 })
+        {
+            var def = catalog.Find(id)!;
+            Check(store.ChangeQuest(account.Id, role.Id, template, archive, catalog, new(31, id)).Error == 0, "accept the native equipment slot quest");
+            var triggered = store.UpdateQuestTrigger(account.Id, role.Id, template, archive, catalog, new(33, id));
+            Check(triggered is { Error: 0, Trigger: 0 }, "the slot quest is ready for material preflight");
+            // The player accepts both quests under the original rules. Switch resources
+            // between collecting the second quest's materials and claiming its reward.
+            var rewardResources = id == 649 ? revised : null;
+            var rewardArchive = rewardResources?.Archive ?? archive;
+            var rewardTemplate = rewardResources?.Templates[role.Job] ?? template;
+            var rewardCatalog = rewardResources?.Quests ?? catalog;
+            byte slot = id == 650 || rewardResources != null ? (byte)22 : (byte)21;
+            byte mask = slot == 22 ? (byte)2 : (byte)3;
+            QuestFinishResult Finish() => store.FinishQuest(account.Id, role.Id, rewardTemplate, rewardArchive,
+                rewardCatalog, rewardResources?.QuestRewards ?? rules, new(34, id));
+            var denied = Finish();
+            Check(denied.Error == 17 && denied.Loaded.State.Money == triggered.Loaded.State.Money
+                && denied.Loaded.State.ExpandedEquipmentSlots == triggered.Loaded.State.ExpandedEquipmentSlots, "missing quest materials preserve gold and slots");
+            foreach (var material in LocalStore.NativeItemPairs(def.Conditions).Where(p => p.ItemId > 0))
+            {
+                var stack = NativeItemFactory.Standalone.CreateDefault(items.Get(material.ItemId), material.Count, 0);
+                Check(store.PickupMonsterStackable(account.Id, role.Id, template, archive, stack).Error == 0, "collect real slot quest materials");
+            }
+            var success = Finish();
+            var saved = new LocalStore(path).LoadCharacter(account.Id, role.Id, rewardTemplate, rewardArchive);
+            Check(success.Error == 0 && success.Consumed.Count == 4 && saved.State.ExpandedEquipmentSlots == mask
+                && saved.State.Money == triggered.Loaded.State.Money - def.Conditions[1] && saved.State.ClearedQuests[id] == 1
+                && QuestPackets.FinishResult(id, success).AsSpan()[^3..].SequenceEqual(new byte[] {22, mask, slot})
+                && WorldPackets.Detail(saved, 55)[14 + saved.State.Stats.Length] == mask && Finish().Error == 22,
+                "finishing the quest debits the required gold and materials, publishes the slot and restores its mask on reload");
+            if (id == 650 && revised != null)
+            {
+                var reloaded = new LocalStore(path).LoadCharacter(account.Id, role.Id, revised.Templates[role.Job], revised.Archive);
+                Check(revised.Quests.Find(id)?.EquipmentSlotReward == 21 && reloaded.State.ClearedQuests[id] == 1
+                    && reloaded.State.ExpandedEquipmentSlots == 2, "changing a completed quest's target preserves its granted slot");
+            }
+        }
+        Console.WriteLine("PASS magic stone and auxiliary equipment quest unlocks, material checks, native replies and saved selection state");
+    }
+
+    private static void VerifyQuestMail(NativePvfArchive archive, string directory, CharacterTemplate template, NativeQuestCatalog catalog)
+    {
+        string path = Path.Combine(directory, "story-mail.db");
+        var store = new LocalStore(path);
+        var account = store.Login("quest-letters", 20, 1);
+        Check(store.Create(account, "QuestLetter"u8.ToArray(), template) == 0, "create an isolated story mail recipient");
+        var role = store.Characters(account.Id).Single();
+        var fresh = store.LoadCharacter(account.Id, role.Id, template, archive);
+        var ready = NativeExperience.Add(fresh, NativeCharacterInitialData.LevelExperience(archive, 49) - fresh.State.Experience,
+            template, archive);
+        var completed = (byte[])ready.State.ClearedQuests.Clone(); completed[4105] = 1;
+        PersistUrgentProgress(path, role.Id, ready with { State = ready.State with { ClearedQuests = completed } });
+        var accept = store.ChangeQuest(account.Id, role.Id, template, archive, catalog, new(31, 4106));
+        Check(accept.Error == 0, "accept the actual epic quest that sends a letter on completion");
+        var progress = store.UpdateQuestTrigger(account.Id, role.Id, template, archive, catalog, new(33, 4106));
+        Check(progress.Error == 0 && progress.Trigger == 0, "finish the real hunt condition before requesting its reward");
+        int alarms = 0;
+        store.QuestMailDelivered += (a, c) => { if (a == account.Id && c == role.Id) alarms++; };
+        var rules = NativeQuestRewardRules.Load(archive);
+        QuestFinishResult Finish() => store.FinishQuest(account.Id, role.Id, template, archive, catalog, rules, new(34, 4106));
+        using (var db = new SqliteConnection($"Data Source={path}"))
+        {
+            db.Open(); using var fault = db.CreateCommand();
+            fault.CommandText = "CREATE TRIGGER refuse_story_letter BEFORE INSERT ON native_mail BEGIN SELECT RAISE(ABORT,'letter'); END";
+            fault.ExecuteNonQuery();
+            bool failed = false;
+            try { Finish(); } catch (SqliteException) { failed = true; }
+            finally { fault.CommandText = "DROP TRIGGER refuse_story_letter"; fault.ExecuteNonQuery(); }
+            var retryable = store.LoadCharacter(account.Id, role.Id, template, archive);
+            Check(failed && alarms == 0 && retryable.State.ClearedQuests[4106] == 0
+                && retryable.State.Experience == progress.Loaded.State.Experience && retryable.State.Money == progress.Loaded.State.Money,
+                "a failed letter insert rolls back the quest flag, experience and gold");
+        }
+        var paid = Finish();
+        var after = new LocalStore(path).MailPage(account.Id, role.Id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), new(), false);
+        var letter = after.Rows.Single();
+        Check(paid.Error == 0 && paid.Experience > 0 && paid.Loaded.State.Money > progress.Loaded.State.Money
+            && alarms == 1 && letter is { SenderId: 0, Item: null, Money: 0 }
+            && letter.SenderName.AsSpan().SequenceEqual(NativeScriptStrings.For(archive).Lookup(11, "mail_title_5"u8, true).Span)
+            && letter.Text.AsSpan().SequenceEqual(NativeScriptStrings.For(archive).Lookup(11, "mail_contents_5"u8, true).Span)
+            && Finish().Error == 22 && alarms == 1, "the epic quest pays once and delivers one real PVF letter to the recipient");
+        Console.WriteLine("PASS native quest 4106 reward and localized system letter, atomic retry and replay");
+    }
+
+    internal static void VerifyRidableQuest(NativePvfResources old, NativePvfResources current, string directory)
+    {
+        const ushort id = 5486;
+        string path = Path.Combine(directory, "ridable-quest.db");
+        var store = new LocalStore(path);
+        var account = store.Login("ridable-quest", 20, 1);
+        var template = current.Templates[11];
+        Check(store.Create(account, "RideQuest"u8.ToArray(), template) == 0, "create the isolated event quest recipient");
+        var role = store.Characters(account.Id).Single();
+        var archive = current.Archive;
+        var owner = store.LoadCharacter(account.Id, role.Id, template, archive);
+        var eligible = NativeExperience.Add(owner, NativeCharacterInitialData.LevelExperience(archive, 15) - owner.State.Experience, template, archive);
+        var completed = eligible.State.ClearedQuests.ToArray();
+        completed[5485] = 1;
+        PersistUrgentProgress(path, role.Id, eligible with { State = eligible.State with { ClearedQuests = completed } });
+        Check(store.ChangeQuest(account.Id, role.Id, old.Templates[11], old.Archive, old.Quests, new(31, id)).Error == 1
+            && store.ChangeQuest(account.Id, role.Id, template, archive, current.Quests, new(31, id)).Error == 0,
+            "the original event quest is hidden and the revised PVF exposes it");
+        var items = NativeItemCatalog.For(archive);
+        var material = NativeItemFactory.Standalone.CreateDefault(items.Get(7913), 20, 0);
+        Check(store.PickupMonsterStackable(account.Id, role.Id, template, archive, material).Error == 0
+            && store.UpdateQuestTrigger(account.Id, role.Id, template, archive, current.Quests, new(33, id)).Error == 0, "collect the twenty event materials");
+        QuestFinishResult Finish() => store.FinishQuest(account.Id, role.Id, template, archive, current.Quests, current.QuestRewards, new(34, id));
+        var paid = Finish();
+        var packet = QuestPackets.FinishResult(id, paid);
+        Check(paid.Error == 0 && paid.Consumed.Single().Count == 20 && paid.Granted.Count == 0
+            && packet.Length == 17 && packet[^1] == 23 && paid.Loaded.State.ClearedQuests[id] == 1 && Finish().Error == 22,
+            "the native ridable finish packet ends at its type and the material payment commits once");
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var reopened = new LocalStore(path);
+        var parcel = reopened.MailPage(account.Id, role.Id, now, new(), false).Rows.Single();
+        Check(parcel.Item is { ItemId: 10000877, Count: 1 }
+            && reopened.ClaimMail(account.Id, role.Id, template, archive, (uint)parcel.Id, now).Error == 0
+            && reopened.LoadCharacter(account.Id, role.Id, template, archive).State.Items.Any(item => item.ItemId == 10000877 && item.Count == 1)
+            && reopened.ClaimMail(account.Id, role.Id, template, archive, (uint)parcel.Id, now).Error == 21,
+            "the configured booster arrives once in event quest mail and can be claimed after relog");
+    }
+
+    private static void VerifyHellChallenge(NativePvfArchive archive, string directory, CharacterTemplate template, NativeQuestCatalog catalog)
+    {
+        string path = Path.Combine(directory, "hell-challenge.db");
+        var store = new LocalStore(path);
+        var account = store.Login("hell-challenge", 20, 1);
+        Check(store.Create(account, "HellQuest"u8.ToArray(), template) == 0, "create the abyss quest recipient");
+        var role = store.Characters(account.Id).Single();
+        var owner = store.LoadCharacter(account.Id, role.Id, template, archive);
+        var ready = NativeExperience.Add(owner, NativeCharacterInitialData.LevelExperience(archive, 50) - owner.State.Experience, template, archive);
+        PersistUrgentProgress(path, role.Id, ready);
+        Check(store.ChangeQuest(account.Id, role.Id, template, archive, catalog, new(31, 2610)).Error == 1
+            && store.ChangeQuest(account.Id, role.Id, template, archive, catalog, new(31, 2603)).Error == 0,
+            "the next regional challenge requires completion of the preceding quest");
+        Check(store.UpdateQuestTrigger(account.Id, role.Id, template, archive, catalog, new(33, 2603)).Trigger == 0,
+            "the original abyss hunt trigger is ready");
+        QuestFinishResult Claim() => store.FinishQuest(account.Id, role.Id, template, archive, catalog,
+            NativeQuestRewardRules.Load(archive), new(34, 2603));
+        var claimed = Claim();
+        var ack = QuestPackets.FinishResult(2603, claimed);
+        var reopened = new LocalStore(path);
+        Check(claimed.Error == 0 && ack.Length == 9 && ack[^1] == 3
+            && reopened.LoadCharacter(account.Id, role.Id, template, archive).State.ClearedQuests[2603] == 1
+            && Claim().Error == 22 && reopened.ChangeQuest(account.Id, role.Id, template, archive, catalog, new(31, 2610)).Error == 0,
+            "type 3 ends after the reward tag and the persisted completion unlocks the next regional challenge");
+    }
+
     private static void VerifyRewardRange(NativePvfArchive archive, string directory, LocalStore store,
         LocalAccount account, LocalCharacter role, CharacterTemplate template, NativeQuestDefinition quest)
     {
@@ -701,7 +867,7 @@ internal static class NativeQuestSelfTest
         int difficulty = NativePvfSections.FindUnique(tokens, resource, "[difficulty]");
         int weightAt = Enumerable.Range(difficulty + 1, tokens.Count - difficulty - 1)
             .TakeWhile(index => tokens[index].Type != 5)
-            .Single(index => tokens[index].Type == 7 && tokens[index].Text == quest.Difficulty) + 1;
+            .First(index => tokens[index].Type == 7 && archive.StringFirstByte(tokens[index].Raw) == quest.Difficulty) + 1;
         int expAt = NativePvfSections.FindUnique(tokens, resource, "[exp reward table]") + 1 + quest.MinimumLevel;
         var bytes = NativePvfFixture.ChangeToken(archive, resource, tokens[weightAt], int.MaxValue);
         bytes = NativePvfFixture.ChangeToken(archive, resource, tokens[expAt], int.MaxValue, bytes);

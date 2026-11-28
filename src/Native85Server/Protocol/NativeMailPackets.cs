@@ -60,11 +60,11 @@ internal static class NativeMailPackets
         {
             var item = row.Item;
             w.I32(row.Id); w.Dstr(row.SenderName); w.I32(row.Money); w.I32(item?.ItemId ?? 0);
-            w.Byte(item?.SealState is > 0 ? (byte)1 : (byte)0); w.I32(item?.WireAddInfo ?? 0);
+            w.Byte(item?.SealState is > 0 ? (byte)1 : (byte)0); w.I32(item?.Avatar?.Remaining(now) ?? item?.WireAddInfo ?? 0);
             w.U16(checked((ushort)(item?.Durability ?? 0))); w.Byte(item?.Attributes ?? 0);
-            w.I32(0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
-            w.I32(0); w.Byte(0); // Chronicle, empty random-option vector
-            w.Byte(0); w.Byte(0); w.U16(0); w.Byte(0); // current EXE's ordinary detail tail
+            w.I32(item?.Enchantment ?? 0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
+            WorldPackets.ItemTail(w, item);
+            if (item?.Avatar != null) WorldPackets.WriteAvatarData(w, item.Avatar);
             // The database keeps the exact expiration. Bound only the display duration.
             w.I32(row.ExpiresUtc == 0 ? 0 : (int)Int128.Clamp((Int128)row.ExpiresUtc - now, 1, int.MaxValue));
             w.I32(row.LetterId);

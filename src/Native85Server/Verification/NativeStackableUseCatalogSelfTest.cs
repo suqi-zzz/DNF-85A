@@ -53,14 +53,15 @@ internal static class NativeStackableUseCatalogSelfTest
             return tokens;
         }
 
-        var valid = NativeStackableUseCatalog.ReadRecovery(Block(), 999, "synthetic-valid.stk", "[hp recovery]");
+        var valid = NativeStackableUseCatalog.Parse(Block(), 999, "synthetic-valid.stk").HpRecovery;
         Check(valid == new NativeStackableRecovery(NativeStackableRecoveryMode.Additive, 25, 1000,
                 NativeStackableRecoveryTarget.Self),
             "well-formed synthetic recovery fields retain native order and meanings");
-        Check(Rejected(Block(mode: "?")) && Rejected(Block(valueType: 7))
-            && Rejected(Block(truncate: true)) && Rejected(Block(target: "party"))
-            && Rejected(Block(extra: true)),
-            "unknown recovery mode/target, wrong token type, truncation and trailing fields are rejected");
+        var alternative = NativeStackableUseCatalog.Parse(Block(mode: "%", target: "party"), 999, "alternative.stk");
+        Check(alternative.HpRecovery is { Mode: NativeStackableRecoveryMode.Percent, Target: NativeStackableRecoveryTarget.Other },
+            "the two native selectors preserve the alternate recovery fields");
+        Check(Rejected(Block(valueType: 7)) && Rejected(Block(truncate: true)) && Rejected(Block(extra: true)),
+            "non-numeric values, truncation and trailing fields are rejected");
         Console.WriteLine($"PASS 原生堆叠物品恢复 PVF reader 全量 {parsedDefinitions} 项与严格块校验");
     }
 
@@ -68,7 +69,7 @@ internal static class NativeStackableUseCatalogSelfTest
     {
         try
         {
-            _ = NativeStackableUseCatalog.ReadRecovery(tokens, 999, "synthetic-invalid.stk", "[hp recovery]");
+            _ = NativeStackableUseCatalog.Parse(tokens, 999, "synthetic-invalid.stk");
             return false;
         }
         catch (InvalidDataException) { return true; }

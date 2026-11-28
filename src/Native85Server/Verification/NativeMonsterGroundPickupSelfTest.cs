@@ -7,6 +7,51 @@ namespace Native85Server.Verification;
 
 internal static class NativeMonsterGroundPickupSelfTest
 {
+    internal static void SealedDrop(NativePvfArchive source,string directory)
+    {
+        const string path="etc/itemdropinfo_monseter.etc";
+        var tokens=source.Tokens(path);
+        int threshold=NativePvfSections.FindUnique(tokens,path,"[basis of rarity dicision]")+1;
+        int probability=NativePvfSections.FindUnique(tokens,path,"[drop prob]")+1;
+        var raw=source.Read(path);
+        for(int i=0;i<6;i++) NativePvfFixture.ChangeToken(source,path,tokens[threshold+6+i],i<2 ? 0u : 1000000u,raw);
+        NativePvfFixture.ChangeToken(source,path,tokens[probability+4],10000,raw);
+        string pvf=Path.Combine(directory,"sealed-drop.pvf");
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]> { [path]=raw });
+        using var resources=new NativePvfResources(pvf,1);
+        var archive=resources.Archive;
+        var catalog=NativeItemCatalog.For(archive);
+        var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        var account=store.Login("sealed-drop",20,1);
+        var template=resources.Templates[11];
+        Check(store.Create(account,"SealDrop"u8.ToArray(),template)==0,"create character");
+        var role=store.Characters(account.Id).Single();
+        var scene=NativeTutorial.Load(archive,11,resources.Maps) with {BasisLevel=15};
+        var monster=scene.Monsters[61022].First(m=>m.Team==100) with {Kind=0,RandomDropCount=1};
+        for(uint seed=1;seed<=100;seed++)
+        {
+            var points=new NativeLootLuck([(15,20000),(15,90000)]);
+            var result=NativeTutorialMonsterDropGenerator.CreateForTest(archive,seed).Generate(scene,61022,monster,0,15,
+                characterLuckPoint:90000,partyLuck:points.Points,lootLuck:points);
+            var item=result.FirstOrDefault(i=>!i.Stackable && catalog.Get(i.ItemId).RandomOption);
+            if(item==null) continue;
+            var selected=catalog.Get(item.ItemId);
+            Check(item.RandomOptions==null && item.Identity!=null && item.HasGroundEquipmentLayout(selected),"unopened drop");
+            var registry=new NativeGroundItemRegistry(1500);
+            var drop=registry.Register(item,(ushort)monster.Id,true);
+            Check(MonsterDropPackets.EquipmentRow(drop,selected).Length==29,"compact drop");
+            var picked=store.PickupMonsterEquipment(account.Id,role.Id,template,archive,drop.Item);
+            Check(picked.Error==0 && registry.RemoveAfterCommit(drop.UniqueId,drop),"pickup");
+            var saved=store.LoadCharacter(account.Id,role.Id,template,archive).State.Items.Single(i=>i.Identity==item.Identity);
+            Check(saved.RandomOptions==null && saved.SealState==item.SealState && saved.AdditionalInfo==item.AdditionalInfo,"item persisted");
+            int deduction=resources.Luck.RareDeduction(15,Math.Abs(selected.Grade-15));
+            Check(points.Points[0]==20000 && points.Points[1]==90000-unchecked(90000*deduction)/10000,"highest luck member");
+            Console.WriteLine($"PASS monster magic-sealed drop: item {item.ItemId}, PVF-selected unopened equipment, ground UID and inventory instance preserved, party luck {points.Points[1]}");
+            return;
+        }
+        throw new InvalidDataException("configured normal monster did not produce a magic-sealed drop");
+    }
+
     internal static void Run(NativePvfArchive archive, string directory)
     {
         Directory.CreateDirectory(directory);

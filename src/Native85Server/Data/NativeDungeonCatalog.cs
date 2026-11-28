@@ -5,8 +5,10 @@ namespace Native85Server.Data;
 
 internal sealed record NativeDungeonClearCondition(string Kind, int Target, int Count);
 internal sealed record NativeDungeonItemRate(int ItemId, int Rate);
+internal sealed record NativeDungeonEventMonster(int MonsterId, int Count, int Weight, byte RandomDrops, byte SpecificDrops);
 internal sealed record NativeDungeonAssignedObjectItems(int DungeonLevel,
     IReadOnlyList<NativeDungeonItemRate> Items);
+internal sealed record NativeDungeonWorldMapInfo(int[] Coordinates, string Image);
 internal sealed record NativeDungeonMaze(int Index, int Width, int Height,
     IReadOnlyDictionary<(int X, int Y), int> Grids,
     IReadOnlyList<(int X, int Y)> Starts, IReadOnlyList<(int X, int Y)> Bosses,
@@ -16,14 +18,17 @@ internal sealed record NativeDungeonMaze(int Index, int Width, int Height,
     int QuestType, int QuestId, int QuestMinimumDifficulty, int SealMap, int SealX, int SealY,
     IReadOnlyList<NativeDungeonClearCondition> ClearConditions)
 {
+    internal bool EscapeHell { get; init; }
     internal void RequireCoordinateLayout()
     {
         if (Width is < 1 or > 255 || Height is < 1 or > 255 || Grids.Count != checked(Width * Height)
             || Starts.Count == 0 || Bosses.Count == 0
-            || Starts.Concat(Bosses).Any(cell => !Grids.TryGetValue(cell, out int grid) || grid == 0))
+            || Starts.Concat(Bosses).Any(cell => !Grids.TryGetValue(cell, out int grid) || grid == 0 && (Width!=1 || Height!=1)))
             throw new InvalidDataException($"原生迷宫 {Index} 没有完整的普通房间坐标结构。");
     }
 }
+
+internal readonly record struct NativeBossRoomHunt(int Monster, int Placements, int Required);
 
 internal sealed record NativeDungeonDefinition(int Id, string Resource, int MinimumRequiredLevel, int BasisLevel,
     float ExperienceWeight, bool NoFatigue, int? FixedDifficulty, int MaximumPartyMembers,
@@ -32,11 +37,35 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
 {
     internal IReadOnlyList<NativeDungeonItemRate> ClearItemRates { get; init; } = [];
     internal bool MoveMapEvenEnemy { get; init; }
+    internal bool GoldenCommerce { get; init; }
+    internal bool QuestNpcDungeon { get; init; }
+    internal NativeEscortCart? EscortCart { get; init; }
+    internal byte BloodDungeonType { get; init; }
+    internal bool HellEnabled {get;init;}
+    internal int BloodMaxRound { get; init; }
+    internal byte CirculationClass { get; init; }
+    internal int MinimumDimensionMembers {get;init;}
+    internal int WorldMapIconFrame {get;init;}
     internal bool IndividualMapMovement { get; init; }
     internal bool EventMonsterRandomMap { get; init; }
+    internal int EventMonsterAttempts { get; init; }
+    internal uint EventMonsterChance { get; init; }
+    internal IReadOnlyList<NativeDungeonEventMonster> EventMonsters { get; init; } = [];
+    internal int CoinLimit { get; init; } = -1;
+    internal int PartyMemberCoinLimit { get; init; }
+    internal IReadOnlyDictionary<int, (int Limit, bool Charged)> CoinByDifficulty { get; init; } =
+        new Dictionary<int, (int, bool)>();
     internal IReadOnlyList<NativeDungeonItemRate> MonsterDropItems { get; init; } = [];
     internal IReadOnlyList<NativeDungeonItemRate> ObjectDropItems { get; init; } = [];
     internal IReadOnlyList<NativeDungeonAssignedObjectItems> SpecialPassiveObjectItems { get; init; } = [];
+    internal IReadOnlyList<NativeBossRoomHunt> BossRoomHunts { get; init; } = [];
+    internal IReadOnlyList<ushort> DeathTowerMaps { get; init; } = [];
+    internal NativeTournamentRules? Tournament { get; init; }
+    internal bool TowerItemDrop { get; init; } = true;
+    internal bool LimitsTowerConsumables { get; init; } = true;
+    internal int TowerMaxRewardCards { get; init; }
+    internal NativeDungeonWorldMapInfo? WorldMapInfo { get; init; }
+    internal bool ProhibitPractice { get; init; }
 
     internal int SpecifiedClearItem(int randomNumber)
     {
@@ -53,13 +82,19 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
         return -2;
     }
 
-    internal IReadOnlyList<NativeDungeonMaze> SoloMazeCandidates(LoadedCharacter character, int difficulty)
+    internal IReadOnlyList<NativeDungeonMaze> SoloMazeCandidates(LoadedCharacter character, int difficulty, bool hellParty = false)
+        => MazeCandidates([character], difficulty, null, hellParty);
+
+    internal IReadOnlyList<NativeDungeonMaze> MazeCandidates(IReadOnlyList<LoadedCharacter> members,
+        int difficulty, NativeQuestCatalog? quests, bool hellParty = false)
     {
         // CBattle_Field::GetAppropriateMaze: active-quest layouts take
         // priority over completed-quest layouts, then ordinary random mazes.
         for (int type = 0; type <= 1; type++)
         {
-            var candidates = Mazes.Where(maze => maze.QuestType == type && (type == 0
+            var candidates = Mazes.Where(maze => maze.QuestType == type && !(hellParty && maze.EscapeHell)
+                && (members.Count == 1 || quests!.Find(maze.QuestId)?.CannotGiveUp != true)
+                && members.Any(character => type == 0
                 ? difficulty >= maze.QuestMinimumDifficulty && character.State.ActiveQuests.Any(q => q.QuestId == maze.QuestId)
                 : maze.QuestId >= 0 && maze.QuestId < character.State.ClearedQuests.Length
                     && character.State.ClearedQuests[maze.QuestId] == 1)).ToArray();
@@ -90,23 +125,45 @@ internal sealed class NativeDungeonCatalog
         // replaced with values copied from a different dungeon or version.
         int minimum = 0, basis = 1, partyLimit = 4; float experience = 1;
         bool noFatigue = false, moveMapEvenEnemy = false, individualMapMovement = false;
+        bool tournament = false;
+        bool goldenCommerce = false;
+        bool questNpcDungeon = false;
+        byte bloodDungeonType = 0;
+        int bloodMaxRound = 0;
+        byte circulationClass = 0;
+        int minimumDimensionMembers=1, worldMapFrame=0;
+        bool hellEnabled=false;
         int? fixedDifficulty = null;
         bool eventMonsterRandomMap = false;
+        int eventMonsterAttempts = 0;
+        uint eventMonsterChance = 0;
+        var eventMonsters = new List<NativeDungeonEventMonster>();
+        int coinLimit = -1, partyMemberCoinLimit = 0;
+        var coinByDifficulty = new Dictionary<int, (int Limit, bool Charged)>();
         (int, int, bool)? requiredItem = null; int[] champions = new int[5], gates = [];
         var mazes = new List<NativeDungeonMaze>(); var tags = new HashSet<string>(StringComparer.Ordinal);
         var monsterDropItems = new List<NativeDungeonItemRate>();
         var objectDropItems = new List<NativeDungeonItemRate>();
         var assignedObjectItems = new List<NativeDungeonAssignedObjectItems>();
         var clearItems = new List<NativeDungeonItemRate>();
+        var bossHunts = new List<NativeBossRoomHunt>();
+        ushort[]? towerMaps = null;
+        bool deathTower = false;
+        bool towerItemDrop = true;
+        bool limitsTowerConsumables = true;
+        int towerMaxRewardCards = 0;
+        NativeDungeonWorldMapInfo? worldMapInfo = null;
+        bool prohibitPractice = false;
+        bool hasBossConditions = false;
         MazeBuilder? maze = null;
         int Int(ref int at)
         {
-            if (at >= tokens.Count || tokens[at].Type != 2) throw new InvalidDataException($"地下城整数记录截断：{resource}");
-            return tokens[at++].Integer;
+            if (at >= tokens.Count) throw new InvalidDataException($"地下城整数记录截断：{resource}");
+            return tokens[at++].ScanInt(resource);
         }
         int[] Ints(ref int at)
         {
-            var result = new List<int>(); while (at < tokens.Count && tokens[at].Type == 2) result.Add(Int(ref at));
+            var result = new List<int>(); while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4) result.Add(Int(ref at));
             return result.ToArray();
         }
         MazeBuilder Maze() => maze ?? throw new InvalidDataException($"地下城迷宫字段位于 [maze info] 之前：{resource}");
@@ -120,32 +177,135 @@ internal sealed class NativeDungeonCatalog
             string tag = token.Text!; if (!tag.StartsWith("[/", StringComparison.Ordinal)) tags.Add(tag);
             switch (tag)
             {
+                case "[boss room entrance condition]":
+                    string? bossConditionMode = at < tokens.Count && tokens[at].Type == 7 ? tokens[at++].Text : null;
+                    int fields = bossConditionMode switch { "[hunt monster]" => 3, "[seeking]" => 2, _ => 0 };
+                    int rows = Int(ref at);
+                    if (hasBossConditions || fields == 0 || rows < 0 || rows > (tokens.Count - at) / fields)
+                        throw new InvalidDataException($"地下城 {resource} 的首领房条件记录无效。");
+                    hasBossConditions = rows != 0;
+                    for (int row = 0; row < rows; row++)
+                    {
+                        int monsterId = Int(ref at), count = Int(ref at);
+                        if (bossConditionMode == "[hunt monster]") bossHunts.Add(new(monsterId, count, Int(ref at)));
+                        // The native grid builder and gate check only process hunt mode.
+                    }
+                    break;
+                case "[dungeon type]":
+                    if (at >= tokens.Count || tokens[at].Type != 7) throw new InvalidDataException(resource);
+                    deathTower = tokens[at++].Text == "tower of death";
+                    break;
+                case "[tower item drop]": towerItemDrop = Int(ref at) == 1; break;
+                case "[blood dungeon]": bloodDungeonType = unchecked((byte)Int(ref at)); break;
+                case "[hell dungeon]": hellEnabled=Int(ref at)==1;break;
+                case "[blood max round]": bloodMaxRound = Int(ref at); break;
+                case "[necessary party]":
+                    minimumDimensionMembers=Int(ref at);
+                    if(minimumDimensionMembers is <1 or >4) throw new InvalidDataException(resource);
+                    break;
+                case "[worldmap pattern info]":
+                    Int(ref at);Int(ref at);
+                    _=NativeScriptStrings.ReadText(_archive,tokens,ref at,resource);
+                    at++;
+                    worldMapFrame=Int(ref at);
+                    break;
+                case "[powerwar dungeon]": circulationClass = checked((byte)Int(ref at)); break;
+                case "[tower limit of stackable item]": limitsTowerConsumables = Int(ref at) == 1; break;
+                case "[tower max clear item num]":
+                    towerMaxRewardCards = Int(ref at);
+                    if (towerMaxRewardCards < 0) throw new InvalidDataException(resource);
+                    break;
+                case "[worldmap info]":
+                    var mapCoordinates = new[] { Int(ref at), Int(ref at), Int(ref at), Int(ref at) };
+                    if (at >= tokens.Count || tokens[at].Type is not (6 or 7 or 8 or 9))
+                        throw new InvalidDataException($"世界地图图片字段无效：{resource}");
+                    var imageToken = tokens[at++];
+                    string image = imageToken.Text!;
+                    if (imageToken.Type == 9)
+                    {
+                        if (at >= tokens.Count || tokens[at].Type != 10)
+                            throw new InvalidDataException($"世界地图图片字符串索引无效：{resource}");
+                        image = tokens[at++].Text!;
+                    }
+                    worldMapInfo = new(mapCoordinates, image);
+                    break;
+                case "[prohibit practice]":
+                    prohibitPractice = Int(ref at) != 0;
+                    break;
+                case "[death tower map indexes]":
+                    int stages = Int(ref at);
+                    if (towerMaps != null || stages is < 1 or > byte.MaxValue)
+                        throw new InvalidDataException($"死亡之塔楼层数量无效：{resource}");
+                    towerMaps = new ushort[stages];
+                    for (int stage = 0; stage < stages; stage++)
+                    {
+                        if (Int(ref at) != stage + 1) throw new InvalidDataException($"死亡之塔楼层缺失或乱序：{resource}");
+                        int stageMap = Int(ref at);
+                        if (stageMap is < 1 or > ushort.MaxValue) throw new InvalidDataException(resource);
+                        towerMaps[stage] = (ushort)stageMap;
+                    }
+                    if (at >= tokens.Count || tokens[at++].Text != "[/death tower map indexes]")
+                        throw new InvalidDataException($"死亡之塔楼层表未闭合：{resource}");
+                    break;
                 case "[minimum required level]": minimum = Int(ref at); break;
+                case "[recommended level]":
+                    // ImportDungeonScript reads the two display levels separately from admission.
+                    _ = Int(ref at);
+                    _ = Int(ref at);
+                    break;
+                case "[escape hell]": Maze().EscapeHell = Int(ref at) != 0; break;
+                case "[coin limit]": coinLimit = Int(ref at); break;
+                case "[party member coin limit]": partyMemberCoinLimit = Int(ref at); break;
+                case "[coin info]":
+                    coinByDifficulty.Clear();
+                    while (at < tokens.Count && tokens[at].Type == 7)
+                    {
+                        int mode = tokens[at++].Text switch
+                        {
+                            "[easy]" => 0, "[medium]" => 1, "[hard]" => 2, "[ultimate]" => 3,
+                            _ => throw new InvalidDataException($"地下城复活难度无效：{resource}")
+                        };
+                        var rule = (Int(ref at), Int(ref at) != 0);
+                        if (!coinByDifficulty.TryAdd(mode, rule)) throw new InvalidDataException($"地下城复活难度重复：{resource}");
+                    }
+                    if (at >= tokens.Count || tokens[at++].Text != "[/coin info]")
+                        throw new InvalidDataException($"地下城复活条件缺少结束标记：{resource}");
+                    break;
                 case "[basis level]": basis = Int(ref at); break;
                 case "[experience increasing point]":
-                    if (at >= tokens.Count || tokens[at].Type is not (2 or 4)) throw new InvalidDataException($"地下城经验倍率截断：{resource}");
-                    experience = tokens[at].Type == 2 ? tokens[at].Integer : tokens[at].Float; at++; break;
+                    if (at >= tokens.Count) throw new InvalidDataException($"地下城经验倍率截断：{resource}");
+                    experience = tokens[at++].ScanFloat(resource); break;
                 case "[no fatigue]": noFatigue = true; break;
+                case "[event monster]":
+                    eventMonsterAttempts = Int(ref at);
+                    eventMonsterChance = unchecked((uint)Int(ref at));
+                    if (eventMonsterAttempts < 0) throw new InvalidDataException($"地下城活动怪物尝试次数无效：{resource}");
+                    while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
+                    {
+                        int monster = Int(ref at), count = Int(ref at), weight = Int(ref at);
+                        if (monster <= 0 || weight < 0) throw new InvalidDataException($"地下城活动怪物行无效：{resource}");
+                        eventMonsters.Add(new(monster, count, weight, unchecked((byte)Int(ref at)), unchecked((byte)Int(ref at))));
+                    }
+                    if (eventMonsterAttempts != 0 && eventMonsters.Count == 0)
+                        throw new InvalidDataException($"地下城活动怪物表为空：{resource}");
+                    break;
                 case "[event monster random map]":
-                    if (at >= tokens.Count || tokens[at].Type is not (2 or 4))
+                    if (at >= tokens.Count || tokens[at].Type is not (2 or 3 or 4))
                         throw new InvalidDataException($"地下城活动怪物地图设置缺少数值：{resource}");
                     eventMonsterRandomMap = false;
-                    for (int field = 0; field < 2 && at < tokens.Count && tokens[at].Type is 2 or 4; field++)
+                    for (int field = 0; field < 2 && at < tokens.Count && tokens[at].Type is 2 or 3 or 4; field++)
                     {
-                        var value = tokens[at++];
-                        eventMonsterRandomMap |= (value.Type == 2 ? value.Integer : unchecked((int)value.Float)) != 0;
+                        eventMonsterRandomMap |= Int(ref at) != 0;
                     }
                     break;
                 case "[move map even enemy]":
                 case "[individual map movement]":
-                    if (at >= tokens.Count || tokens[at].Type is not (2 or 4))
-                        throw new InvalidDataException($"地下城带敌换房设置缺少数值：{resource}");
-                    var moveFlag = tokens[at++];
-                    bool enabled = (moveFlag.Type == 2 ? moveFlag.Integer : unchecked((int)moveFlag.Float)) == 1;
+                    bool enabled = Int(ref at) == 1;
                     if (tag == "[move map even enemy]") moveMapEvenEnemy = enabled;
                     else individualMapMovement = enabled;
                     break;
                 case "[limit party count]": partyLimit = Int(ref at); break;
+                case "[tournament dungeon]": tournament = Int(ref at) != 0; break;
                 case "[required item]":
                     var ticket = (Id: Int(ref at), Count: Int(ref at), Consume: Int(ref at) != 0);
                     requiredItem = ticket.Id == -1 ? null : ticket; break;
@@ -183,7 +343,7 @@ internal sealed class NativeDungeonCatalog
                     break;
                 case "[special passive object item]":
                     assignedObjectItems.Clear();
-                    while (at < tokens.Count && tokens[at].Type == 2)
+                    while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
                     {
                         _ = Int(ref at); // Native importer consumes and ignores the source row id.
                         int dungeonLevel = Int(ref at);
@@ -251,11 +411,14 @@ internal sealed class NativeDungeonCatalog
                         string? kind = tokens[at++].Text;
                         if (kind is not ("[destroy object]" or "[clear map]" or "[hunt monster]" or "[hunt apc]" or "[hunt boss]"))
                             throw new InvalidDataException($"地下城通关条件未知：{resource}");
-                        int left = Int(ref at), right = Int(ref at);
+                        if (at + 1 >= tokens.Count) throw new InvalidDataException($"地下城通关条件缺少目标或次数：{resource}");
+                        int left = tokens[at++].ScanInt(resource), right = tokens[at++].ScanInt(resource);
                         conditions.Add(new(kind, left, kind == "[clear map]" ? 1 : right));
                     }
                     if (at >= tokens.Count) throw new InvalidDataException($"地下城通关条件未闭合：{resource}");
                     at++; break;
+                case "[golden commerce dungeon]": goldenCommerce = Int(ref at) != 0; break;
+                case "[quest npc dungeon]": questNpcDungeon = Int(ref at) != 0; break;
                 case "[randomized object creation]":
                 case "[map move monster]":
                 case "[rank type]":
@@ -268,6 +431,7 @@ internal sealed class NativeDungeonCatalog
             }
         }
         Commit();
+        if (deathTower && towerMaps == null) throw new InvalidDataException($"死亡之塔缺少楼层表：{resource}");
         if (minimum is < 0 or > 255 || basis is < 1 or > 255 || !float.IsFinite(experience) || experience < 0
             || fixedDifficulty is < 0 or > 4 || partyLimit is < 1 or > 255 || champions.Any(value => value < 0)
             || requiredItem is { } item && (item.Item1 <= 0 || item.Item2 <= 0))
@@ -275,12 +439,28 @@ internal sealed class NativeDungeonCatalog
         return new(id, resource, minimum, basis, experience, noFatigue, fixedDifficulty, partyLimit, requiredItem,
             champions, gates, mazes.ToArray(), tags)
         {
-            ClearItemRates = clearItems.ToArray(), MoveMapEvenEnemy = moveMapEvenEnemy,
+            ClearItemRates = clearItems.ToArray(), MoveMapEvenEnemy = moveMapEvenEnemy, GoldenCommerce = goldenCommerce,
+            QuestNpcDungeon = questNpcDungeon,
+            EscortCart = goldenCommerce ? NativeEscortCart.Read(tokens,resource) : null,
             IndividualMapMovement = individualMapMovement,
+            Tournament = tournament ? new(tokens,resource) : null,
+            DeathTowerMaps = deathTower ? Array.AsReadOnly(towerMaps!) : [],
+            TowerItemDrop = towerItemDrop,
+            BloodDungeonType = bloodDungeonType,
+            HellEnabled=hellEnabled,
+            BloodMaxRound = bloodMaxRound,
+            CirculationClass = circulationClass,
+            MinimumDimensionMembers=minimumDimensionMembers,WorldMapIconFrame=worldMapFrame,
+            LimitsTowerConsumables = limitsTowerConsumables,
+            TowerMaxRewardCards = towerMaxRewardCards,
+            WorldMapInfo = worldMapInfo,
+            ProhibitPractice = prohibitPractice,
+            CoinLimit = coinLimit, PartyMemberCoinLimit = partyMemberCoinLimit, CoinByDifficulty = coinByDifficulty,
             EventMonsterRandomMap = eventMonsterRandomMap,
+            EventMonsterAttempts = eventMonsterAttempts, EventMonsterChance = eventMonsterChance, EventMonsters = eventMonsters.ToArray(),
             MonsterDropItems = monsterDropItems.ToArray(),
             ObjectDropItems = objectDropItems.ToArray(),
-            SpecialPassiveObjectItems = assignedObjectItems.ToArray()
+            SpecialPassiveObjectItems = assignedObjectItems.ToArray(), BossRoomHunts = bossHunts.ToArray()
         };
     }
 
@@ -288,6 +468,7 @@ internal sealed class NativeDungeonCatalog
     {
         internal int Width = 1, Height = 1, QuestType = -1, QuestId = -1, QuestDifficulty = -1, SealMap = -1, SealX = -1, SealY = -1;
         internal int[] Grids = [];
+        internal bool EscapeHell;
         internal List<(int, int)> Starts = [], Bosses = [];
         internal readonly Dictionary<(int, int), int[]> Maps = [], BossMaps = [], LayeredMaps = [];
         internal readonly List<NativeDungeonClearCondition> Conditions = [];
@@ -302,7 +483,7 @@ internal sealed class NativeDungeonCatalog
             return new(index, Width, Height, Grids.Select((value, at) => (value, at))
                 .ToDictionary(pair => (pair.at % Width, pair.at / Width), pair => pair.value),
                 Starts.ToArray(), Bosses.ToArray(), Maps, BossMaps, LayeredMaps,
-                QuestType, QuestId, QuestDifficulty, SealMap, SealX, SealY, Conditions.ToArray());
+                QuestType, QuestId, QuestDifficulty, SealMap, SealX, SealY, Conditions.ToArray()) { EscapeHell = EscapeHell };
         }
     }
 }

@@ -1,0 +1,483 @@
+using Native85Server.Data;
+using Native85Server.Protocol;
+
+namespace Native85Server.Runtime;
+
+internal enum PartyDungeonPhase { Selector, QuickMatch, FirstRoom, NextRoom, Loaded, Town }
+internal sealed record PartyHuntingAward(Guid Selection, Guid Visit, NativeHuntingExperience Experience,
+    IReadOnlyList<WorldItem> Items) : NativeDungeonPublication;
+internal sealed record PartyClearNotice(Guid Selection, Guid Visit, Guid Run, byte[] Score, NativeDungeonClearPrepared Prepared,int HellPercent) : NativeDungeonPublication;
+internal sealed record PartyDungeonNotice(Guid Selection, Guid Visit, PartyDungeonPhase Phase,
+    IReadOnlyList<NativePacket> Packets, bool Refilled = false, long? LoadingDue = null, int? Dungeon = null) : NativeDungeonPublication;
+
+internal sealed partial class NativeWorldSessions
+{
+    private LocalStore DungeonStore => store!;
+    private TimeProvider DungeonTime => clock ?? TimeProvider.System;
+
+    private sealed class PartyDungeon(NativePvfRuntime.Lease lease, IEnumerable<Guid> members)
+    {
+        internal Guid Visit { get; } = Guid.NewGuid();
+        internal NativePvfRuntime.Lease Lease { get; } = lease;
+        internal HashSet<Guid> Members { get; } = members.ToHashSet();
+        internal HashSet<Guid> Loaded { get; } = [];
+        internal TutorialRun? Run { get; set; }
+        internal bool ScoreSent { get; set; }
+        internal HashSet<Guid> Dead { get; }=[];
+        internal Dictionary<Guid,long> LastLifeRequest { get; }=[];
+        internal long? DefeatAt { get; set; }
+        internal int InitialMembers { get; }=members.Count();
+        internal RoutingVote? Vote { get; set; }
+        internal IEnumerable<WorldView> Present(Recruitment party) =>
+            party.Members.Where(p => Members.Contains(p.Member.SelectionId));
+    }
+
+    private static void Post(Binding member, PartyDungeon dungeon, PartyDungeonPhase phase,
+        IReadOnlyList<NativePacket> packets, bool refilled = false) =>
+        member.Queue.TryWrite(new PartyDungeonNotice(member.SelectionId, dungeon.Visit, phase, packets,
+            refilled, dungeon.Run?.LoadingDue, dungeon.Run?.Scene.DungeonId));
+
+    private void CompletePartyLoad(Recruitment party, PartyDungeon dungeon)
+    {
+        if (dungeon.Run is not { Current.Loaded: false } run || !dungeon.Loaded.SetEquals(dungeon.Members)) return;
+        run.FinishLoading();
+        run.Escort?.Open(DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());
+        var packets = run.RoomLoadedPackets();
+        foreach (var peer in party.Members.Where(p => dungeon.Members.Contains(p.Member.SelectionId)))
+            Post(peer.Member, dungeon, PartyDungeonPhase.Loaded, packets);
+    }
+
+    private void RemoveDungeonMember(Recruitment party, Binding member)
+    {
+        if (party.Dungeon is not { } dungeon || !dungeon.Members.Remove(member.SelectionId)) return;
+        dungeon.Run?.Merchant?.SetShopping(member.CharacterId, false);
+        dungeon.Run?.Escort?.Leave(member.CharacterId);
+        dungeon.Dead.Remove(member.SelectionId);
+        if (dungeon.Members.Count>0 && dungeon.Dead.SetEquals(dungeon.Members) && dungeon.DefeatAt==null)
+            dungeon.DefeatAt=DungeonTime.GetUtcNow().ToUnixTimeMilliseconds()+10000;
+        dungeon.Loaded.Remove(member.SelectionId);
+        if (dungeon.Run == null || dungeon.Members.Count == 0)
+        {
+            foreach (var peer in party.Members.Where(p => dungeon.Members.Contains(p.Member.SelectionId)))
+                Post(peer.Member, dungeon, PartyDungeonPhase.Town, []);
+            party.Dungeon = null;
+            dungeon.Lease.Dispose();
+        }
+        else
+        {
+            CompletePartyLoad(party, dungeon);
+            if (dungeon.Vote is { } vote && dungeon.Members.All(vote.Choices.ContainsKey))
+                ResolveRouting(party,dungeon,vote);
+        }
+    }
+
+    internal sealed partial class Selection
+    {
+        private Recruitment? CurrentParty => _binding == null ? null : owner._partyBySelection.GetValueOrDefault(_binding.SelectionId);
+        internal bool HasTownParty { get { lock(owner._worldGate) return CurrentParty!=null; } }
+        internal long? PartyDefeatAt(Guid visit)
+        {
+            lock(owner._worldGate)
+                return CurrentParty?.Dungeon is { } d && d.Visit==visit && d.Run?.ClearNotificationSent==false ? d.DefeatAt : null;
+        }
+        internal void ExpirePartyDefeat(Guid visit,long now)
+        {
+            lock(owner._worldGate)
+            {
+                if(CurrentParty is not {Dungeon:{ } d} party || d.Visit!=visit || d.Run?.ClearNotificationSent!=false ||
+                    d.DefeatAt is not long due || now<due || !d.Dead.SetEquals(d.Members)) return;
+                d.DefeatAt=null;
+                foreach(var peer in d.Present(party)) Post(peer.Member,d,PartyDungeonPhase.Town,[]);
+                party.Dungeon=null;d.Lease.Dispose();
+            }
+        }
+        internal byte PartyDeath(Guid visit,long sequence)
+        {
+            lock(owner._worldGate)
+            {
+                if(_binding==null || CurrentParty is not {Dungeon:{Run:{ } run} d} party || d.Visit!=visit ||
+                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded || run.ClearNotificationSent) return 19;
+                if(sequence<=d.LastLifeRequest.GetValueOrDefault(_binding.SelectionId,-1) || !d.Dead.Add(_binding.SelectionId)) return 18;
+                d.LastLifeRequest[_binding.SelectionId]=sequence;
+                if(d.Dead.SetEquals(d.Members)) d.DefeatAt=owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds()+10000;
+                foreach(var member in d.Present(party)) Notify(member.Member,NotificationType.ENUM_NOTIPACKET_DIE_STATE,
+                    [(byte)worldUid,(byte)(worldUid>>8),0]);
+                return 0;
+            }
+        }
+        internal (byte Error,LoadedCharacter? Payer,bool Free) RevivePartyMember(Guid visit,ushort target,long sequence)
+        {
+            lock(owner._worldGate)
+            {
+                if(_binding==null || CurrentParty is not {Dungeon:{ Run:{ } run } d} party || d.Visit!=visit ||
+                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded) return (19,null,false);
+                var payer=owner._inWorld[_binding.SelectionId].Character.Character;
+                var targetPeer=d.Present(party).FirstOrDefault(p=>p.Member.WorldUid==target);
+                var settings=d.Lease.Resources;
+                var definition=settings.Dungeons.Get(run.Scene.DungeonId);
+                var (free,limited)=run.RevivalRules(definition,d.InitialMembers);
+                byte stateError=limited ? (byte)22 : targetPeer==null ? (byte)21 :
+                    !d.Dead.Contains(targetPeer.Member.SelectionId) || sequence<=d.LastLifeRequest.GetValueOrDefault(_binding.SelectionId,-1)
+                    ? (byte)18 : (byte)0;
+                var paid=owner.DungeonStore.ReviveSoloCharacter(payer.AccountId,payer.Id,settings.Templates[payer.Job],settings.Archive,free,stateError);
+                if(paid.Error!=0) return (paid.Error,null,free);
+                d.LastLifeRequest[_binding.SelectionId]=sequence;
+                d.Dead.Remove(targetPeer!.Member.SelectionId); d.DefeatAt=null;
+                run.CountRevival(!free);
+                foreach(var peer in d.Present(party)) Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_DIE_STATE,
+                    [(byte)target,(byte)(target>>8),1]);
+                return (0,paid.Owner,free);
+            }
+        }
+        internal (byte Error,LoadedCharacter? Owner,int Slot) PartyEscort(Guid visit,int? item)
+        {
+            lock (owner._worldGate)
+            {
+                var party=CurrentParty;
+                if (party?.Dungeon is not { Run.Escort:{ } escort } dungeon || dungeon.Visit!=visit ||
+                    _binding==null || !dungeon.Members.Contains(_binding.SelectionId)) return (23,null,-1);
+                var role=owner._inWorld[_binding.SelectionId].Character.Character;
+                NativePacket[] notices;
+                LoadedCharacter? updated=null;
+                int slot=-1;
+                if (item.HasValue)
+                {
+                    var result=escort.Select(role,item.Value,owner.DungeonStore);
+                    if (result.Error!=0) return (result.Error,null,-1);
+                    updated=result.Owner; slot=result.Slot; notices=result.Notices;
+                }
+                else
+                {
+                    notices=escort.Start(party.Leader.Member.SelectionId==_binding.SelectionId);
+                    if (notices.Length==0) return (23,null,-1);
+                }
+                foreach (var packet in notices)
+                    foreach (var peer in dungeon.Present(party)) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
+                return (0,updated,slot);
+            }
+        }
+        internal long? PartyEscortDeadline(Guid visit)
+        {
+            lock(owner._worldGate)
+                return CurrentParty?.Dungeon is { } d && d.Visit==visit ? d.Run?.Escort?.Deadline : null;
+        }
+        internal long? PartyEscortClaimDue(Guid visit)
+        {
+            lock(owner._worldGate)
+                return CurrentParty?.Dungeon is { Run.Escort:{ } escort } d && d.Visit==visit && _binding!=null
+                    ? escort.ClaimDue(_binding.CharacterId) : null;
+        }
+        internal void ReportEscort(Guid visit,byte percent)
+        {
+            lock(owner._worldGate)
+                if (CurrentParty?.Dungeon is { Run.Escort:{ } escort } d && d.Visit==visit && _binding!=null)
+                    escort.Report(_binding.CharacterId,percent);
+        }
+        internal EscortPayout? DeliverEscort(Guid visit,ChannelDefinition channel,long now)
+        {
+            lock(owner._worldGate)
+            {
+                if (CurrentParty is not { Dungeon:{ Run.Escort:{ } escort } d } party || d.Visit!=visit || _binding==null)
+                    return null;
+                var role=owner._inWorld[_binding.SelectionId].Character.Character;
+                int seat=Array.FindIndex(party.Seats,s=>s?.Member.SelectionId==_binding.SelectionId);
+                if (seat<0) return null;
+                try { return escort.Deliver(role,owner.DungeonStore,channel,owner.Effects(channel).Value(2),seat); }
+                catch (Microsoft.Data.Sqlite.SqliteException) { escort.Retry(now); throw; }
+            }
+        }
+        internal void MoveEscort(Guid visit,EscortMovement move)
+        {
+            lock(owner._worldGate)
+            {
+                if (CurrentParty is not { Dungeon:{ Run.Escort:{ } escort } d } party || d.Visit!=visit ||
+                    _binding==null || !d.Members.Contains(_binding.SelectionId)) return;
+                if (escort.Move(move,party.Leader.Member.SelectionId==_binding.SelectionId) is { } packet)
+                    foreach (var peer in d.Present(party)) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
+            }
+        }
+        internal void TickPartyEscort(Guid visit,long now)
+        {
+            lock(owner._worldGate)
+            {
+                if (CurrentParty is not { Dungeon:{ Run.Escort:{ } escort } d } party || d.Visit!=visit) return;
+                foreach (var packet in escort.Tick(now))
+                    foreach (var peer in d.Present(party)) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
+            }
+        }
+        internal DungeonMerchant? PartyMerchant(Guid visit)
+        {
+            lock (owner._worldGate)
+                return CurrentParty?.Dungeon is { } dungeon && dungeon.Visit == visit &&
+                    dungeon.Members.Contains(_binding!.SelectionId) ? dungeon.Run?.Merchant : null;
+        }
+        internal (byte[] Reply, LoadedCharacter? Loaded, int Slot) PartyMission(Guid visit, CommandType command, byte[] body)
+        {
+            lock (owner._worldGate)
+            {
+                if (CurrentParty?.Dungeon is not { Run.Mission: { } mission } dungeon || dungeon.Visit != visit ||
+                    _binding == null || !dungeon.Members.Contains(_binding.SelectionId)) return ([0,1],null,-1);
+                var role = owner._inWorld[_binding.SelectionId].Character.Character;
+                return mission.Handle(command,body,owner.DungeonStore,role,dungeon.Lease.Resources,
+                    dungeon.Run.Current,owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds());
+            }
+        }
+
+        internal byte? OpenPartyDungeon(NativePvfRuntime.Lease request, CharacterDisplayRules display)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party == null || party.Dungeon == null && party.Members.Count() == 1) return null;
+                if (party.Dungeon != null || party.Leader.Member.SelectionId != _binding!.SelectionId) return 0;
+                var peers = party.Members.Select(m => owner._inWorld[m.Member.SelectionId]).ToArray();
+                if (peers.Any(p => p.Member.InDungeon || p.Member.Village != _binding.Village || p.Member.Area != _binding.Area
+                    || owner._trades.ContainsKey(p.Member.SelectionId))) return 21;
+                var resources = request.Resources;
+                var members = peers.Select(p => new WorldPackets.DungeonMember(
+                    owner.DungeonStore.LoadCharacter(p.Account.Id,p.Member.CharacterId,resources.Templates[p.Character.Character.Job],resources.Archive),
+                    p.Member.WorldUid, p.Visibility,
+                    owner.DungeonStore.CharacterManage(p.Account.Id, resources.CharacterManage).Level,
+                    checked((byte)Array.FindIndex(party.Seats,s=>s?.Member.SelectionId==p.Member.SelectionId)))).ToArray();
+                var packets = WorldPackets.EnterDungeonSelection(members, (byte)party.ManagerSeat, display, resources.Archive,
+                    owner.DungeonStore.BloodJackpot(),party.Leader.Character,
+                    resources.HellParty.Percentage(party.HellGauge ??= resources.HellParty.InitialGauge));
+                var dungeon = new PartyDungeon(request.Retain(), peers.Select(p => p.Member.SelectionId));
+                party.Dungeon = dungeon;
+                foreach (var peer in peers) Post(peer.Member, dungeon, PartyDungeonPhase.Selector, packets);
+                return 0;
+            }
+        }
+
+        internal NativePvfRuntime.Lease? AcquirePartyDungeon(Guid visit)
+        {
+            lock (owner._worldGate)
+                return CurrentParty?.Dungeon is { } dungeon && dungeon.Visit == visit && dungeon.Members.Contains(_binding!.SelectionId)
+                    ? dungeon.Lease.Retain() : null;
+        }
+
+        internal (byte Error, byte Seat) StartPartyDungeon(Guid visit, ushort dungeonId, byte difficulty,
+            Func<TutorialScene, TutorialRun> createRun,List<byte>? hellMissing=null)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party?.Dungeon is not { } dungeon || dungeon.Visit != visit || dungeon.Run != null
+                    || party.Leader.Member.SelectionId != _binding!.SelectionId) return (0, 0);
+                return PreparePartyEntry(party, dungeon, dungeonId, difficulty, createRun, null,hellMissing);
+            }
+        }
+
+        private (byte Error, byte Seat) PreparePartyEntry(Recruitment party, PartyDungeon dungeon, ushort dungeonId,
+            byte difficulty, Func<TutorialScene, TutorialRun> createRun, Action? joined,List<byte>? hellMissing=null)
+        {
+                var resources = dungeon.Lease.Resources;
+                if (resources.Tower.IsFloor(dungeonId)) return (171,0);
+                if (!resources.Dungeons.Index.ContainsKey(dungeonId) || resources.GlobalTutorials.IsDungeon(dungeonId)
+                    || resources.Templates.Keys.Any(job => NativeTutorial.DungeonIdFor(job) == dungeonId)) return (21, 0);
+                var definition = resources.Dungeons.Get(dungeonId);
+                var seats = party.Seats.Select((peer, seat) => (peer, seat)).Where(p => p.peer != null).ToArray();
+                var members = seats.Select(p => ((byte)p.seat, p.peer!.Character.Character)).ToArray();
+                TutorialRun? run = null;
+                IReadOnlyList<NativePacket> packets = [];
+                var strikers = new List<(ushort,SelectedStriker)>();
+                foreach (var (peer, _) in seats)
+                    if (owner.DungeonStore.RestoreStriker(peer!.Character.Character,resources) is { } companion)
+                        strikers.Add((peer.Member.WorldUid,companion));
+                var result = owner.DungeonStore.TryEnterPartyDungeon(resources, definition, difficulty, members, loaded =>
+                {
+                    var leader = loaded.Single(p => p.Character.Id == party.Leader.Member.CharacterId);
+                    var world = resources.WorldMaps.AtArea(resources.Towns,leader.State.Village,leader.State.Area);
+                    bool randomHell = hellMissing==null && resources.HellParty.RandomEncounter(
+                        party.HellGauge ?? resources.HellParty.InitialGauge,definition,world,loaded);
+                    var scene = NativeSoloDungeon.Load(resources, leader, definition, difficulty, owner.DungeonStore.DungeonMonsterEvent, loaded,
+                        hell:hellMissing!=null,randomHell:randomHell);
+                    run = createRun(scene);
+                    if (scene.EscortCart != null)
+                    {
+                        run.Escort = new(resources,run);
+                        foreach (var (peer,_) in seats) run.Escort.AddMember(peer!.Member.CharacterId,peer.Member.WorldUid);
+                    }
+                    run.Merchant = new(resources, definition);
+                    run.Mission = owner.DungeonStore.PrepareMission(resources, run.Scene, leader.Character.Id);
+                    packets = [run.Merchant.Spawn(), ..WorldPackets.StartTutorialDungeon(run.Scene, run.Current, run.Mission)];
+                    if (strikers.Count != 0)
+                        packets = [..packets,new(0,(ushort)NotificationType.ENUM_NOTIPACKET_TAG_CHARACTER_INFO,
+                            WorldPackets.Strikers(strikers,default,resources))];
+                    run.AwaitRoomLoad(owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds(), 0);
+                },hellMissing);
+                if (result.Error != 0) return (result.Error, result.Seat);
+                dungeon.Run = run;
+                joined?.Invoke();
+                if(run!.Scene.HellDifficulty!=0)
+                {
+                    party.HellGauge=resources.HellParty.AfterEntry(party.HellGauge ?? resources.HellParty.InitialGauge);
+                    SendParty(party,NotificationType.ENUM_NOTIPACKET_HELLPARTY_VALUE,BitConverter.GetBytes(resources.HellParty.Percentage(party.HellGauge.Value)));
+                }
+                for (int i = 0; i < seats.Length; i++)
+                {
+                    var binding=seats[i].peer!.Member;
+                    if(hellMissing!=null) binding.Queue.TryWrite(new NativeTradeInventoryReload(binding.SelectionId));
+                    Post(binding, dungeon, PartyDungeonPhase.FirstRoom, packets, result.Refills[i]);
+                }
+                return (0, 0);
+        }
+
+        internal (bool Accepted, bool MissingTicket, int? Slot, LoadedCharacter? Owner,bool CountChanged) LoadPartyRoom(Guid visit)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party?.Dungeon is not { Run: { } run } dungeon || dungeon.Visit != visit || run.Current.Loaded
+                    || !dungeon.Members.Contains(_binding!.SelectionId) || dungeon.Loaded.Contains(_binding.SelectionId)) return default;
+                var resources = dungeon.Lease.Resources;
+                (LoadedCharacter? Owner, int? Slot) charge = default;
+                var definition=resources.Dungeons.Get(run.Scene.DungeonId);
+                if (!run.HasEnteredDungeon && (definition.RequiredItem is { Consume:true } || definition.DeclaredTags.Contains("[dimension dungeon]")))
+                {
+                    var role = owner._inWorld[_binding.SelectionId].Character.Character;
+                    var admission = owner.DungeonStore.FinishDungeonAdmission(_account, role.Id, resources.Templates[role.Job],
+                        resources.Archive,definition);
+                    charge=(admission.Owner,admission.Slot);
+                    if (!admission.Accepted) return (false,true,null,charge.Owner,false);
+                }
+                dungeon.Loaded.Add(_binding.SelectionId);
+                owner.CompletePartyLoad(party, dungeon);
+                return (true, false, charge.Slot, charge.Owner,charge.Owner!=null && definition.DeclaredTags.Contains("[dimension dungeon]"));
+            }
+        }
+
+        internal bool ReportPartyKill(Guid visit, TutorialDieMonsterRequest death)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party?.Dungeon is not { Run: { } run } dungeon || dungeon.Visit != visit ||
+                    !dungeon.Members.Contains(_binding!.SelectionId) || !run.CanKill(death, out var mob) || mob == null) return false;
+                var peers = dungeon.Present(party).Select(p => owner._inWorld[p.Member.SelectionId]).ToArray();
+                var reporter = owner._inWorld[_binding.SelectionId].Character;
+                var resources = dungeon.Lease.Resources;
+                var lootLuck=new NativeLootLuck(peers.Select(p=>((int)p.Character.Character.Level,p.Character.State.LuckPoint)));
+                var drops = run.GenerateMonsterDrops(death, mob, reporter.Character.Level, reporter.State.Money,
+                    reporter.State.LuckPoint, partyLuck: lootLuck.Points,lootLuck:lootLuck,
+                    standardDropRate:owner.Effects(serverGroup,channelId).MonsterDropRate(owner.DungeonStore.MonsterTableRatio),
+                    tableRatio:owner.DungeonStore.MonsterTableRatio);
+                var prepared = run.PrepareGroundItems(drops, checked((ushort)mob.Id), amplifierResolved: true);
+                var dropList = MonsterDropPackets.DropList(prepared, NativeItemCatalog.For(resources.Archive));
+                var awards = owner.DungeonStore.AwardMonsterKill(peers.Select(p => (p.Account.Id, p.Character.Character.Id,
+                    p.Character.Character.Job)).ToArray(), resources, run.Scene, mob,death.SuppressRewards == 0,lootLuck,run.Escort is { Started:true,Complete:false });
+                if (!run.TryKill(death, out _) || !run.CommitGroundItems(prepared))
+                    throw new InvalidOperationException("队伍击杀与房间锁状态不一致。");
+                byte keys = unchecked((byte)run.KeyCount);
+                byte[] dead = MonsterDropPackets.DieMonster(death.MonsterUniqueId, mob.Kind, dropList, keys);
+                bool clear = run.TryComplete();
+                if(clear && run.Scene.HellDifficulty==0 && run.Scene.Width+run.Scene.Height>3)
+                {
+                    int levelGap=Math.Abs(run.Scene.BasisLevel-peers.Max(p=>(int)p.Character.Character.Level));
+                    bool ancient=resources.Dungeons.Get(run.Scene.DungeonId).DeclaredTags.Contains("[ancient dungeon]");
+                    party.HellGauge=resources.HellParty.AfterClear(party.HellGauge ?? resources.HellParty.InitialGauge,
+                        levelGap,peers.Length,run.Scene.Difficulty,ancient);
+                    SendParty(party,NotificationType.ENUM_NOTIPACKET_HELLPARTY_VALUE,BitConverter.GetBytes(resources.HellParty.Percentage(party.HellGauge.Value)));
+                }
+                for (int i = 0; i < peers.Length; i++)
+                {
+                    var peer = peers[i].Member;
+                    peer.Queue.TryWrite(new PartyHuntingAward(peer.SelectionId, visit, awards[i].Award, awards[i].QuestItems));
+                    Notify(peer, NotificationType.ENUM_NOTIPACKET_DIE_MONSTER, dead);
+                    if (NativeDungeonKillStatistics.MonsterRole(mob.Kind) == 1)
+                        Notify(peer, NotificationType.ENUM_NOTIPACKET_KEY_COUNT, [keys]);
+                    if (clear)
+                    {
+                        Notify(peer, NotificationType.ENUM_NOTIPACKET_ENABLE_CLEAR_DUNGEON, []);
+                        if (run.Merchant?.OpenStock(peer.CharacterId, owner.DungeonStore.SecretShopEvent) is { } menu)
+                            Notify(peer, (NotificationType)menu.Id, menu.Body);
+                    }
+                }
+                return true;
+            }
+        }
+
+        internal byte MovePartyRoom(Guid visit, TutorialMoveMapRequest move)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party?.Dungeon is not { Run: { } run } dungeon || dungeon.Visit != visit ||
+                    !dungeon.Members.Contains(_binding!.SelectionId)) return 19;
+                var peers = dungeon.Present(party).ToArray();
+                bool[] refills = new bool[peers.Length];
+                if (dungeon.Vote is { } pending) FinishRouting(party,dungeon,pending,0);
+                NativePacket? packet = null;
+                byte error = run.Move(move, room =>
+                {
+                    packet = WorldPackets.MoveTutorialDungeon(run.Scene, room, run.Mission);
+                    if (!run.Scene.NoFatigue) refills = owner.DungeonStore.ChargePartyRoom(
+                        peers.Select(p => p.Character.Character).ToArray(), dungeon.Lease.Resources,run.Scene.DungeonId);
+                });
+                if (error != 0) return error;
+                packet ??= WorldPackets.MoveTutorialDungeon(run.Scene, run.Current, run.Mission);
+                dungeon.Loaded.Clear();
+                run.AwaitRoomLoad(owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds(), 0);
+                for (int i = 0; i < peers.Length; i++)
+                    Post(peers[i].Member, dungeon, PartyDungeonPhase.NextRoom, [packet], refills[i]);
+                return 0;
+            }
+        }
+
+        internal bool PartyLoadMissing(Guid visit)
+        {
+            lock (owner._worldGate)
+                return CurrentParty?.Dungeon is { } dungeon && dungeon.Visit == visit && !dungeon.Loaded.Contains(_binding!.SelectionId);
+        }
+
+        internal TutorialBossCheckResult PartyBossCheck(Guid visit, TutorialBossCheckRequest request)
+        {
+            lock (owner._worldGate)
+                return CurrentParty?.Dungeon is { Run: { } run } dungeon && dungeon.Visit == visit && dungeon.Members.Contains(_binding!.SelectionId)
+                    ? run.CheckBossDeath(request) : default;
+        }
+
+        internal void ScorePartyDungeon(Guid visit, PlayResultReport report, ChannelDefinition channel)
+        {
+            lock (owner._worldGate)
+            {
+                var party = CurrentParty;
+                if (party?.Dungeon is not { Run: { CanReportResult: true } run } dungeon || dungeon.Visit != visit ||
+                    dungeon.ScoreSent || party.Leader.Member.SelectionId != _binding!.SelectionId) return;
+                var resources = dungeon.Lease.Resources;
+                var peers = dungeon.Present(party).Select(p => owner._inWorld[p.Member.SelectionId]).ToArray();
+                var result = NativeDungeonResult.FromCompletedRun(run, resources.Ranks, report, peers.Length);
+                var context = run.Kills.GoldContext(run.Scene.BasisLevel, peers.Length, result.Difficulty, resources.Ranks.RewardBonusIndex(result.GradeScore));
+                var gold = resources.Economy.GenerateClearGold(resources.ClearRewards, context, NativeLibcRandom.Shared);
+                var characters = peers.Select(p => owner.DungeonStore.LoadCharacter(p.Account.Id,p.Member.CharacterId,
+                    resources.Templates[p.Character.Character.Job], resources.Archive)).ToArray();
+                var luck = characters.Select(p => p.State.LuckPoint).ToArray();
+                var members = new NativeDungeonMemberPreparation?[party.Seats.Length];
+                var plan = new NativeSoloClearPlan(report,0);
+                float globalExperience=owner.Effects(channel).Value(2);
+                for (int i = 0; i < peers.Length; i++)
+                {
+                    var p = peers[i];
+                    int seat = Array.FindIndex(party.Seats, s => s?.Member.SelectionId == p.Member.SelectionId);
+                    members[seat] = plan.GenerateMember(run,result,characters[i],channel,resources,owner.DungeonStore.MonsterRewards,
+                        owner.DungeonStore.ClearRewardEvents,owner.DungeonStore.CharacterManage(p.Account.Id,resources.CharacterManage),
+                        p.Member.WorldUid,luck,gold[i],globalExperience);
+                }
+                var prepared = owner.DungeonStore.PrepareDungeonClear(run,result,resources.Archive,resources.Templates,members,
+                    owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());
+                byte[] score = DungeonResultPackets.PlayResult(result,peers.Select(p => (p.Member.WorldUid,
+                    prepared.BestTimes.Single(b => b.Loaded.Character.Id == p.Member.CharacterId))).ToArray());
+                dungeon.ScoreSent = true;
+                int hellPercent=resources.HellParty.Percentage(party.HellGauge ?? resources.HellParty.InitialGauge);
+                foreach (var p in peers) p.Member.Queue.TryWrite(new PartyClearNotice(p.Member.SelectionId,visit,run.InstanceId,score,prepared,hellPercent));
+            }
+        }
+
+        internal void LeavePartyDungeon(Guid visit)
+        {
+            lock (owner._worldGate)
+                if (CurrentParty is { Dungeon: { } dungeon } party && dungeon.Visit == visit)
+                    owner.RemoveDungeonMember(party, _binding!);
+        }
+    }
+}

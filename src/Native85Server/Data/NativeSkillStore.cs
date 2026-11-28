@@ -11,6 +11,68 @@ internal sealed record NativeSkillBuyResult(LoadedCharacter Loaded, byte Error, 
 
 internal sealed partial class LocalStore
 {
+    internal (LoadedCharacter? Owner,byte Error,byte Tree) ResetSkills(LocalCharacter role,NativePvfResources resources,
+        byte requested)
+    {
+        using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
+        var template=resources.Templates[role.Job];
+        var owner=LoadCharacter(db,tx,role.AccountId,role.Id,template,resources.Archive);
+        if (!owner.State.MatchesSkillTree(requested)) return (null,19,0);
+        byte tree=owner.State.SkillTreeIndex==1 ? (byte)1 : (byte)0;
+        bool fair=owner.State.DungeonSkillData!=null;
+        if(fair && owner.Character.PvpRecord.Grade<=9) return (null,12,tree);
+        var initial=fair ? NativeFairSkillRules.For(resources.Archive).Tree(owner,resources.Archive,true)
+            : NativeCharacterSkillGrants.For(resources.Archive).InitialDungeonTree(owner,template);
+        // clear_all_skills clears the SP and mastered skills. _ResetSFPoint only writes above level 49.
+        var state=owner.State with { Skills=initial.Skills, Sp=initial.Sp, Sfp=!fair && owner.Character.Level>49 ? initial.Sfp : owner.State.Sfp };
+        if (role.Job==NativeComboSkills.Job && state.ComboTrees.ContainsKey(tree))
+        {
+            var combos=state.ComboTrees.ToDictionary();
+            combos.Remove(tree); state=state with {ComboTrees=combos};
+        }
+        ValidateWorldState(role,state); SaveWorldDocument(db,tx,role.Id,state); tx.Commit();
+        return (owner with {State=state},0,tree);
+    }
+
+    internal (LoadedCharacter Owner, bool Switched) SwitchSkillTree(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, sbyte expected)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            if (expected is not (0 or 1) || expected != owner.State.SkillTreeIndex) return (owner, false);
+            var current = owner.State.ActiveSkillTree();
+            var next = owner.State.InactiveSkillTree!;
+            var state = owner.State with { Skills = next.Skills, Sp = next.Sp, Sfp = next.Sfp, InactiveSkillTree = current,
+                SkillTreeIndex = (sbyte)(1 - expected) };
+            ValidateWorldState(owner.Character, state);
+            SaveWorldDocument(db, tx, characterId, state);
+            tx.Commit();
+            return (owner with { State = state }, true);
+        }
+    }
+
+    internal LoadedCharacter RefreshSkillTrees(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, List<NativeTreeRefund> refunds, bool pvpSkillTree)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var grants = NativeCharacterSkillGrants.For(archive);
+            var state = pvpSkillTree ? grants.ReconcileAwakening(owner.Character, owner.State) : grants.ReconcileOwnedSkills(owner.Character, owner.State, refunds);
+            if (!ReferenceEquals(owner.State, state))
+            {
+                ValidateWorldState(owner.Character, state);
+                SaveWorldDocument(db, tx, characterId, state);
+            }
+            tx.Commit();
+            return owner with { State = state };
+        }
+    }
+
     internal (LoadedCharacter Loaded, ushort Error) SetSkillCommands(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, SkillCommandChange[]? changes)
     {
@@ -73,7 +135,7 @@ internal sealed partial class LocalStore
         NativeSkillBuyResult Reject(byte error, byte id, byte refundReason = 0) =>
             new(loaded, error, id, []) { RefundReason = refundReason };
         if (request.Entries.Length is 0 or > 70) throw new InvalidDataException("原生技能学习请求数量无效。");
-        if (loaded.State.SkillTreeIndex == 1 || request.Tree == 1) return Reject(19, request.Entries[0].Id);
+        if (!loaded.State.MatchesSkillTree(request.Tree)) return Reject(19, request.Entries[0].Id);
         var catalog = NativeSkillCatalog.For(archive);
         var slots = loaded.State.Skills.ToDictionary(skill => (int)skill.Slot);
         var ownedSkills = slots.Values.Where(skill => NativeSkillCatalog.SlotGroup(skill.Slot) != 4);
@@ -81,8 +143,6 @@ internal sealed partial class LocalStore
         if (duplicate != null) return Reject(21, duplicate.Key);
         var changes = new List<WorldSkill>(); int sp = loaded.State.Sp, sfp = loaded.State.Sfp;
         IReadOnlyDictionary<byte, int>? mandatory = null;
-        static IEnumerable<int> Storage(int group) => Enumerable.Range(6, 192)
-            .Where(slot => group != 4 && NativeSkillCatalog.SlotGroup(slot) == group);
         // PVF updates can reclassify an already learned skill after its slot was saved.
         WorldSkill? Find(byte id) => ownedSkills.FirstOrDefault(skill => skill.Id == id);
         foreach (var entry in request.Entries)
@@ -116,7 +176,7 @@ internal sealed partial class LocalStore
                         return Reject(21, entry.Id, 20);
                 }
                 int refund = rules.Cost(remaining, oldLevel, first, second);
-                if (refund < 0 || (long)(rules.Special ? sfp : sp) + refund > ushort.MaxValue) return Reject(1, entry.Id);
+                if (refund < 0 || (long)(rules.Special ? sfp : sp) + refund > int.MaxValue) return Reject(1, entry.Id);
                 if (rules.Special) sfp += refund; else sp += refund;
                 if (remaining == 0) slots.Remove(slot);
                 else slots[slot] = slots[slot] with { Level = checked((byte)remaining) };
@@ -132,9 +192,9 @@ internal sealed partial class LocalStore
             if (!rules.CanLearn(effectiveLevel, first, second, target)) return Reject(18, entry.Id);
             foreach (var prerequisite in rules.Prerequisites)
             {
-                if (catalog.Find(loaded.Character.Job, prerequisite.Skill) == null)
-                    throw new InvalidDataException($"技能 {skill.Resource} 缺少前置技能资源 {prerequisite.Skill}。");
-                if (Find(prerequisite.Skill) is not { } prerequisiteSkill || prerequisiteSkill.Level < prerequisite.Level)
+                var required = catalog.Find(loaded.Character.Job, prerequisite.Skill)
+                    ?? throw new InvalidDataException($"技能 {skill.Resource} 缺少前置技能资源 {prerequisite.Skill}。");
+                if (!required.IsMastered(slots, prerequisite.Level, checkExtensionBeforeGroup: false))
                     return Reject(18, entry.Id);
             }
             int cost = rules.Cost(oldLevel, target, first, second);
@@ -142,9 +202,7 @@ internal sealed partial class LocalStore
             if ((rules.Special ? sfp : sp) < cost) return Reject(22, entry.Id);
             if (slot < 0)
             {
-                IEnumerable<int> order = skill.Active && loaded.Character.Job != 9
-                    ? Enumerable.Range(0, 6).Concat(Enumerable.Range(198, 6)).Concat(Storage(skill.Group)) : Storage(skill.Group);
-                slot = order.FirstOrDefault(candidate => !slots.ContainsKey(candidate), -1);
+                slot = skill.FindFreeSlot(loaded.Character.Job, slots.Keys.ToHashSet());
                 if (slot < 0) return Reject(21, entry.Id);
             }
             if (rules.Special) sfp -= cost; else sp -= cost;
@@ -164,8 +222,7 @@ internal sealed partial class LocalStore
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             NativeSkillMoveResult Reject(byte error) => new(loaded, error);
-            // The independent second skill-tree data model is not present yet.
-            if (loaded.State.SkillTreeIndex == 1 || request.Tree == 1) return Reject(19);
+            if (!loaded.State.MatchesSkillTree(request.Tree)) return Reject(19);
             if (loaded.Character.Job == 9 && (request.Source <= 5 || request.Destination <= 5)) return Reject(19);
             var source = loaded.State.Skills.SingleOrDefault(skill => skill.Slot == request.Source);
             var destination = loaded.State.Skills.SingleOrDefault(skill => skill.Slot == request.Destination);
@@ -186,6 +243,7 @@ internal sealed partial class LocalStore
             if (source != null) skills.Add(source with { Slot = request.Destination });
             if (destination != null) skills.Add(destination with { Slot = request.Source });
             var updated = loaded.State with { Skills = skills.OrderBy(skill => skill.Slot).ToArray() };
+            updated=NativeComboSkills.RemoveExtensionDuplicates(updated,template);
             ValidateWorldState(loaded.Character, updated);
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
             return new(loaded with { State = updated }, 0);

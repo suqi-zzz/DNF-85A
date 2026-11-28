@@ -177,7 +177,7 @@ internal static class NativeMailSelfTest
             Location = "mail", Attributes = 7, Durability = 3, SealState = 1,
             Identity = new NativeItemIdentity(1, checked((int)now.ToUnixTimeSeconds()), 317)
         };
-        int[] slots = boots.StorageSlots(initial.InventoryCapacity).ToArray();
+        int[] slots = boots.StorageSlots(initial.InventoryCapacity).Concat(Enumerable.Range(3, 6)).ToArray();
         long created = now.ToUnixTimeSeconds();
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
         db.Open();
@@ -617,7 +617,8 @@ internal static class NativeMailSelfTest
         }
 
         string changedStoragePath = Path.Combine(directory, "mail-attachment-changed-storage.pvf");
-        byte[] feedScript = NativePvfFixture.ChangeStringAfter(archive, item.Resource, "[stackable type]", 1, "[feed]");
+        byte[] feedScript = NativePvfFixture.AppendCopiedSection(archive, item.Resource, "[stackable type]",
+            [new(7, NativePvfFixture.StringIndex(archive, "[feed]"), null), new(2, 0, null)], archive.Read(item.Resource));
         var (table, tagIndex) = NativePvfFixture.AppendTableString(archive, "[packagable]");
         feedScript = NativePvfFixture.AppendNumericSetting(feedScript, tagIndex, 2, 0);
         feedScript = NativePvfFixture.AppendNumericSetting(feedScript, tagIndex, 4, BitConverter.SingleToUInt32Bits(1.75f));
@@ -651,7 +652,7 @@ internal static class NativeMailSelfTest
                 && store.Create(feedReceiver, feedName, template) == 0, "create owners of the isolated feed shipment");
             int from = store.Characters(feedSender.Id).Single().Id, to = store.Characters(feedReceiver.Id).Single().Id;
             var bag = store.LoadCharacter(feedSender.Id, from, template, changedStorage).State;
-            Check(LocalStore.TryInsertCreatureFeed(bag, source with { Count = 5 }, definition, out bag, out int feedSlot),
+            Check(LocalStore.TryInsertCreatureSupply(bag, source with { Count = 5 }, definition, out bag, out int feedSlot),
                 "stage a packagable feed in the creature inventory selected by the new PVF");
             Set(path, from, bag with { Money = 5000 });
             var singleFeed = new NativeMailSendRequest(feedName, 0, 7, checked((short)feedSlot), (uint)item.Id, 2, [], 0);
@@ -1034,14 +1035,20 @@ internal static class NativeMailSelfTest
                 $"job{job}: incompatible full stacks reject after partial preflight without losing metadata, quantity, money or claimability");
             int releasedSlot = slots[^1];
             Set(path, receiver.Id, fullBefore with { Items = fullBefore.Items.Where(item => item.Location != "main" || item.Slot != releasedSlot).ToArray() });
+            var firstStackFull = store.ClaimMail(target.Id, receiver.Id, template, archive, (uint)fullSent.PostalId, now.ToUnixTimeSeconds());
+            Check(firstStackFull.Error == 4 && !PostalClaimed(path, fullSent.PostalId) && firstStackFull.Loaded.State.Money == 10000,
+                $"job{job}: another empty slot cannot split a parcel across a nearly full matching stack");
+            var space = firstStackFull.Loaded.State;
+            Set(path, receiver.Id, space with { Items = space.Items.Select(item =>
+                item.Location == "main" && item.Slot == slots[0] ? item with { Count = candidate.StackLimit - 2 } : item).ToArray() });
             var retried = store.ClaimMail(target.Id, receiver.Id, template, archive, (uint)fullSent.PostalId, now.ToUnixTimeSeconds());
             var retained = retried.Loaded.State.Items.Single(item => item.Location == "main" && item.Slot == slots[0]);
-            var separate = retried.Loaded.State.Items.Single(item => item.Location == "main" && item.Slot == releasedSlot);
             Check(retried.Error == 0 && retried.Loaded.State.Money == 10137
                 && retained.Count == candidate.StackLimit && retained.Durability == 123
-                && separate.Count == 1 && separate.Durability == 123 && separate.AdditionalInfo == outgoing.AdditionalInfo
-                && separate.Identity == outgoing.Identity && PostalClaimed(path, fullSent.PostalId),
-                $"job{job}: freeing a slot allows the same unclaimed attachment to complete with its metadata intact");
+                && !retried.Loaded.State.Items.Any(item => item.Location == "main" && item.Slot == releasedSlot)
+                && retained.AdditionalInfo == outgoing.AdditionalInfo && retained.Identity == outgoing.Identity
+                && retried.Slots.SequenceEqual([0, slots[0]]) && PostalClaimed(path, fullSent.PostalId),
+                $"job{job}: freeing room in the matching stack delivers the whole parcel and attached money once");
         }
         Console.WriteLine("PASS all12 jobs: mail preserves differing stack metadata, compatible merges, full-capacity rollback and retry");
     }

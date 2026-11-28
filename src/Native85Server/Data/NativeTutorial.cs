@@ -1,7 +1,18 @@
 namespace Native85Server.Data;
 
-internal sealed record TutorialMonster(int Id, byte Level, byte Kind, byte Team, byte SpawnOrder,
-    byte SpecificDropCount = 1, byte RandomDropCount = 1);
+internal sealed record TutorialMonster(int Id, byte Level, byte Kind, byte Team, int SpawnOrder,
+    byte SpecificDropCount = 1, byte RandomDropCount = 1)
+{
+    internal byte? SpecialObjectIndex { get; init; }
+    internal string SpawnRule {get;init;}="[fixed]";
+    internal ushort HellGroupOrder {get;init;}
+    internal byte HellDifficulty {get;init;}
+    internal int Copies(int members)=>SpawnRule switch { "[ratio]"=>members, "[half]" when members>2=>2, _=>1 };
+    internal bool IsNamed => Id is >= 50000 and <= 51000 or >= 56000 and <= 60000;
+    internal bool ChampionCandidate => Kind == 0 && !IsNamed;
+}
+internal readonly record struct NativeMapChampionCount(int Count, bool Fixed);
+internal readonly record struct NativeMapMonsterAction(int MonsterId, int Level, int Numerator, int Denominator, byte ObjectIndex);
 internal sealed record TutorialMapGeometry(int[] PathGatePositions, int[] PathGateRecognizeRanges);
 internal sealed record NativeSpecialPassiveItemDrop(int AssignmentIndex, sbyte AssignedItemCount,
     sbyte RandomDropCount, sbyte PacketValue01);
@@ -27,7 +38,50 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     internal IReadOnlyDictionary<int, NativeSpecialPassiveItemDrop[]> SpecialPassiveItemDrops { get; init; }
         = new Dictionary<int, NativeSpecialPassiveItemDrop[]>();
     internal bool QuestMaze { get; init; }
+    internal IReadOnlyList<NativeDungeonClearCondition> ClearConditions { get; init; } = [];
+    internal IReadOnlyList<NativeBossRoomHunt> BossRoomHunts { get; init; } = [];
+    internal IReadOnlyDictionary<(int, int), List<int>> BossHuntPlacements { get; init; } = new Dictionary<(int, int), List<int>>();
+    internal IReadOnlyDictionary<int, TutorialMonster[]> ConditionalMonsters { get; init; } = new Dictionary<int, TutorialMonster[]>();
+    internal TutorialMonster[] RoomMonsters(int x, int y, int mapId)
+    {
+        if (!Monsters.TryGetValue(mapId, out var ordinary))
+            throw new InvalidDataException($"地图 {mapId} 缺少本局的怪物定义。");
+        if (!BossHuntPlacements.TryGetValue((x, y), out var ids)) return ordinary;
+        var result = new List<TutorialMonster>(ordinary);
+        foreach (int id in ids)
+            foreach (var monster in ConditionalMonsters[mapId])
+                if (monster.Id == id)
+                {
+                    if (result.Count >= byte.MaxValue) throw new InvalidDataException($"地图 {mapId} 的条件怪物数量超过客户端上限。");
+                    result.Add(monster);
+                }
+        return result.ToArray();
+    }
+    internal IReadOnlyDictionary<int, HashSet<int>> MapPassiveObjectIds { get; init; } = new Dictionary<int, HashSet<int>>();
     internal bool OrdinaryDungeon { get; init; }
+    internal byte HellDifficulty {get;init;}
+    internal byte HellEvent {get;init;}
+    internal (int X,int Y)? SealCell {get;init;}
+    internal bool MarbleDungeon { get; init; }
+    internal int TowerFloor { get; init; }
+    internal NativeEscortCart? EscortCart { get; init; }
+    internal TowerApcProfile? TowerApc { get; init; }
+    internal IReadOnlyDictionary<(int X, int Y), NativeDungeonEventMonster> EventMonsters { get; init; } =
+        new Dictionary<(int, int), NativeDungeonEventMonster>();
+    internal IReadOnlyDictionary<int, int> EventMonsterPositions { get; init; } = new Dictionary<int, int>();
+    internal TutorialMonster[] EventActors(int x, int y, int mapId, int existingMonsterCount)
+    {
+        int positions = EventMonsterPositions.GetValueOrDefault(mapId);
+        if (positions == 0 || !EventMonsters.TryGetValue((x, y), out var row)) return [];
+        int count = Math.Clamp(row.Count, 0, existingMonsterCount);
+        var actors = new TutorialMonster[count];
+        for (int i = 0; i < actors.Length; i++)
+            actors[i] = new(row.MonsterId, checked((byte)BasisLevel), 0, 100, 10000 + i % positions, row.SpecificDrops, row.RandomDrops);
+        return actors;
+    }
+    internal byte Difficulty { get; init; }
+    internal IReadOnlyDictionary<int, NativeMapChampionCount> MapChampions { get; init; }
+        = new Dictionary<int, NativeMapChampionCount>();
     internal bool MoveMapEvenEnemy { get; init; }
     internal required NativeDungeonKillRules KillRules { get; init; }
     internal required string ArchiveHash { get; init; }

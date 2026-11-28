@@ -68,9 +68,9 @@ internal sealed partial class LocalStore
                 || (!definition.Repeatable && loaded.State.ClearedQuests[request.QuestId] != 0)
                 || request.Multiplier <= 0 || (definition.Grade != 4 && request.Multiplier != 1)) return Reject(22);
             int multiplier = request.Multiplier;
-            if (definition.RewardType != "[item]" || definition.HasComplexReward
-                || !definition.ChecksOwnedItemIndex && definition.TriggerType is not ("[seeking]" or "[seek n meet npc]" or "[condition under clear]" or "[hunt monster]" or "[clear map]" or "[meet npc]"
-                    or "[hunt enemy]" or "[use item]" or "[amplify item]"))
+            if (definition.RewardType is not ("[item]" or "[slot expansion]" or "[ridable]" or "[hell challenge]" or "[expert job]" or "[grow type]" or "[awakening type]" or "[title]" or "[creature evolution]")
+                || !definition.ChecksOwnedItemIndex && !definition.ReportsPvpAction && definition.TriggerType is not ("[seeking]" or "[seek n meet npc]" or "[condition under clear]" or "[hunt monster]" or "[clear map]" or "[meet npc]" or "[pvp rank]"
+                    or "[hunt enemy]" or "[use item]" or "[amplify item]" or "[disjoint item]" or "[custom quest]"))
                 throw new InvalidDataException("该任务的条件扣物或选择/特殊奖励尚待对应原生 owner，本次未领奖。");
             var deliver = definition.RewardsFor(loaded).Select(item => item.ItemId == 0
                 ? item : item with { Count = ScaleQuestQuantity(item.Count, multiplier) }).ToList();
@@ -127,21 +127,55 @@ internal sealed partial class LocalStore
                 Money = checked(inserted.State.Money + moneyAdded),
                 QuestPoints = (int)questPoints,
                 QuestPieces = (int)questPieces,
+                ExpandedEquipmentSlots = (byte)(inserted.State.ExpandedEquipmentSlots |
+                    (definition.EquipmentSlotReward switch { 21 => 1, 22 => 2, _ => 0 })),
                 ClearedQuests = cleared,
                 ActiveQuests = inserted.State.ActiveQuests.Where(quest => quest.QuestId != request.QuestId).ToArray(),
                 UrgentQuestIndex = definition.Grade == 8 ? null : inserted.State.UrgentQuestIndex
             };
+            if (definition.RewardType == "[expert job]")
+            {
+                if (definition.RewardData is not [>= 1 and <= 4] || upgraded.Character.Level < definition.MinimumLevel) return Reject(22);
+                updated = NativeCharacterSkillGrants.For(archive).SetProfession(upgraded.Character,updated,definition.RewardData[0]);
+            }
+            if (definition.RewardType == "[creature evolution]")
+            {
+                if (definition.RewardData is not [> 0 and var species]) return Reject(22);
+                var evolved = NativeCreatureCatalog.For(archive).Evolve(updated,species,definition.CreatureLevel);
+                if (evolved == null) return Reject(22);
+                updated = evolved;
+            }
+            var beforeGrowth = upgraded;
+            if (definition.RewardType == "[title]" && definition.RewardData is [> 0, ..])
+                updated = NativeTitleBook.For(archive).Award(updated,definition.RewardData[0],archive);
+            if (definition.RewardType is "[grow type]" or "[awakening type]")
+            {
+                if (definition.RewardData is not [var value]) return Reject(22);
+                int first = definition.RewardType == "[grow type]" ? value : upgraded.Character.FirstGrowType;
+                int second = definition.RewardType == "[awakening type]" ? value : upgraded.Character.SecondGrowType;
+                if (first is < 0 or > 5 || second is < 0 or > 2) return Reject(22);
+                byte packed = checked((byte)((upgraded.Character.GrowType & 0x80) | first | second << 4));
+                var changed = upgraded.Character with { GrowType = packed };
+                updated = NativeCharacterSkillGrants.For(archive).ChangeGrowth(changed,template,updated);
+                upgraded = upgraded with { Character = changed };
+            }
             ValidateWorldState(upgraded.Character, updated);
             using var command = db.CreateCommand(); command.Transaction = transaction;
-            command.CommandText = "UPDATE characters SET level=$level WHERE id=$id AND account_id=$account AND slot>=0 AND level=$before";
+            command.CommandText = "UPDATE characters SET level=$level,grow_type=$grow WHERE id=$id AND account_id=$account AND slot>=0 AND level=$before";
+            command.Parameters.AddWithValue("$grow",upgraded.Character.GrowType);
             command.Parameters.AddWithValue("$level", upgraded.Character.Level); command.Parameters.AddWithValue("$id", characterId);
             command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$before", loaded.Character.Level);
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("任务领奖角色事务竞争失败。");
+            var now = _clock.GetUtcNow();
+            bool mailSent = PostLevelQuestMail(db, transaction, loaded.Character.Level, upgraded, archive, now);
+            if (definition.Mail is { Timing: not 0 } completionMail && definition.CanSendMail(upgraded))
+                mailSent |= PostQuestMail(db, transaction, characterId, completionMail, archive, now);
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            if (mailSent) QuestMailDelivered?.Invoke(accountId, characterId);
             return new(upgraded with { State = updated }, 0, reward.Experience, grants, definition)
             {
                 Consumed = consumed,
-                ProgressBeforeQuestCompletion = upgraded,
+                ProgressBeforeQuestCompletion = beforeGrowth,
                 MoneyFull = moneyAdded < requestedMoney ? new QuestMoneyFull(requestedMoney, moneyAdded) : null
             };
         }
@@ -175,8 +209,14 @@ internal sealed partial class LocalStore
                 if (request.TriggerFlags != 1 && !OwnsQuestItemCandidate(loaded.State, definition.Conditions, NativeItemCatalog.For(archive)))
                     return new(loaded, 22, 0);
             }
-            else if (definition.TriggerType is not
-                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]" or "[seek n meet npc]"))
+            else if (definition.TriggerType=="[pvp rank]")
+            {
+                if(request.TriggerFlags!=1 && (definition.Conditions.Length==0 || loaded.Character.PvpRecord.Grade<definition.Conditions[0]))
+                    return new(loaded,22,0);
+            }
+            else if (!definition.ReportsPvpAction && definition.TriggerType is not
+                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]"
+                    or "[disjoint item]" or "[custom quest]" or "[seek n meet npc]"))
                 return new(loaded, 22, 0);
             int packed = ApplyQuestTrigger(quest.Trigger, request.TriggerFlags, request.Add);
             var updated = loaded.State with { ActiveQuests = loaded.State.ActiveQuests.Select(entry =>

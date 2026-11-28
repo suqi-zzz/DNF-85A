@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Native85Server.Runtime;
 
 namespace Native85Server.Data;
 
@@ -7,15 +8,40 @@ internal sealed record NativeMapDefinition(int Id, string Resource, int[] Dungeo
 {
     internal int MaximumMonsterCountException { get; init; }
     internal int MaximumMonsterDropException { get; init; }
+    internal NativeBloodWaves? BloodWaves { get; init; }
 }
 
 internal sealed class NativeMapCatalog
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeMapCatalog> Catalogs = new();
     private readonly IReadOnlyDictionary<int, NativeMapDefinition> _maps;
+    private readonly Dictionary<int, TutorialMonster[]> _objectMonsters = [];
+    internal TutorialMonster[] ObjectMonsters(int map, IReadOnlyList<NativeMapMonsterAction> actions)
+    {
+        // CMap::set_map rolls once when loading this map into the server's resource generation.
+        lock (_objectMonsters)
+        {
+            if (_objectMonsters.TryGetValue(map, out var existing)) return existing;
+            var selected = new List<TutorialMonster>();
+            foreach (var action in actions)
+            {
+                if (action.Denominator == 0 || NativeLibcRandom.Shared.GetRandInt(100) > 100L * action.Numerator / action.Denominator
+                    || action.Level is <= 0 or > 200) continue;
+                selected.Add(new(action.MonsterId, (byte)action.Level, 1, 100, 0, 0, 0)
+                    { SpecialObjectIndex = action.ObjectIndex });
+            }
+            return _objectMonsters[map] = selected.ToArray();
+        }
+    }
     private NativeMapCatalog(IReadOnlyDictionary<int, NativeMapDefinition> maps) => _maps = maps;
+    internal NativeBloodWaves BloodWaves(int map) => _maps.TryGetValue(map,out var definition) && definition.BloodWaves is { } waves
+        ? waves : throw new InvalidDataException($"地图 {map} 缺少祭坛刷怪数据。");
     internal bool BelongsToDungeon(int mapId, int dungeonId) =>
         _maps.TryGetValue(mapId, out var map) && map.Dungeons.Contains(dungeonId);
+    internal bool AcceptsEntrance(int mapId,int dungeon,int grid,int direction,bool random)
+        => _maps.TryGetValue(mapId,out var map) && map.Dungeons.Contains(dungeon) &&
+            (random && map.Entrances.Length==0 ? grid==15 :
+                map.Entrances.Any(e=>(!random || e.Area==grid) && (e.Direction & direction)!=0));
     internal IReadOnlyList<int> DungeonIds(int mapId) =>
         _maps.TryGetValue(mapId, out var map) ? map.Dungeons : [];
     internal IReadOnlyList<int> StartMaps(int dungeon, int area) => _maps.Values.Where(map => map.CanStart
@@ -47,7 +73,7 @@ internal sealed class NativeMapCatalog
             var tokens = archive.Tokens("map/" + relative);
             var dungeons = new List<int>(); var entrances = new List<(int, int)>(); bool start = false; int type = 0;
             int maximumMonsterCountException = 0, maximumMonsterDropException = 0;
-            bool countExceptionRead = false, dropExceptionRead = false;
+            NativeBloodWaves? bloodWaves = null;
             for (int at = 0; at < tokens.Count; at++)
             {
                 if (tokens[at].Type != 5) continue;
@@ -57,17 +83,17 @@ internal sealed class NativeMapCatalog
                     if (at >= tokens.Count) throw new InvalidDataException($"地图时间线未闭合：{relative}");
                     continue;
                 }
-                if (tokens[at].Text == "[max monster count exception]")
+                if (tokens[at].Text is "[blood monster]" or "[ultimate monster]")
+                    bloodWaves = NativeBloodWaves.Read(tokens,at,relative);
+                else if (tokens[at].Text == "[max monster count exception]")
                 {
-                    if (countExceptionRead || ++at >= tokens.Count || tokens[at].Type != 2)
-                        throw new InvalidDataException($"地图怪物计数例外重复或缺少整数：{relative}");
-                    maximumMonsterCountException = tokens[at].Integer; countExceptionRead = true;
+                    if (++at >= tokens.Count) throw new InvalidDataException($"地图怪物计数缺少整数：{relative}");
+                    maximumMonsterCountException = tokens[at].ScanInt(relative);
                 }
                 else if (tokens[at].Text == "[max monster drop exception]")
                 {
-                    if (dropExceptionRead || ++at >= tokens.Count || tokens[at].Type != 2)
-                        throw new InvalidDataException($"地图怪物掉落上限例外重复或缺少整数：{relative}");
-                    maximumMonsterDropException = tokens[at].Integer; dropExceptionRead = true;
+                    if (++at >= tokens.Count) throw new InvalidDataException($"地图怪物掉落上限缺少整数：{relative}");
+                    maximumMonsterDropException = tokens[at].ScanInt(relative);
                 }
                 else if (tokens[at].Text == "[type]")
                 {
@@ -78,13 +104,17 @@ internal sealed class NativeMapCatalog
                 else if (tokens[at].Text == "[dungeon]")
                 {
                     dungeons.Clear();
-                    while (at + 1 < tokens.Count && tokens[at + 1].Type == 2) dungeons.Add(tokens[++at].Integer);
+                    while (at + 1 < tokens.Count && tokens[at + 1].Type is 2 or 3 or 4)
+                        dungeons.Add(tokens[++at].ScanInt(relative));
                 }
                 else if (tokens[at].Text == "[dungeon start area]")
                 {
-                    if (at + 4 >= tokens.Count || Enumerable.Range(at + 1, 4).Any(i => tokens[i].Type != 2))
+                    if (at + 4 >= tokens.Count)
                         throw new InvalidDataException($"地图起始区域截断：{relative}");
-                    start = tokens[at + 3].Integer > 0;
+                    _ = tokens[++at].ScanInt(relative);
+                    _ = tokens[++at].ScanInt(relative);
+                    start = tokens[++at].ScanInt(relative) > 0;
+                    _ = tokens[++at].ScanInt(relative);
                 }
                 else if (tokens[at].Text == "[greed]")
                 {
@@ -97,7 +127,7 @@ internal sealed class NativeMapCatalog
                 }
             }
             maps.Add(id, new(id, "map/" + relative, dungeons.ToArray(), entrances.ToArray(), type, start)
-            { MaximumMonsterCountException = maximumMonsterCountException,
+            { BloodWaves = bloodWaves, MaximumMonsterCountException = maximumMonsterCountException,
                 MaximumMonsterDropException = maximumMonsterDropException });
         }
         return new(maps);

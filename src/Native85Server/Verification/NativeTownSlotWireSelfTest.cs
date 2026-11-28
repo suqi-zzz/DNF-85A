@@ -258,6 +258,7 @@ internal static class NativeTownSlotWireSelfTest
             }
         }
         Console.WriteLine("PASS all 12 jobs: encrypted empty-main-slot unequip/wear, stale identity and locked-slot rejection, native appearance/ACK order and repeated skill swaps without full refresh or point changes");
+        await VerifySkillStyle(archive, database, store, host, templates[11], channel, timeout.Token);
         await VerifyMissingShopDefinition(archive, Path.Combine(directory, "missing-shop-definition"), templates[11], channel, timeout.Token);
         await VerifyPvpSchoolAndMercenary(archive, store, database, host, templates[0], channel, timeout.Token);
         await VerifyMatchingQueue(archive, host, database, timeout.Token, reportDeath: false);
@@ -496,9 +497,10 @@ internal static class NativeTownSlotWireSelfTest
                 "both clients register their visible opponent by world UID before the room is created");
             var confirm = BitConverter.GetBytes(match);
             int beforeConfirm = first.Seen.Count;
+            await first.Send(117, new byte[8]);
             await first.Send(564, confirm); await first.Send(564, confirm);
             await Barrier(first);
-            Check(!first.Seen.Skip(beforeConfirm).Any(p => p.Class == 0 && p.Id is 41 or 45 or 502),
+            Check(!first.Seen.Skip(beforeConfirm).Any(p => p.Class == 0 && p.Id is 41 or 45 or 115 or 502),
                 "repeated confirmation by one member cannot start a room");
             await second.Send(564, confirm);
             var createdRoom = (await first.ReadUntil(0,41)).Body;
@@ -548,6 +550,9 @@ internal static class NativeTownSlotWireSelfTest
             }
             if (reportDeath)
             {
+                await first.Send(117, new byte[8]);
+                Check((await first.ReadUntil(0, 115)).Body.AsSpan().StartsWith(new byte[] { 0, 8 }),
+                    "a PvP room has no dungeon party for a stale boss check");
                 async Task<uint[]> Score(NativeNetworkRecoverySelfTest.Client client, ushort uid)
                 {
                     await client.Send(371, BitConverter.GetBytes(uid));
@@ -1535,6 +1540,25 @@ internal static class NativeTownSlotWireSelfTest
             await client.Login(account.Login); await client.Select(); await Barrier(client);
             Check(BitConverter.ToInt32(client.Seen.Single(p => p.Class == 1 && p.Id == 4).Body, 18) == 37,
                 "character selection reports this account's CERA balance before the shop opens");
+            using var overBudget = new PacketWriter();
+            overBudget.U16(0); overBudget.Byte(0); overBudget.Byte(6);
+            foreach (uint number in new uint[] { uint.MaxValue, 10012, 10060, 10000, 20003, 10905 })
+            { overBudget.Byte(0); overBudget.Byte(0); overBudget.U32(number); overBudget.Byte(0); overBudget.Byte(0); }
+            var request = client.Encode(64, overBudget.ToArray());
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                int firstPacket = client.Seen.Count;
+                await client.Write(request); await Barrier(client);
+                var replies = client.Seen.Skip(firstPacket).Where(p => p.Class == 1 && p.Id == 64).ToArray();
+                Check(replies.Length == 2 && BitConverter.ToUInt16(replies[0].Body, 2) == 21
+                    && BitConverter.ToUInt32(replies[0].Body, 9) == uint.MaxValue
+                    && BitConverter.ToUInt16(replies[1].Body, 2) == 10 && BitConverter.ToInt32(replies[1].Body, 5) == -1
+                    && BitConverter.ToUInt32(replies[1].Body, 9) == 0 && BitConverter.ToInt32(replies[1].Body, 13) == 1
+                    && BitConverter.ToInt32(replies[1].Body, 17) == 1
+                    && !client.Seen.Skip(firstPacket).Any(p => p.Class == 0 && p.Id is 14 or 53 or 66)
+                    && store.LoadCharacter(account.Id, character.Id, template, archive).State.Money == 4,
+                    "CMD64: item preflight error followed by one cart budget error, including same-frame replay");
+            }
             using var cart = new PacketWriter();
             cart.U16(0); cart.Byte(0); cart.Byte(4);
             foreach (uint goods in new uint[] { 10060, 10000, 20003, 10905 })
@@ -1928,6 +1952,84 @@ internal static class NativeTownSlotWireSelfTest
         writer.U32(request.DestinationItem); writer.I32(request.TargetAddInfo);
         writer.Byte(request.ChannelSwitch); writer.Byte(request.ExpansionSwitch); return writer.ToArray();
     }
+    private static async Task VerifySkillStyle(NativePvfArchive archive, string database, LocalStore store,
+        ServerHost host, CharacterTemplate template, ChannelDefinition channel, CancellationToken token)
+    {
+        var account = store.Login("wire-skill-style", 20, 1);
+        Check(store.Create(account, "SkillStyle"u8.ToArray(), template) == 0, "create an isolated skill style buyer");
+        var role = store.Characters(account.Id).Single();
+        LoadedCharacter Load() => store.LoadCharacter(account.Id, role.Id, template, archive);
+        var initial = Load();
+        var offer = NativeCeraCatalog.For(archive).Goods.Values.Single(g => g.UnlocksSkillStyle && g.Group == 9);
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+        db.Open(); using var cmd = db.CreateCommand();
+        var raised = NativeExperience.Add(initial, NativeCharacterInitialData.LevelExperience(archive, 5), template, archive);
+        cmd.CommandText = """
+            UPDATE characters SET level=5 WHERE id=$id;
+            UPDATE character_world_state SET document=json_remove($world,'$.InactiveSkillTree') WHERE character_id=$id;
+            """;
+        cmd.Parameters.AddWithValue("$id", role.Id);
+        cmd.Parameters.AddWithValue("$world", JsonSerializer.Serialize(raised.State with { Money = offer.Gold * 3 + 100 }));
+        cmd.ExecuteNonQuery();
+        if (offer.Cera > 0) store.CreditCeraWallet(account.Id, new(offer.Cera * 3), "skill-style-credit", "isolated purchase test");
+        using var cart = new PacketWriter();
+        cart.U16(0); cart.Byte(0); cart.Byte(1); cart.Byte(0); cart.Byte(0); cart.U32(offer.GoodsNo); cart.Byte(0); cart.Byte(0);
+        var catalog = NativeSkillCatalog.For(archive);
+        await using (var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token))
+        {
+            await client.Login(account.Login); await client.Select(); await Barrier(client);
+            int before = client.Seen.Count;
+            await client.Send(260, [255]); await Barrier(client);
+            Check(!client.Seen.Skip(before).Any(p => p.Class == 1 && p.Id == 260) && Load().State.SkillTreeIndex == -1,
+                "sentinel tree remains locked on the normal switch request");
+            await client.Send(29, [0, 1, 1, 0, 1]); Check((await client.ReadUntil(1, 29)).Body[0] == 1, "learn first tree skill");
+            var training = Load().State;
+            byte[] buy = client.Encode(64, cart.ToArray());
+            cmd.CommandText = "CREATE TRIGGER fail_style BEFORE INSERT ON native_cera_receipts BEGIN SELECT RAISE(ABORT,'isolated'); END";
+            cmd.ExecuteNonQuery();
+            try
+            {
+                await client.Write(buy); Check((await client.ReadUntil(1, 64)).Body[0] == 0
+                    && Load().State.SkillTreeIndex == -1 && Load().State.Money == training.Money, "failed receipt rolls back style and gold");
+            }
+            finally { cmd.CommandText = "DROP TRIGGER fail_style"; cmd.ExecuteNonQuery(); }
+            int beforePurchase = client.Seen.Count;
+            await client.Write(buy); Check((await client.ReadUntil(1, 64)).Body[0] == 1, "skill style checkout retries successfully");
+            var enabled = Load();
+            Check(enabled.State.SkillTreeIndex == 0 && enabled.State.Skills.SequenceEqual(training.Skills)
+                && enabled.State.Sp == training.Sp && enabled.State.Money == training.Money - offer.Gold
+                && enabled.State.GetSkillTree(1).Skills.Single(s => s.Id == 1).Level == 1
+                && !enabled.State.Items.Any(i => i.ItemId == 821)
+                && client.Seen.Skip(beforePurchase).Single(p => p.Class == 0 && p.Id == 19).Body.AsSpan()
+                    .StartsWith(WorldPackets.Skills(enabled, catalog)), "PVF special item creates an independently funded tree and publishes both");
+            byte[] firstSwitch = client.Encode(260, [0]);
+            await client.Write(firstSwitch);
+            Check((await client.ReadUntil(1, 260)).Body.AsSpan().StartsWith(new byte[] { 1, 1 }), "switch from first to second tree");
+            await client.Send(29, [1, 1, 1, 0, 2]); Check((await client.ReadUntil(1, 29)).Body[0] == 1, "spend only second-tree SP");
+            byte slot = Load().State.Skills.Single(s => s.Id == 1).Slot;
+            await client.Send(28, [1, slot, 203]); Check((await client.ReadUntil(1,28)).Body[0] == 1, "move the second layout");
+            await client.Send(260, [1]); await client.ReadUntil(1, 260);
+            int afterSwitch = client.Seen.Count;
+            await client.Write(firstSwitch); await Barrier(client);
+            Check(Load().State.SkillTreeIndex == 0 && !client.Seen.Skip(afterSwitch).Any(p => p.Class == 1 && p.Id == 260),
+                "old switch cannot toggle the character after an intervening second switch");
+            await client.Write(buy); await client.ReadUntil(1, 64);
+            await client.Send(64, cart.ToArray());
+            Check((await client.ReadUntil(1, 64)).Body.AsSpan().StartsWith(new byte[] { 0, 0, 8, 0 })
+                && Load().State.Money == enabled.State.Money && Load().State.Sp == training.Sp,
+                "purchase replay and a new duplicate purchase preserve the point pools, configuration and balance");
+            await client.Send(260, [0]); await client.ReadUntil(1, 260);
+        }
+        await using var returning = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
+        await returning.Login(account.Login); await returning.Select(); await Barrier(returning);
+        var saved = Load();
+        Check(saved.State.SkillTreeIndex == 1 && saved.State.Skills.Single(s => s.Id == 1) == new WorldSkill(203, 1, 3)
+            && saved.State.GetSkillTree(0).Skills.Single(s => s.Id == 1).Level == 2 && saved.State.GetSkillTree(0).Sp != saved.State.Sp
+            && returning.Seen.Single(p => p.Class == 0 && p.Id == 19).Body.AsSpan().StartsWith(WorldPackets.Skills(saved, catalog)),
+            "reselection restores the purchased style, current tree and independent layout, levels and points");
+        Console.WriteLine("PASS encrypted native skill style purchase, rollback, two-tree learning, switch replay and relog");
+    }
+
     private static async Task Barrier(NativeNetworkRecoverySelfTest.Client client)
     { await client.Send(439, []); Check((await client.ReadUntil(1, 439)).Body[0] == 1, "ordered same-session barrier"); }
     private static void Check(bool value, string message)

@@ -2,6 +2,33 @@ namespace Native85Server.Data;
 
 internal sealed record NativeLuckRate(int Label, int MaximumPoint, int Rate);
 internal sealed record NativeLuckDeduction(int Label, int MaximumLevel, int[] Rates);
+internal sealed class NativeLootLuck
+{
+    private readonly (int Level,int? Before)[] _members;
+    internal int?[] Points { get; }
+    internal NativeLootLuck(IEnumerable<(int Level,int? Before)> members)
+    {
+        _members=members.ToArray();
+        Points=_members.Select(row=>row.Before).ToArray();
+    }
+    internal void Spend(NativeItemDefinition item,NativeLuckRules rules)
+    {
+        if(item.InventoryCategory!=1 || item.Rarity!=2 || Points.Length==0) return;
+        int winner=0;
+        for(int i=1;i<Points.Length;i++) if(Points[i]>Points[winner]) winner=i;
+        int point=Points[winner] ?? throw new InvalidDataException("掉落幸运点缺少真实角色记录。");
+        int level=_members[winner].Level;
+        int rate=rules.RareDeduction(level,Math.Abs(item.Grade-level));
+        int target=unchecked(point-unchecked(point*rate)/10000);
+        Points[winner]=unchecked(target-point)==100000 ? 100000 : Math.Clamp(target,0,99999);
+    }
+    internal WorldState Apply(int seat,WorldState state)
+    {
+        if(Points[seat]==_members[seat].Before) return state;
+        if(state.LuckPoint!=_members[seat].Before) throw new InvalidDataException("掉落结算时角色幸运点已更新。");
+        return state with {LuckPoint=Points[seat]};
+    }
+}
 internal sealed record NativeLuckContext(IReadOnlyList<int?> MemberPoints, int UniquePartyRatio, int RarePartyRatio)
 {
     internal int AveragePoint()
@@ -25,6 +52,7 @@ internal sealed class NativeLuckRules
     internal IReadOnlyList<NativeLuckDeduction> UniqueDeductions { get; }
     internal IReadOnlyList<int> DeductionGaps { get; }
     internal int PointPerFatigue { get; private init; }
+    internal int EventPointPerFatigue { get; private init; }
     internal int PointPerPlayTime { get; private init; }
     internal int PlayTimeForPoint { get; private init; }
     private NativeLuckRules(NativeLuckRate[] points, NativeLuckDeduction[] rare, NativeLuckDeduction[] unique, int[] gaps)
@@ -73,11 +101,13 @@ internal sealed class NativeLuckRules
                     .Add(new(label, cutoff, [Read(), Read(), Read(), Read()]));
             }
         }
-        int fatigueRate = 0, playTimePoint = 0, playTimeCount = 0;
+        int fatigueRate = 0, eventFatigueRate = 0, playTimePoint = 0, playTimeCount = 0;
         for (int i = 0; i < tokens.Count; i++)
         {
             if (tokens[i] is { Type: 5, Text: "[point per fatigue]" })
                 fatigueRate = ScanInt(tokens, i + 1, "[point per fatigue]");
+            if (tokens[i] is { Type: 5, Text: "[event point per fatigue]" })
+                eventFatigueRate = ScanInt(tokens, i + 1, "[event point per fatigue]");
             if (tokens[i] is { Type: 5, Text: "[point per play time]" })
             {
                 playTimePoint = ScanInt(tokens, i + 1, "[point per play time] 增量");
@@ -85,19 +115,14 @@ internal sealed class NativeLuckRules
             }
         }
         return new(points.ToArray(), rare.ToArray(), unique.ToArray(), gaps.ToArray())
-            { PointPerFatigue = fatigueRate, PointPerPlayTime = playTimePoint, PlayTimeForPoint = playTimeCount };
+            { PointPerFatigue = fatigueRate, EventPointPerFatigue = eventFatigueRate,
+                PointPerPlayTime = playTimePoint, PlayTimeForPoint = playTimeCount };
     }
 
     private static int ScanInt(IReadOnlyList<ScriptToken> tokens, int index, string field)
     {
         if (index >= tokens.Count) throw new InvalidDataException($"PVF {field} 缺值。");
-        var token = tokens[index];
-        return token.Type switch
-        {
-            2 => token.Integer,
-            4 when float.IsFinite(token.Float) && (double)token.Float >= int.MinValue && (double)token.Float <= int.MaxValue => (int)token.Float,
-            _ => throw new InvalidDataException($"PVF {field} 不是有效整数。")
-        };
+        return tokens[index].ScanInt(field);
     }
 
     internal int PointRate(int point)

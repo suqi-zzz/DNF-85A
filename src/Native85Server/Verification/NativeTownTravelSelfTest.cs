@@ -12,21 +12,24 @@ internal static class NativeTownTravelSelfTest
         Check(ReferenceEquals(travel, NativeTownTravelCatalog.For(archive))
             && travel.Areas.Count == towns.Towns.Values.Sum(town => town.Areas.Count),
             "every real town area belongs to its own immutable archive travel catalog");
-        Check(travel.TryGetArea(1, 1, out var seria) && seria.Variants.Select(map => map.Resource).SequenceEqual(
-                new[] { "map/elvengard/(f)gate.map", "map/elvengard/(r)gate.map" })
+        const string pairedSkill = "skill/thief/nicolasblackareaex.skl";
+        Check(archive.Entries.ContainsKey("skill/thief/(r)nicolasblackareaex.skl")
+            && archive.Tokens(pairedSkill).First().SourcePath == pairedSkill,
+            "LoadStreamFromPack selects an existing unprefixed script before its server variant");
+        Check(travel.TryGetArea(1, 1, out var seria) && seria.ServerMap.Resource == "map/elvengard/(r)gate.map"
             && seria.HasRouteTo(1, 0) && !seria.HasRouteTo(3, 0),
-            "Seria's missing abstract Gate.map resolves only the exact two native variants and its declared town route");
-        Check(seria!.Variants.All(map => map.MovablePaths.Any(path => path.DestinationVillage == 1
-                && path.DestinationArea == 0 && path.Rectangle == new NativeTownTravelRectangle(330, 324, 289, 24)))
-            && seria.Variants.All(map => map.MovablePaths.Any(path => path.DestinationVillage == -2 && path.DestinationArea == -2)),
-            "each real gate variant retains its ordinary and specialized destinations without invented defaults");
+            "Seria's logical Gate.map uses the native server variant and its declared town route");
+        Check(seria!.ServerMap.MovablePaths.Any(path => path.DestinationVillage == 1
+                && path.DestinationArea == 0 && path.Rectangle == new NativeTownTravelRectangle(330, 324, 289, 24))
+            && seria.ServerMap.MovablePaths.Any(path => path.DestinationVillage == -2 && path.DestinationArea == -2),
+            "the actual server gate retains its ordinary and specialized destinations without invented defaults");
         Check(travel.TryGetArea(1, 0, out var outside) && outside.ContainsVirtualPosition(785, 158)
-            && outside.Variants.Single().VirtualAreas.Any(area => area.Rectangle == new NativeTownTravelRectangle(729, 157, 109, 40))
+            && outside.ServerMap.VirtualAreas.Any(area => area.Rectangle == new NativeTownTravelRectangle(729, 157, 109, 40))
             && !outside.ContainsVirtualPosition(785, 100),
             "the client's observed destination coordinate belongs to the PVF virtual walkway, not a hard-coded server spawn");
         Check(travel.TryGetArea(2, 1, out var hendon)
-            && hendon.Variants.SelectMany(map => map.MovablePaths).Any(path => path.QuestConditions.SequenceEqual(new[] { 4652 }))
-            && hendon.Variants.SelectMany(map => map.VirtualAreas).Any(area => area.QuestConditions.SequenceEqual(new[] { 4652 })),
+            && hendon.ServerMap.MovablePaths.Any(path => path.QuestConditions.SequenceEqual(new[] { 4652 }))
+            && hendon.ServerMap.VirtualAreas.Any(area => area.QuestConditions.SequenceEqual(new[] { 4652 })),
             "travel and virtual-area quest conditions remain attached to their own PVF rows");
         var fallbackTown = towns.Towns.Values.FirstOrDefault(town => town.Areas.ContainsKey(1)
             && !town.Areas.Values.Any(area => area.Type == "[gate]"));
@@ -64,7 +67,8 @@ internal static class NativeTownTravelSelfTest
         Check(!travel.TryGetArea(1, 254, out _) && !seria.HasRouteTo(-2, -2),
             "unknown areas and specialized negative route sentinels are not fabricated ordinary town destinations");
 
-        const string gatePath = "map/elvengard/(f)gate.map";
+        const string gatePath = "map/elvengard/(r)gate.map";
+        const string clientGate = "map/elvengard/(f)gate.map";
         const string outsidePath = "map/elvengard/elvengard.map";
         byte[] changedGate = NativePvfFixture.ChangeAfter(archive, gatePath, "[town movable area]", 1, 500);
         byte[] changedOutside = NativePvfFixture.ChangeAfter(archive, outsidePath, "[virtual movable area]", 5, 1200);
@@ -79,7 +83,7 @@ internal static class NativeTownTravelSelfTest
         byte[] changedTown = NativePvfFixture.AppendCopiedSection(archive, townPath, "[area]", replacementGate, archive.Read(townPath));
         string changedPath = Path.Combine(directory, "town-travel-generation.pvf");
         NativePvfFixture.Write(archive, changedPath, new Dictionary<string, byte[]>
-        { [gatePath] = changedGate, [outsidePath] = changedOutside, [townPath] = changedTown });
+        { [gatePath] = changedGate, [outsidePath] = changedOutside, [townPath] = changedTown, [clientGate] = [0] });
         using (var changedArchive = new NativePvfArchive(changedPath))
         {
             var changed = NativeTownTravelCatalog.For(changedArchive);
@@ -87,10 +91,10 @@ internal static class NativeTownTravelSelfTest
                 NativeCharacterInitialData.Town(archive, 1).X != 511,
                 "a later definition of the same area replaces its spawn and accepts a native hexadecimal ScanInt");
             Check(changed.TryGetArea(1, 1, out var changedSeria)
-                && changedSeria.Variants.Single(map => map.Resource == gatePath).MovablePaths[0].Rectangle.X == 500
-                && changedSeria.Variants.Single(map => map.Resource != gatePath).MovablePaths[0].Rectangle.X == 330
-                && seria.Variants.All(map => map.MovablePaths[0].Rectangle.X == 330),
-                "a new encrypted PVF generation refreshes only its changed real variant while old readers retain their snapshot");
+                && changedSeria.ServerMap.MovablePaths[0].Rectangle.X == 500
+                && seria.ServerMap.MovablePaths[0].Rectangle.X == 330
+                && changedArchive.Tokens(seria.RequestedMapResource).First().SourcePath == gatePath,
+                "the logical script and geometry use the current server map even if the client variant cannot be parsed");
             Check(changed.TryGetArea(1, 0, out var changedArea) && !changedArea.ContainsVirtualPosition(785, 158)
                 && changedArea.ContainsVirtualPosition(1250, 158) && outside!.ContainsVirtualPosition(785, 158),
                 "updated PVF walkway coordinates control diagnostic membership without changing previous generations or clamping requests");

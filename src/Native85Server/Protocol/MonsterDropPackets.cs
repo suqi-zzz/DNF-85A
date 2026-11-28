@@ -4,7 +4,7 @@ namespace Native85Server.Protocol;
 
 internal sealed record NativeGroundDrop(ushort UniqueId, ushort MonsterType, WorldItem Item,
     bool AmplifierResolved = false, byte AmplifyType = 0, ushort AmplifyValue = 0,
-    sbyte PacketValue01 = 0);
+    sbyte PacketValue01 = 0, bool PlayerDropped = false);
 
 /// <summary>Wire owner for NOTI38 rows whose native Inven_Item has no random-option or equipment tail.</summary>
 internal static class MonsterDropPackets
@@ -57,13 +57,12 @@ internal static class MonsterDropPackets
     {
         var item = drop.Item;
         if (definition.Stackable || item.Stackable || item.ItemId != definition.Id
-            || definition.InventoryCategory != 1 || definition.RandomOption
-            || definition.AttachType != "[free]"
-            || !NativeItemFarmingRules.IsEquipmentGradeId(item.AdditionalInfo)
+            || definition.InventoryCategory != 1
+            || !item.HasGroundEquipmentLayout(definition)
             || item.Identity == null || item.Attributes > 31 || item.Durability > definition.Durability
-            || item.Count != 1 || item.StackLimit != 1 || item.SealState != 0 || item.Durability < 0
+            || item.Count != 1 || item.StackLimit != 1 || item.Durability < 0
             || (item.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
-            || !drop.AmplifierResolved || drop.AmplifyType != 0 || drop.AmplifyValue != 0)
+            || !drop.AmplifierResolved || drop.AmplifyType != item.DisplayAmplifyType || drop.AmplifyValue != item.DisplayAmplifyValue)
             throw new InvalidDataException("NOTI38 equipment row cannot represent the supplied ordinary type1 item state.");
 
         using var writer = new PacketWriter();
@@ -72,8 +71,8 @@ internal static class MonsterDropPackets
         writer.Byte(item.Attributes);
         writer.I32(item.AdditionalInfo);
         writer.U16(checked((ushort)item.Durability));
-        writer.Byte(0); // low-rarity type1 equipment is not amplifier-investable
-        writer.U16(0);
+        writer.Byte(drop.AmplifyType);
+        writer.U16(drop.AmplifyValue);
         writer.I32(0); // empty ChronicleRandomOptionInfo
         writer.Byte(0); // empty RandomOption
         writer.Byte(0); // no UpgradeSeparate state
@@ -88,13 +87,15 @@ internal static class MonsterDropPackets
     internal static byte[] TutorialDieMonster(ushort monsterUid, byte monsterKind,
         IReadOnlyList<NativeGroundDrop> drops, NativeItemCatalog items, int keyCount = -1)
     {
-        if (drops.Count > byte.MaxValue || keyCount is < -1 or > 255)
-            throw new InvalidDataException("NOTI38 drop count or key count is out of range.");
-        int role = monsterKind is >= 5 and <= 8 ? monsterKind - 5 : monsterKind;
-        if (role != 0 && keyCount < 0)
-            throw new InvalidDataException("NOTI38 boss/role deaths require the native key-count context.");
+        if (keyCount is < -1 or > 255 || monsterKind is not (0 or 5) && keyCount < 0)
+            throw new InvalidDataException("NOTI38 key count is missing or out of range.");
+        return DieMonster(monsterUid, monsterKind, DropList(drops, items), unchecked((byte)keyCount));
+    }
+
+    internal static byte[] DropList(IReadOnlyList<NativeGroundDrop> drops, NativeItemCatalog items)
+    {
+        if (drops.Count > byte.MaxValue) throw new InvalidDataException("NOTI38 drop count is out of range.");
         using var writer = new PacketWriter();
-        writer.U16(monsterUid);
         writer.Byte(checked((byte)drops.Count));
         foreach (var drop in drops)
         {
@@ -107,8 +108,16 @@ internal static class MonsterDropPackets
                     : EquipmentRow(drop, definition));
             }
         }
+        return writer.ToArray();
+    }
+
+    internal static byte[] DieMonster(ushort monsterUid, byte monsterKind, byte[] dropList, byte keyCount)
+    {
+        using var writer = new PacketWriter();
+        writer.U16(monsterUid);
+        writer.Bytes(dropList);
         writer.Byte(0); // ordinary dungeon death branch
-        writer.Byte(role != 0 ? checked((byte)keyCount) : byte.MaxValue);
+        writer.Byte(monsterKind is 0 or 5 ? byte.MaxValue : keyCount);
         writer.Byte(0); // PVF map monsters do not use no-hit animation
         return writer.ToArray();
     }

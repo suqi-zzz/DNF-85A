@@ -124,6 +124,51 @@ internal static class NativeTownDirectionWireSelfTest
                     && restored.State.X == gate.Arguments[0] && restored.State.Y == gate.Arguments[1]
                     && restored.State.Direction == 8,
                     $"job {job}: reselection publishes and persists the current town's PVF gate and coordinates");
+                var potion = NativeItemCatalog.For(archive).Get(NativeStackableUseCatalog.TeleportPotionId);
+                var pickup = store.PickupMonsterStackable(account.Id, role.Id, templates[job], archive,
+                    NativeItemFactory.Standalone.CreateDefault(potion, 2, 0));
+                Check(pickup.Error == 0, "prepare owned teleport potions in the isolated inventory");
+                using var request = new PacketWriter();
+                request.U16(checked((ushort)pickup.DestinationSlot)); request.U32((uint)potion.Id);
+                request.Byte(0); request.Byte((byte)town.Id);
+                await client.Send(237, request.ToArray()); await Barrier(client);
+                Check(Load().State.Items.Single(item => item.ItemId == potion.Id).Count == 2,
+                    "actor below the potion's required level keeps both doses");
+                using var fixtureDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+                fixtureDb.Open();
+                using var fixtureSql = fixtureDb.CreateCommand();
+                fixtureSql.CommandText = "UPDATE characters SET level=$lv WHERE id=$id";
+                fixtureSql.Parameters.AddWithValue("$id", role.Id);
+                fixtureSql.Parameters.AddWithValue("$lv", potion.MinimumLevel);
+                Check(fixtureSql.ExecuteNonQuery() == 1, "set this isolated user to the required potion level");
+                await client.Send(36, Area(0, 5)); await Barrier(client);
+                var beforeTravel = JsonSerializer.Serialize(Load());
+                fixtureSql.CommandText = "CREATE TRIGGER deny_potion_consume BEFORE UPDATE OF document ON character_world_state BEGIN SELECT RAISE(ABORT,'test'); END";
+                fixtureSql.ExecuteNonQuery();
+                try
+                {
+                    await client.Send(237, request.ToArray());
+                    Check((await client.ReadUntil(1, 237)).Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 17 })
+                        && beforeTravel == JsonSerializer.Serialize(Load()), "failed potion transaction preserves inventory and location");
+                }
+                finally { fixtureSql.CommandText = "DROP TRIGGER deny_potion_consume"; fixtureSql.ExecuteNonQuery(); }
+                first = client.Seen.Count;
+                byte[] frame = client.Encode(237, request.ToArray());
+                await client.Write(frame);
+                var teleportAck = await client.ReadUntil(1, 237);
+                var afterTravel = Load();
+                var center = NativeTownTravelCatalog.For(archive).Areas[(town.Id, gate.Id)].GateCenter();
+                var published = client.Seen.Skip(first).Select(p => (p.Class, p.Id)).ToList();
+                Check(teleportAck.Body.AsSpan(0, 7).SequenceEqual(NativeTeleportPackets.Success((ushort)pickup.DestinationSlot, potion.Id))
+                    && published.IndexOf((1, (ushort)CommandType.ENUM_CMDPACKET_USE_STACKABLE)) >= 0
+                    && published.IndexOf((0, 24)) > published.IndexOf((1, (ushort)CommandType.ENUM_CMDPACKET_USE_STACKABLE))
+                    && published.IndexOf((0, 14)) > published.IndexOf((0, 24))
+                    && afterTravel.State.Area == gate.Id && (afterTravel.State.X, afterTravel.State.Y) == center
+                    && afterTravel.State.Items.Single(item => item.ItemId == potion.Id).Count == 1,
+                    "CMD237 publishes use, gate arrival, inventory and ACK after committing the PVF center and one dose");
+                await client.Write(frame); await Barrier(client);
+                Check(JsonSerializer.Serialize(Load()) == JsonSerializer.Serialize(afterTravel),
+                    "replaying the same teleport frame cannot consume the second dose");
             }
             catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException)
             {

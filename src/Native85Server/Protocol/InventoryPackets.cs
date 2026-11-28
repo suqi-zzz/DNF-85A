@@ -62,11 +62,54 @@ internal static class InventoryPackets
             add = change.Slot switch { 0 => state.Money, 1 => state.Coins, _ => state.WinPoints };
             id = change.Slot; // native MakeItemPacket keeps currency IDs even for a zero balance
         }
-        using var w = new PacketWriter(); w.Byte(change.Space); w.U16(1); w.U16(checked((ushort)change.Slot));
+        return UpdatedItem(change.Space, change.Slot, item, id, add, durability);
+    }
+    internal static byte[] UpdatedQuestMaterial(WorldItem item) => UpdatedItem(0, item.Slot, item, item.ItemId, item.Count, 0);
+    internal static byte[] EnchantedEquipment(WorldState state, BeadRequest request)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(0); writer.U16(2);
+        foreach (ushort slot in new[] {request.TargetSlot, request.BeadSlot})
+        {
+            byte[] update = UpdatedSlot(state, new(0, slot, 0));
+            writer.Bytes(update[3..]);
+        }
+        return writer.ToArray();
+    }
+    internal static int ReadCargoMoney(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        int amount = reader.I32();
+        reader.EndWithCipherTail();
+        return amount;
+    }
+
+    internal static byte[] CargoCost(WorldState state, NativeItemRemoval? material)
+    {
+        var money = UpdatedSlot(state, new(0, 0, 0));
+        if (material == null) return money;
+        var changed = UpdatedSlot(state, material);
+        using var writer = new PacketWriter();
+        writer.Byte(0); writer.U16(2);
+        writer.Bytes(changed[3..]); writer.Bytes(money[3..]);
+        return writer.ToArray();
+    }
+    internal static byte[] UpdatedCreature(WorldState state, int slot, NativePvfArchive archive)
+    {
+        var item = state.Items.SingleOrDefault(row => row.Location == "creature" && row.Slot == slot);
+        if (item?.Creature == null) throw new InvalidDataException("宠物增量缺少存档记录。");
+        using var w = new PacketWriter(); w.Byte(7); w.U16(1); w.U16((ushort)slot);
+        w.I32(item.ItemId); w.I32(item.AdditionalInfo); w.Byte(item.Attributes); w.U16((ushort)item.Durability);
+        w.Byte(item.SealState); w.I32(0); w.Byte(0); w.U16(0); w.Byte(0); w.I32(0); w.Byte(0); w.U16(0); w.Byte(0);
+        return w.ToArray();
+    }
+    private static byte[] UpdatedItem(byte space, int slot, WorldItem? item, int id, int add, int durability)
+    {
+        using var w = new PacketWriter(); w.Byte(space); w.U16(1); w.U16(checked((ushort)slot));
         w.I32(id); w.I32(add); w.Byte(item?.Attributes ?? 0); w.U16(checked((ushort)durability));
-        w.Byte(item?.SealState ?? 0); w.I32(0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
-        w.Byte(0); // no Chronicle/random options on the supported ordinary items
-        w.I32(0); w.Byte(0); w.Byte(0); w.Byte(0); w.U16(0); w.Byte(0);
+        w.Byte(item?.SealState ?? 0); w.I32(item?.Enchantment ?? 0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
+        w.Byte(0); // third-Chronicle count
+        WorldPackets.ItemTail(w, item);
         return w.ToArray();
     }
 
@@ -136,10 +179,10 @@ internal static class InventoryPackets
         foreach (var item in equipment)
         {
             // Native MakeEquipList(false, USERINFO 0/2): 22-byte record.
-            w.Byte(checked((byte)item.Slot)); w.I32(item.ItemId); w.I32(4); w.I32(0);
+            w.Byte(checked((byte)item.Slot)); w.I32(item.ItemId); w.I32(4); w.U32(item.Expansion);
             int upgrade = AppearanceAttributes(item.Slot, item.Attributes, suppressUpgrades) & 0x1f;
             w.Byte((byte)((upgrade << 1) | (item.Amplified ? 1 : 0))); w.I32(0); w.I32(0);
         }
-        if (minimum) { w.I32(0); w.Byte(0); }
+        if (minimum) { w.I32(equipment.FirstOrDefault(i=>i.Slot==8 && i.FullOverlay).ItemId); w.Byte(0); }
     }
 }

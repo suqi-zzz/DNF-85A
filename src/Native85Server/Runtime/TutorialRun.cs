@@ -15,10 +15,11 @@ internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
     internal int Seed { get; } = seed;
     internal bool Loaded { get; set; }
     internal Dictionary<ushort, TutorialMonster> Monsters { get; } = monsters;
+    internal HashSet<ushort> DropLimitExcluded { get; } = [];
     internal NativeGroundItemRegistry GroundItems { get; } = new(initialDropUniqueId);
     // Native CBattle_Field::check_grid_clear checks assigned_team == 100.
     // The tutorial's protected Seria actor belongs to team 0.
-    internal int EnemiesRemaining => Monsters.Values.Count(monster => monster.Team == 100);
+    internal int EnemiesRemaining => Monsters.Values.Count(monster => monster.Team == 100 && !monster.SpecialObjectIndex.HasValue);
     internal bool Cleared => EnemiesRemaining == 0;
 }
 
@@ -27,39 +28,108 @@ internal sealed class TutorialRun : INativeDungeonRun
 {
     private readonly TutorialScene _scene;
     internal TutorialScene Scene => _scene;
+    internal DungeonMerchant? Merchant { get; set; }
+    internal NativeEscortRun? Escort { get; set; }
+    internal DungeonMission? Mission { get; set; }
+    internal long? TowerRewardDue { get; set; }
+    internal byte[]? TowerRewardPacket { get; set; }
+    internal bool TowerRewardSent { get; set; }
     internal Guid InstanceId { get; } = Guid.NewGuid();
     private readonly Dictionary<(int X, int Y), TutorialRoom> _rooms = [];
     private int _nextUid;
-    private readonly Dictionary<ushort, TutorialMonster> _deadBosses = [];
+    internal ushort EscortUid { get; }
+    internal NativePacket[] RoomLoadedPackets()
+    {
+        var finish = new NativePacket(0,(ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING,WorldPackets.TutorialFinishLoading());
+        return _scene.EscortCart is { } cart ? [cart.Spawn(EscortUid),finish] : [finish];
+    }
+    private readonly TimeProvider _time;
     // CBattle_Field::map_order_ contains the boss UIDs assigned while rooms
     // are assembled. A successful CMD117 consumes its actual UID once.
-    private readonly HashSet<ushort> _pendingBossChecks = [];
+    private readonly Dictionary<ushort, TutorialRoom> _pendingBossChecks = [];
     private readonly int _startMap;
     private readonly NativeTutorialMonsterDropGenerator? _monsterDrops;
+    private readonly int[] _conditionCounts;
+    private readonly int _conditionTarget;
+    private int _conditionProgress;
+    private readonly Dictionary<int, int> _bossHuntKills = [];
+    private bool _clearTriggered;
+    private long? _lastObjectSequence;
     internal bool ClearNotificationSent { get; private set; }
+    internal long? LoadingDue { get; private set; }
+    private long _roomRequestSequence;
+    internal long? BossResolutionDue { get; private set; }
+    internal bool HasEnteredDungeon { get; private set; }
+    private long? _deathDeadline;
+    // The failure timer checks the party's victory flag again at dispatch.
+    // A pending hit can finish the room while its owner is down.
+    internal long? DefeatDue => ClearNotificationSent ? null : _deathDeadline;
+    internal int Revivals { get; private set; }
+    internal int ChargedRevivals { get; private set; }
+    private long? _lastLifeSequence;
+
+    internal bool RecordDeath(long sequence, long now)
+    {
+        if (!Current.Loaded || DefeatDue.HasValue || ClearNotificationSent || sequence <= _lastLifeSequence) return false;
+        _lastLifeSequence = sequence;
+        _deathDeadline = checked(now + 10000);
+        return true;
+    }
+
+    internal bool CanRevive(long sequence) => _deathDeadline.HasValue && sequence > _lastLifeSequence;
+
+    internal void RecordRevival(long sequence, bool charged)
+    {
+        _lastLifeSequence = sequence;
+        _deathDeadline = null;
+        CountRevival(charged);
+    }
+    internal void CountRevival(bool charged)
+    {
+        Revivals++;
+        if (charged) ChargedRevivals++;
+    }
+    internal (bool Free,bool Limited) RevivalRules(NativeDungeonDefinition dungeon,int members)
+    {
+        bool configured=dungeon.CoinByDifficulty.TryGetValue(Scene.Difficulty,out var rule);
+        bool free=configured && !rule.Charged;
+        return (free,!free && ((configured && rule.Limit!=-1 && ChargedRevivals>=rule.Limit) ||
+            (dungeon.CoinLimit!=-1 && ChargedRevivals>=dungeon.CoinLimit) ||
+            (dungeon.PartyMemberCoinLimit!=0 && ChargedRevivals>=(long)dungeon.PartyMemberCoinLimit*members)));
+    }
+    internal bool CanReportResult => Scene.TowerFloor == 0 && ClearNotificationSent
+        && (_conditionCounts.Length == 0 || _conditionProgress >= _conditionTarget);
     internal int SkillsUsed { get; private set; }
     internal TutorialRoom Current { get; private set; }
     internal NativeDungeonClock Clock { get; }
     Guid INativeDungeonRun.InstanceId => InstanceId;
     TutorialScene INativeDungeonRun.Scene => Scene;
     NativeDungeonClock INativeDungeonRun.Clock => Clock;
-    bool INativeDungeonRun.ClearNotificationSent => ClearNotificationSent;
+    bool INativeDungeonRun.CanReportResult => CanReportResult;
     internal int MapMoves { get; private set; }
-    internal bool EntryTicketConsumed { get; set; }
-    internal Lazy<NativeSoloClearPlan>? SoloClear { get; set; }
+    internal NativeSoloClearPlan? SoloClear { get; set; }
     internal NativeDungeonKillStatistics Kills { get; } = new();
+    internal int KeyCount { get; private set; }
 
     internal TutorialRun(TutorialScene scene, ushort firstMonsterUid, TimeProvider? time = null,
         NativeTutorialMonsterDropGenerator? monsterDrops = null, int? startMapForTest = null)
     {
-        Clock = new(time);
+        _time = time ?? TimeProvider.System;
+        Clock = new(_time);
         _scene = scene;
         _monsterDrops = monsterDrops;
+        _conditionCounts = new int[scene.ClearConditions.Count];
+        foreach (var condition in scene.ClearConditions) _conditionTarget += condition.Count;
         if (scene.StartMaps.Count == 0) throw new InvalidDataException("教程没有 PVF 起始地图候选项。");
         _startMap = startMapForTest ?? scene.StartMaps[Random.Shared.Next(scene.StartMaps.Count)];
         if (!scene.Monsters.ContainsKey(_startMap))
             throw new InvalidDataException("Tutorial start-map override has no native PVF monster script.");
         _nextUid = firstMonsterUid;
+        if (scene.EscortCart != null)
+        {
+            if (firstMonsterUid == 0) throw new InvalidDataException("护送车需要有效实体编号。");
+            EscortUid = checked((ushort)_nextUid++);
+        }
         Current = GetRoom(scene.StartX, scene.StartY);
     }
 
@@ -67,9 +137,12 @@ internal sealed class TutorialRun : INativeDungeonRun
     {
         if (_rooms.TryGetValue((x, y), out var existing)) return existing;
         int mapId = (x, y) == (_scene.StartX, _scene.StartY) ? _startMap : SelectMap(x, y);
-        if (!_scene.Monsters.TryGetValue(mapId, out var templates))
-            throw new InvalidDataException($"Native tutorial map {mapId} lacks its monster table.");
-        if (_nextUid <= 0 || _nextUid + templates.Length > ushort.MaxValue)
+        var templates = _scene.RoomMonsters(x, y, mapId);
+        var events = _scene.EventActors(x, y, mapId, templates.Length);
+        if (templates.Length + events.Length > byte.MaxValue)
+            throw new InvalidDataException($"房间 {mapId} 的怪物数量超过客户端上限。");
+        if (_nextUid <= 0 || _nextUid + templates.Length + events.Length > ushort.MaxValue
+            || templates.Length + events.Length > byte.MaxValue)
             throw new InvalidDataException("Tutorial monster UIDs exceed the native 16-bit range.");
         var monsters = new Dictionary<ushort, TutorialMonster>();
         int nextUid = _nextUid;
@@ -78,6 +151,11 @@ internal sealed class TutorialRun : INativeDungeonRun
             ushort uid = checked((ushort)nextUid++);
             monsters.Add(uid, template);
         }
+        PromoteChampions(monsters, _scene.MapChampions.GetValueOrDefault(mapId), _scene.ChampionValues[_scene.Difficulty],
+            _scene.Width, _scene.Height, NativeLibcRandom.Shared, _scene.Difficulty);
+        int firstEventUid = nextUid;
+        foreach (var actor in events)
+            monsters.Add(checked((ushort)nextUid++), actor);
         var room = new TutorialRoom(x, y, mapId, Random.Shared.Next(1, int.MaxValue),
             NativeLibcRandom.Shared.GetRandInt(60000), monsters);
         bool hasObjectItemActions = _scene.SpecialPassiveItemDrops.TryGetValue(mapId, out var actions)
@@ -91,17 +169,51 @@ internal sealed class TutorialRun : INativeDungeonRun
                     amplifyType: item.Item.DisplayAmplifyType, amplifyValue: item.Item.DisplayAmplifyValue,
                     packetValue01: item.PacketValue01);
         }
+        SelectMonsterDropLimit(room, _scene.KillRules.DropLimitForMap(mapId), firstEventUid, NativeLibcRandom.Shared);
         beforeNewRoom?.Invoke(room);
         _nextUid = nextUid;
         foreach (var (uid, monster) in monsters)
-            if (NativeDungeonKillStatistics.MonsterRole(monster.Kind) == 3) _pendingBossChecks.Add(uid);
+            if (NativeDungeonKillStatistics.MonsterRole(monster.Kind) == 3) _pendingBossChecks.Add(uid, room);
         _rooms.Add((x, y), room);
         return room;
     }
 
+    // getAddChampionMobCnt and add_monster_additional_champion.
+    internal static void PromoteChampions(Dictionary<ushort, TutorialMonster> monsters, NativeMapChampionCount map,
+        int spawnRate, int width, int height, NativeLibcRandom random, byte difficulty = 0)
+    {
+        long count = map.Count;
+        long scaled = (long)spawnRate * (difficulty switch { 1 => 150, 2 => 250, 3 => 500, _ => 100 }) / 100;
+        if (!map.Fixed && 100L * scaled / ((long)width * height) > random.GetRandInt(100)) count++;
+        if (count == 0) return;
+        var candidates = monsters.Where(pair => pair.Value.ChampionCandidate).Select(pair => pair.Key).ToList();
+        while (count-- > 0 && candidates.Count > 0)
+        {
+            int index = random.NextInt31() % candidates.Count;
+            ushort uid = candidates[index];
+            candidates.RemoveAt(index);
+            if (!monsters[uid].SpecialObjectIndex.HasValue)
+                monsters[uid] = monsters[uid] with { Kind = 1 };
+        }
+    }
+
     internal NativeGroundDrop RegisterGroundItem(WorldItem item, ushort monsterType,
-        bool amplifierResolved, byte amplifyType = 0, ushort amplifyValue = 0)
+        bool amplifierResolved, byte? amplifyType = null, ushort? amplifyValue = null)
         => Current.GroundItems.Register(item, monsterType, amplifierResolved, amplifyType, amplifyValue);
+
+    // MapInfo::SelectDonsterItemDropLimit shuffles spawn order once. The
+    // added event actors have counted_by_map_info_ == 1 and never consume a place.
+    private static void SelectMonsterDropLimit(TutorialRoom room, uint limit, int firstEventUid, NativeLibcRandom random)
+    {
+        if (limit == 0 || room.Monsters.Keys.Count(uid => uid < firstEventUid) <= limit) return;
+        var order = room.Monsters.Keys.ToArray();
+        for (int i = 1; i < order.Length; i++)
+        {
+            int other = random.NextInt31() % (i + 1);
+            (order[i], order[other]) = (order[other], order[i]);
+        }
+        room.DropLimitExcluded.UnionWith(order.Where(uid => uid < firstEventUid).Skip((int)limit));
+    }
 
     internal bool TryGetGroundItem(ushort uniqueId, out NativeGroundDrop? drop)
         => Current.GroundItems.TryGet(uniqueId, out drop);
@@ -110,7 +222,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         => Current.GroundItems.RemoveAfterCommit(uniqueId, expected);
 
     internal NativeGroundDrop[] PrepareGroundItems(IReadOnlyList<WorldItem> items, ushort monsterType,
-        bool amplifierResolved = true, byte amplifyType = 0, ushort amplifyValue = 0)
+        bool amplifierResolved = true, byte? amplifyType = null, ushort? amplifyValue = null)
         => Current.GroundItems.Prepare(items, monsterType, amplifierResolved, amplifyType, amplifyValue);
 
     internal bool CommitGroundItems(IReadOnlyList<NativeGroundDrop> drops)
@@ -118,19 +230,20 @@ internal sealed class TutorialRun : INativeDungeonRun
 
     internal IReadOnlyList<WorldItem> GenerateMonsterDrops(TutorialDieMonsterRequest request,
         TutorialMonster monster, int characterLevel, int characterMoney, int? characterLuckPoint,
-        Action<string>? onUnsupportedEquipment = null)
+        Action<string>? onUnsupportedEquipment = null, IReadOnlyList<int?>? partyLuck = null, NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1)
     {
         if (_monsterDrops == null) return [];
         return _monsterDrops.Generate(_scene, Current.MapId, monster, request.SuppressRewards,
-            characterLevel, characterMoney, characterLuckPoint, onUnsupportedEquipment);
+            characterLevel, characterMoney, characterLuckPoint, onUnsupportedEquipment,
+            Current.DropLimitExcluded.Contains(request.MonsterUniqueId), request.MarkCompleted != 0, partyLuck,lootLuck,standardDropRate,tableRatio);
     }
 
-    internal bool CanKill(TutorialDieMonsterRequest request, out TutorialMonster? monster)
+    internal bool CanKill(TutorialDieMonsterRequest request, out TutorialMonster? monster, bool bossCleanup = false)
     {
         monster = null;
-        if (!Current.Loaded || request.PassiveObject != 0
+        if (!Current.Loaded || ClearNotificationSent || request.PassiveObject != 0
             || !Current.Monsters.TryGetValue(request.MonsterUniqueId, out var current)
-            || current.Team != 100) return false;
+            || (bossCleanup ? current.Team == 0 : current.Team != 100)) return false;
         monster = current;
         return true;
     }
@@ -145,6 +258,7 @@ internal sealed class TutorialRun : INativeDungeonRun
 
     private int[] AcceptedMaps(int x, int y)
     {
+        if(_scene.SealCell==(x,y)) return _scene.Maps[(x,y)];
         bool boss = (x, y) == (_scene.BossX, _scene.BossY);
         IReadOnlyList<int> candidates = boss && _scene.BossMaps.TryGetValue((x, y), out var bossCandidates)
             ? bossCandidates
@@ -157,40 +271,76 @@ internal sealed class TutorialRun : INativeDungeonRun
                     && (entrance.Direction & direction) != 0))).ToArray();
     }
 
-    internal bool TryKill(TutorialDieMonsterRequest request, out TutorialMonster? killed)
+    internal bool TryKill(TutorialDieMonsterRequest request, out TutorialMonster? killed, bool bossCleanup = false)
     {
         killed = null;
-        if (!CanKill(request, out var monster) || monster == null) return false;
+        if (!CanKill(request, out var monster, bossCleanup) || monster == null) return false;
         Current.Monsters.Remove(request.MonsterUniqueId);
+        if (_scene.BossRoomHunts.Any(hunt => hunt.Monster == monster.Id))
+            _bossHuntKills[monster.Id] = _bossHuntKills.GetValueOrDefault(monster.Id) + 1;
         Kills.Record(monster.Kind, _scene.KillRules.MaximumForMap(Current.MapId));
-        if (NativeDungeonKillStatistics.MonsterRole(monster.Kind) == 3) _deadBosses.Add(request.MonsterUniqueId, monster);
+        if (NativeDungeonKillStatistics.MonsterRole(monster.Kind) == 1 && NativeLibcRandom.Shared.NextInt31() % 100 > 0)
+            KeyCount++;
+        // CParty::kill_monster processes the cleared grid before the kill condition.
+        if (Current.Cleared)
+        {
+            bool mapCondition = AdvanceCondition("[clear map]", Current.MapId);
+            _clearTriggered |= mapCondition || (Current.X, Current.Y) == (_scene.BossX, _scene.BossY);
+        }
+        string kind = monster.Kind switch { 3 => "[hunt boss]", >= 5 and <= 8 => "[hunt apc]", _ => "[hunt monster]" };
+        _clearTriggered |= AdvanceCondition(kind, monster.Id);
         killed = monster;
         return true;
     }
 
-    internal IReadOnlyList<(ushort Uid, TutorialMonster Monster)> GmKillCurrentRoom()
+    private bool AdvanceCondition(string kind, int value)
+    {
+        if (_conditionCounts.Length == 0) return false;
+        for (int i = 0; i < _conditionCounts.Length; i++)
+        {
+            var condition = _scene.ClearConditions[i];
+            if (condition.Kind != kind || condition.Target != value) continue;
+            // CClearCondition stops on the first already-full matching row.
+            if (_conditionCounts[i] >= condition.Count) return false;
+            _conditionCounts[i]++;
+            _conditionProgress++;
+        }
+        return _conditionProgress >= _conditionTarget;
+    }
+
+    internal bool TryDestroyObject(ushort objectId, long sequence)
+    {
+        if (!Current.Loaded || ClearNotificationSent || sequence <= _lastObjectSequence
+            || !_scene.MapPassiveObjectIds.TryGetValue(Current.MapId, out var ids) || !ids.Contains(objectId)) return false;
+        _lastObjectSequence = sequence;
+        _clearTriggered |= AdvanceCondition("[destroy object]", objectId);
+        return true;
+    }
+
+    internal IReadOnlyList<(ushort Uid, TutorialMonster Monster, byte KeyCount)> GmKillCurrentRoom()
     {
         if (!Current.Loaded || ClearNotificationSent) return [];
         var targets = Current.Monsters.Where(pair => pair.Value.Team == 100).ToArray();
         if (targets.Any(pair => pair.Value.Id is <= 0 or > ushort.MaxValue))
             throw new InvalidDataException("PVF monster index exceeds the native GM death field.");
-        var killed = new List<(ushort, TutorialMonster)>(targets.Length);
+        var killed = new List<(ushort, TutorialMonster, byte)>(targets.Length);
         foreach (var (uid, monster) in targets)
         {
             if (!TryKill(new(uid, checked((ushort)monster.Id), 0, 0, 1, 1, 0, 0), out var committed)
                 || committed == null)
                 throw new InvalidDataException("GM room kill lost a live monster between selection and commit.");
-            killed.Add((uid, committed));
+            killed.Add((uid, committed, unchecked((byte)KeyCount)));
         }
         return killed;
     }
 
     internal bool TryComplete()
     {
-        if (ClearNotificationSent || !Current.Loaded || !Current.Cleared
-            || Current.X != _scene.BossX || Current.Y != _scene.BossY || _deadBosses.Count == 0) return false;
+        if (Escort != null) return false;
+        if (ClearNotificationSent || !Current.Loaded || !_clearTriggered) return false;
         Clock.Freeze();
         ClearNotificationSent = true;
+        BossResolutionDue = null;
         return true;
     }
 
@@ -199,22 +349,39 @@ internal sealed class TutorialRun : INativeDungeonRun
         // Dispatcher_BossDieCheck::process matches only map_order_'s UID.
         // Its first u16 is merely client-reported: 0xffff is a hack-audit
         // signal, not a comparison with the PVF monster template or a reason
-        // to deny an otherwise valid UID. Retain actual death authority here
-        // and consume the pending UID so a replay cannot succeed twice.
-        // A boss can die before the room's remaining ordinary enemies; no
-        // dungeon-clear notification is required for this acknowledgment.
-        if (!_deadBosses.ContainsKey(request.MonsterUid)
-            || !_pendingBossChecks.Remove(request.MonsterUid)) return new(false, false);
-        return new(true, _pendingBossChecks.Count == 0);
+        // to deny an otherwise valid UID. The acknowledgement and the actual
+        // monster death may arrive in either order on the same connection.
+        if (!Current.Loaded || _pendingBossChecks.GetValueOrDefault(request.MonsterUid) != Current)
+            return new(false, false);
+        _pendingBossChecks.Remove(request.MonsterUid);
+        bool depleted = _pendingBossChecks.Count == 0;
+        if (depleted && !ClearNotificationSent) ScheduleBossResolution();
+        return new(true, depleted);
     }
 
+    internal void ScheduleBossResolution() => BossResolutionDue = checked(_time.GetUtcNow().ToUnixTimeMilliseconds() + 1000);
+    internal void CompleteBossResolution() => BossResolutionDue = null;
+
     internal void RecordSkillUse() => SkillsUsed = checked(SkillsUsed + 1);
+
+    internal void AwaitRoomLoad(long now, long requestSequence)
+    {
+        // CParty::send_loadingcheck_msg uses CONST_SINGLE_MAP_LOADING_WAIT_TIMEOUT (seconds).
+        LoadingDue = checked(now + 120_000);
+        _roomRequestSequence = requestSequence;
+    }
+
+    internal bool AwaitingLoadReport(long requestSequence) =>
+        LoadingDue.HasValue && !Current.Loaded && requestSequence > _roomRequestSequence;
 
     internal bool FinishLoading()
     {
         if (Current.Loaded) return false;
         if (!Clock.FinishLoading()) throw new InvalidOperationException("副本房间与加载计时器状态不一致。");
-        Current.Loaded = true; return true;
+        Current.Loaded = true;
+        HasEnteredDungeon = true;
+        LoadingDue = null;
+        return true;
     }
 
     internal byte Move(TutorialMoveMapRequest request, Action<TutorialRoom>? beforeNewRoom = null)
@@ -223,6 +390,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         bool newlyEntered = !_rooms.ContainsKey((request.X, request.Y));
         var next = GetRoom(request.X, request.Y, beforeNewRoom);
         Current = next;
+        BossResolutionDue = null;
         Kills.BeginRoom();
         if (newlyEntered) MapMoves = checked(MapMoves + 1);
         Current.Loaded = false;
@@ -231,7 +399,11 @@ internal sealed class TutorialRun : INativeDungeonRun
     }
     internal byte ValidateMove(TutorialMoveMapRequest request)
     {
-        if (!Current.Loaded || ClearNotificationSent) return 19;
+        if (!Current.Loaded || ClearNotificationSent || DefeatDue.HasValue) return 19;
+        if (Escort is { Started:false } or { Complete:true } || Escort is { AtTerminalStep:true,TerminalRoomLoaded:true }) return 19;
+        if (!Current.Cleared && !_scene.MoveMapEvenEnemy) return 20;
+        if ((request.X, request.Y) == (_scene.BossX, _scene.BossY)
+            && _scene.BossRoomHunts.Any(h => _bossHuntKills.GetValueOrDefault(h.Monster) < h.Required)) return 7;
         int distance = Math.Abs(request.X - Current.X) + Math.Abs(request.Y - Current.Y);
         if (request.LayeredMap != 0 || distance != 1
             || !_scene.GridTypes.TryGetValue((request.X, request.Y), out int targetGrid) || targetGrid == 0) return 21;
@@ -239,7 +411,6 @@ internal sealed class TutorialRun : INativeDungeonRun
         // Returning to one reuses its map/seed/live objects, including the start
         // room, which is not part of ordinary map-specification candidates.
         if (!_rooms.ContainsKey((request.X, request.Y)) && AcceptedMaps(request.X, request.Y).Length == 0) return 21;
-        if (!Current.Cleared && !_scene.MoveMapEvenEnemy) return 20;
         return 0;
     }
 }

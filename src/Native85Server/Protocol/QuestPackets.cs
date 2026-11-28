@@ -82,6 +82,9 @@ internal static class QuestPackets
             "[seeking]" => 0, "[seek n meet npc]" => 25,
             "[condition under clear]" => 1, "[hunt monster]" => 2, "[clear map]" => 3, "[meet npc]" => 4,
             "[hunt enemy]" => 6, "[use item]" => 10, "[amplify item]" => 15,
+            "[disjoint item]" => 16, "[custom quest]" => 19,
+            "[pvp rank]" => 5,
+            _ when result.Definition.ReportsPvpAction => 24,
             _ when result.Definition.ChecksOwnedItemIndex => 18,
             _ => throw new InvalidDataException("当前领奖回调尚未核验该任务类型。")
         };
@@ -90,6 +93,30 @@ internal static class QuestPackets
         {
             w.Byte(checked((byte)result.Consumed.Count));
             foreach (var consumed in result.Consumed) { w.Byte(consumed.Space); w.U16(checked((ushort)consumed.Slot)); w.I32(consumed.Count); }
+        }
+        if (result.Definition.EquipmentSlotReward is int requestedSlot)
+        {
+            w.Byte(22); w.Byte(result.Loaded.State.ExpandedEquipmentSlots); w.Byte(unchecked((byte)requestedSlot));
+            return w.ToArray();
+        }
+        if (result.Definition.RewardType is "[expert job]" or "[grow type]" or "[awakening type]")
+        {
+            w.Byte(result.Definition.RewardType switch { "[grow type]" => (byte)1, "[awakening type]" => (byte)2, _ => (byte)20 });
+            w.Byte(checked((byte)result.Definition.RewardData[0]));
+            for (int index = 0; index < 2; index++)
+            {
+                var before = result.ProgressBeforeQuestCompletion!.State.GetSkillTree(index).Skills;
+                var granted = result.Loaded.State.GetSkillTree(index).Skills.Where(skill => !before.Contains(skill)).ToArray();
+                w.Byte(checked((byte)granted.Length));
+                foreach (var skill in granted) { w.Byte(skill.Slot); w.Byte(skill.Id); w.Byte(skill.Level); }
+            }
+            return w.ToArray();
+        }
+        if (result.Definition.RewardType is "[ridable]" or "[hell challenge]" or "[title]" or "[creature evolution]")
+        {
+            // Both branches end at the reward type in the native finish reader.
+            w.Byte(result.Definition.RewardType switch { "[ridable]" => (byte)23, "[title]" => (byte)26, "[creature evolution]" => (byte)10, _ => (byte)3 });
+            return w.ToArray();
         }
         w.Byte(0); // native reward_type=[item]
         w.Byte(checked((byte)result.Granted.Count));
@@ -105,7 +132,7 @@ internal static class QuestPackets
     }
     internal static byte[] QuestPoints(WorldState state)
     {
-        using var w = new PacketWriter(); w.I32(state.QuestPoints); w.U16(0); w.Byte(0); return w.ToArray();
+        using var w = new PacketWriter(); w.I32(state.QuestPoints); w.U16(state.QuestShopResets); w.Byte(0); return w.ToArray();
     }
     internal static byte[] MoneyFullNotification(QuestMoneyFull money)
     {

@@ -200,7 +200,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
         }
     }
 
-    private static (TutorialScene Scene, uint Seed, WorldItem Equipment, byte SpawnOrder) FindEquipmentSeed(NativePvfArchive archive)
+    private static (TutorialScene Scene, uint Seed, WorldItem Equipment, int SpawnOrder) FindEquipmentSeed(NativePvfArchive archive)
     {
         var dungeon = NativeDungeonCatalog.For(archive).Get(10000);
         var maps = NativeMapCatalog.For(archive);
@@ -248,7 +248,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
         throw new InvalidDataException("CMD39 did not serialize the fixed-seed ordinary equipment drop.");
     }
 
-    private static (ushort Uid, ushort TemplateId) ParseEnemy(byte[] body, byte spawnOrder)
+    private static (ushort Uid, ushort TemplateId) ParseEnemy(byte[] body, int spawnOrder)
     {
         using var stream = new MemoryStream(body); using var reader = new BinaryReader(stream);
         _ = reader.ReadBytes(3); _ = reader.ReadInt32(); _ = reader.ReadBytes(2); _ = reader.ReadInt32();

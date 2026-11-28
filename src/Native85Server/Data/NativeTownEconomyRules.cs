@@ -6,6 +6,7 @@ internal sealed class NativeTownEconomyRules
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeTownEconomyRules> Catalogs = new();
     private readonly int[] _sellRates;
+    private readonly int[] _staminaPrices;
     private readonly float _repairCost;
     private readonly float[] _upgradeRepairRates;
     private readonly float[] _amplifyRepairRates;
@@ -14,6 +15,11 @@ internal sealed class NativeTownEconomyRules
 
     private NativeTownEconomyRules(NativePvfArchive archive)
     {
+        const string parameters = "etc/serverparameter.etc";
+        var server = archive.Tokens(parameters);
+        int stamina = NativePvfSections.FindUnique(server, parameters, "[stamina recovery cost]") + 1;
+        _staminaPrices = server.Skip(stamina).TakeWhile(t => t.Type != 5).Select(t => t.ScanInt(parameters)).ToArray();
+        if (_staminaPrices.Length == 0 || _staminaPrices.Any(v => v < 0)) throw new InvalidDataException("虚弱恢复价格表无效。");
         const string priceResource = "equipment/pricetable.tbl";
         const string repairTagName = "[repair cost]";
         var priceTable = archive.Tokens(priceResource);
@@ -37,6 +43,9 @@ internal sealed class NativeTownEconomyRules
         _upgradeRepairRates = ReadUpgradeRepairRates(archive, "etc/upgrade.etc");
         _amplifyRepairRates = ReadUpgradeRepairRates(archive, "etc/amplifyupgrade.etc");
     }
+
+    internal int StaminaPrice(int level, int currentStamina) =>
+        checked((int)((long)_staminaPrices[Math.Min(level, _staminaPrices.Length) - 1] * (100 - currentStamina) / 90));
 
     private static float[] ReadUpgradeRepairRates(NativePvfArchive archive, string upgradeResource)
     {

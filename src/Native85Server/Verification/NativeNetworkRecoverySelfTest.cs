@@ -86,6 +86,11 @@ internal static class NativeNetworkRecoverySelfTest
             command.ExecuteNonQuery(); return (account, store.LoadCharacter(account.Id, role.Id, template, archive));
         }
         var first = Create("wire-recover-a", "NetRecoverA", 1000); var second = Create("wire-recover-b", "NetRecoverB", 700);
+        var voucher = factory.CreateDefault(NativeItemCatalog.For(archive).Get(690000301), 2, 3);
+        var stocked = store.PickupMonsterStackable(first.Account.Id, first.Owner.Character.Id, template, archive, voucher);
+        Check(stocked.Error == 0, "deliver the actual status-25 voucher to the isolated account");
+        Check(store.Create(first.Account, "NetCoinSibling"u8.ToArray(), templates[11]) == 0,
+            "create a second character of another job on the funded account");
         var run = CompletedLorien(archive); var result = Result(run, archive);
         NativeDungeonMemberPreparation Member(LocalAccount account, LoadedCharacter owner, NativeCardReward reward) =>
             new(account.Id, owner.Character.Id, new(0, 0, 0, new uint[21]), reward, null, new(0, null), 0, 100, 1, new(false, false), false);
@@ -96,9 +101,49 @@ internal static class NativeNetworkRecoverySelfTest
         await using var host = new ServerHost(archive, directory, log, clock,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await using var a = await Client.Connect(host, channel, timeout.Token);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open(); using var coins = db.CreateCommand();
+            coins.CommandText = "INSERT INTO member_avatar_coin(m_id,avatar_coin) VALUES ($account,301)";
+            coins.Parameters.AddWithValue("$account", first.Account.Id);
+            coins.ExecuteNonQuery();
+        }
         await a.Login("wire-recover-a"); await a.Select();
         await using var b = await Client.Connect(host, channel, timeout.Token);
+        await VerifyRainbowPointHistory(a, store, database, first.Account.Id, second.Account.Id);
+        Check(a.Seen.Single(p => p.Class == 1 && p.Id == 658).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(301)),
+            "selection publishes the actual account's avatar coins");
+        await a.Send(658, []);
+        Check((await a.ReadUntil(1, 658)).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(301)),
+            "an explicit avatar coin refresh reads the same persisted account balance");
+        using (var faultDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            faultDb.Open(); using var fault = faultDb.CreateCommand();
+            fault.CommandText = "CREATE TRIGGER refuse_avatar_credit BEFORE UPDATE ON member_avatar_coin BEGIN SELECT RAISE(ABORT,'credit'); END";
+            fault.ExecuteNonQuery();
+            byte[] position = [(byte)stocked.DestinationSlot, (byte)(stocked.DestinationSlot >> 8)];
+            byte[] use = a.Encode(30, position);
+            try
+            {
+                await a.Write(use);
+                Check((await a.ReadUntil(1, 30)).Body.AsSpan().StartsWith(new byte[] { 0, 17 })
+                    && store.AvatarCoins(first.Account.Id) == 301
+                    && store.LoadCharacter(first.Account.Id, first.Owner.Character.Id, template, archive).State.Items.Single(i => i.ItemId == voucher.ItemId).Count == 2,
+                    "a failed coin credit rolls back inventory consumption and leaves the request retryable");
+            }
+            finally { fault.CommandText = "DROP TRIGGER refuse_avatar_credit"; fault.ExecuteNonQuery(); }
+            await a.Write(use);
+            Check((await a.ReadUntil(1, 658)).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(302))
+                && (await a.ReadUntil(1, 30)).Body.AsSpan().StartsWith(new byte[] {1, position[0], position[1], 25, 1, 0, 0, 0, 0, 0, 0, 0}),
+                "the native voucher grants one coin and acknowledges its original slot and status");
+            await a.Write(use); await a.Send(658, []);
+            Check((await a.ReadUntil(1, 658)).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(302))
+                && store.LoadCharacter(first.Account.Id, first.Owner.Character.Id, template, archive).State.Items.Single(i => i.ItemId == voucher.ItemId).Count == 1,
+                "a repeated successful frame cannot consume the second voucher");
+        }
         await b.Login("wire-recover-b"); await b.Select();
+        Check(b.Seen.Single(p => p.Class == 1 && p.Id == 658).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(0)),
+            "a different account starts with its own zero balance");
         ushort peerUid = BinaryPrimitives.ReadUInt16LittleEndian(b.Seen.Single(p => p.Class == 1 && p.Id == 4).Body.AsSpan(9));
         var arrival = await a.ReadUntil(0, 2);
         Check(arrival.Body[0] == 0 && BinaryPrimitives.ReadUInt16LittleEndian(arrival.Body.AsSpan(3)) == peerUid,
@@ -145,6 +190,29 @@ internal static class NativeNetworkRecoverySelfTest
         await c.Send(439, []); await c.ReadUntil(1, 439);
         Check(store.LoadCharacter(third.Account.Id, third.Owner.Character.Id, template, archive).State.Money == 1026,
             "the queued absolute reconciliation cannot double the recovered balance after initial world synchronization");
+        await duplicate.DisposeAsync();
+        var siblingRole = store.Characters(first.Account.Id).Single(c => c.Slot == 1);
+        var experienceBook = factory.CreateDefault(NativeItemCatalog.For(archive).Get(10000616), 2, 0);
+        var books = store.PickupMonsterStackable(first.Account.Id, siblingRole.Id, templates[11], archive, experienceBook);
+        Check(books.Error == 0, "deliver PVF experience books to the second character before selection");
+        await using var sibling = await Client.Connect(host, channel, timeout.Token);
+        await sibling.Login(first.Account.Login); await sibling.Select(1);
+        Check(sibling.Seen.Single(p => p.Class == 1 && p.Id == 658).Body.AsSpan().StartsWith(LobbyPackets.AvatarCoinResult(302)),
+            "selecting another job on the same account sees the balance resulting from the voucher transaction");
+        var beforeBook = store.LoadCharacter(first.Account.Id, siblingRole.Id, templates[11], archive);
+        byte[] bookSlot = [(byte)books.DestinationSlot, (byte)(books.DestinationSlot >> 8)];
+        byte[] bookFrame = sibling.Encode(30, bookSlot);
+        await sibling.Write(bookFrame);
+        var acknowledged = (await sibling.ReadUntil(1, 30)).Body;
+        var newOwner = store.LoadCharacter(first.Account.Id, siblingRole.Id, templates[11], archive);
+        Check(acknowledged.AsSpan().StartsWith(new byte[] {1, bookSlot[0], bookSlot[1], 1})
+            && BinaryPrimitives.ReadInt32LittleEndian(acknowledged.AsSpan(4)) == 15000
+            && BinaryPrimitives.ReadUInt16LittleEndian(acknowledged.AsSpan(8)) == newOwner.State.Sp - beforeBook.State.Sp
+            && newOwner.State.Experience - beforeBook.State.Experience == 15000 && newOwner.Character.Level > beforeBook.Character.Level,
+            "the experience item publishes the actual awarded value and earned SP in the client's status-item reply");
+        await sibling.Write(bookFrame); await sibling.Send(658, []); await sibling.ReadUntil(1, 658);
+        Check(store.LoadCharacter(first.Account.Id, siblingRole.Id, templates[11], archive).State.Items
+            .Single(i => i.ItemId == experienceBook.ItemId).Count == 1, "replaying the experience item cannot debit another copy");
         Console.WriteLine("PASS 真实加密TCP选角/空闲到期恢复、半包保留、多成员通知路由、选角唯一归属与重连真实库存；未接普通奖励生成入口");
     }
 
@@ -168,7 +236,9 @@ internal static class NativeNetworkRecoverySelfTest
         int nextHour = (localNow.Hour + 1) % 24;
         var rotationStart = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day,
             nextHour, 0, 0, localNow.Offset).AddDays(nextHour == 0 ? 0 : -1);
-        void WriteRules(string path, uint increment, uint period, DateTimeOffset start)
+        var awakeningSkill = NativeSkillCatalog.For(archive).Get(11, 19);
+        var slash = NativeSkillCatalog.For(archive).Get(11, 1);
+        void WriteRules(string path, uint increment, uint period, DateTimeOffset start, uint skillInterval)
         {
             var script = NativePvfFixture.AppendCopiedSection(archive, parameters, "[point per play time]",
                 [new(2, increment, null), new(2, period, null)], archive.Read(parameters));
@@ -177,10 +247,40 @@ internal static class NativeNetworkRecoverySelfTest
                  new(2, (uint)start.Day, null), new(2, (uint)start.Hour, null)], archive.Read(shopPath));
             foreach (int item in shop.Items.Take(2))
                 dated = NativePvfFixture.AppendCopiedSection(archive, shopPath, "[one a day item]", [new(2, (uint)item, null)], dated);
-            NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]> { [parameters] = script, [shopPath] = dated });
+            var files = new Dictionary<string, byte[]> { [parameters] = script, [shopPath] = dated,
+                [awakeningSkill.Resource] = NativePvfFixture.ChangeAfter(archive, awakeningSkill.Resource, "[interval level]", 1, skillInterval) };
+            if (path == replacement)
+            {
+                // Lower this class's cap to 9. Each excess rank costs 15 at
+                // 50% fitness, so the native per-rank refund is 7 SP.
+                var capped = NativePvfFixture.ChangeAfter(archive, slash.Resource, "[growtype maximum level]", 4, 9);
+                files[slash.Resource] = NativePvfFixture.AppendIntegerSection(capped,
+                    NativePvfFixture.EnsureString(archive, files, "[growtype fitness]"), 0, 0, 0, 50, 0, 0);
+            }
+            NativePvfFixture.Write(archive, path, files);
         }
-        WriteRules(live, 10, 3, rotationStart);
-        WriteRules(replacement, 23, 1, rotationStart.AddDays(1));
+        WriteRules(live, 10, 3, rotationStart, 5);
+        WriteRules(replacement, 23, 1, rotationStart.AddDays(1), 1);
+        var awakenedAccount = store.Login("wire-awakening", 20, 1);
+        Check(store.Create(awakenedAccount, "AwakeWire"u8.ToArray(), templates[11]) == 0, "create isolated awakened character");
+        var awakened = store.Characters(awakenedAccount.Id).Single();
+        var awakeWorld = store.LoadCharacter(awakenedAccount.Id, awakened.Id, templates[11], archive);
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
+        {
+            db.Open(); using var update = db.CreateCommand();
+            update.CommandText = """
+                UPDATE characters SET level=55, grow_type=19 WHERE id=$character;
+                UPDATE character_world_state SET document=$document WHERE character_id=$character;
+                """;
+            update.Parameters.AddWithValue("$character", awakened.Id);
+            update.Parameters.AddWithValue("$document", JsonSerializer.Serialize(awakeWorld.State with
+                { Experience = NativeCharacterInitialData.LevelExperience(archive, 55),
+                  Skills = [..awakeWorld.State.Skills.Where(s => s.Id is not (1 or 19 or 210)), new(199, 19, 7),
+                      new(17, 1, 12), new(154, 210, 2)],
+                  InactiveSkillTree = new([..awakeWorld.State.Skills.Where(s => s.Id is not (1 or 210)),
+                      new(18, 1, 10), new(155, 210, 1)], 15, 4) }));
+            update.ExecuteNonQuery();
+        }
         int PublishedShopDay(Client observer)
         {
             var packet = observer.Seen.Last(item => item.Class == 0 && item.Id == 341);
@@ -212,6 +312,21 @@ internal static class NativeNetworkRecoverySelfTest
         using (var startup = new NativePvfArchive(live))
             host = new ServerHost(startup, directory, log, clock, snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await using var ownedHost = host;
+        await using var awakenedClient = await Client.Connect(host, channel, timeout.Token);
+        await awakenedClient.Login(awakenedAccount.Login); await awakenedClient.Select();
+        async Task CheckAwakeningLevel(int level)
+        {
+            await awakenedClient.Send(439, []); await awakenedClient.ReadUntil(1, 439);
+            using var published = new NativePvfArchive(live);
+            var saved = store.LoadCharacter(awakenedAccount.Id, awakened.Id, templates[11], published);
+            var packet = awakenedClient.Seen.Last(p => p.Class == 0 && p.Id == 19);
+            Check(saved.State.Skills.Single(s => s.Id == 19) == new WorldSkill(199, 19, (byte)level)
+                && saved.State.Sp == awakeWorld.State.Sp + (level == 6 ? 21 : 0)
+                && saved.State.Sfp == awakeWorld.State.Sfp + (level == 6 ? 2 : 0)
+                && packet.Body.AsSpan().StartsWith(WorldPackets.Skills(saved, NativeSkillCatalog.For(published))),
+                "the encrypted skill list and durable awakening rank reflect the current policy on both published trees");
+        }
+        await CheckAwakeningLevel(2);
         await using var client = await Client.Connect(host, channel, timeout.Token);
         await client.Login(account.Login); await client.Select();
         await client.Send(439, []); await client.ReadUntil(1, 439);
@@ -233,6 +348,30 @@ internal static class NativeNetworkRecoverySelfTest
         }
         await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
         File.Move(replacement, live, true);
+        int beforeRefresh = awakenedClient.Seen.Count;
+        await CheckAwakeningLevel(6); await CheckAwakeningLevel(6);
+        var refundPackets = awakenedClient.Seen.Skip(beforeRefresh).Where(p => p.Class == 0 && p.Id == 122).ToArray();
+        Check(refundPackets.Length == 2, "each tree publishes its refund exactly once");
+        for (int tree = 0; tree < 2; tree++)
+        {
+            int ranks = tree == 0 ? 3 : 1, special = tree == 0 ? 2 : 1;
+            var detail = new PacketReader(refundPackets[tree].Body);
+            Check(detail.Byte() == tree && detail.I32() == special && detail.I32() == 7 * ranks && detail.U16() == 2
+                && detail.U16() == 1 && detail.U16() == ranks && detail.I32() == 7 * ranks && detail.I32() == 0
+                && detail.U16() == 210 && detail.U16() == special && detail.I32() == 0 && detail.I32() == special,
+                "the native refund notification specifies the tree, both pools and each removed skill rank");
+        }
+        using (var published = new NativePvfArchive(live))
+        {
+            var saved = store.LoadCharacter(awakenedAccount.Id, awakened.Id, templates[11], published).State;
+            Check(saved.GetSkillTree(0).Skills.Single(s => s.Id == 1) == new WorldSkill(17, 1, 9)
+                && saved.GetSkillTree(1).Skills.Single(s => s.Id == 1) == new WorldSkill(18, 1, 9)
+                && saved.GetSkillTree(1) is { Sp: 22, Sfp: 5 }
+                && !saved.GetSkillTree(0).Skills.Concat(saved.GetSkillTree(1).Skills).Any(s => s.Id == 210),
+                "lowered PVF cap and dependent enhancement preserve slots and credit the correct point pools");
+        }
+        Check(awakenedClient.Seen.Skip(beforeRefresh).Count(p => p.Class == 0 && p.Id == 19) == 1,
+            "live replacement updates the existing slot once, with no additional level-up or reselection");
         int beforeDungeonTick = client.Seen.Count;
         clock.Advance(60000);
         await client.Send(439, []); await client.ReadUntil(1, 439);
@@ -272,6 +411,34 @@ internal static class NativeNetworkRecoverySelfTest
         Check(reselected.Stamina == 100 && reselected.LuckPoint == third.LuckPoint + 23,
             "reselection credits exactly one new-config tick at the deadline");
         Console.WriteLine("PASS focused native 60-second recovery timer, dungeon suspension, town return, PVF play-time luck award and reselection");
+        async Task EnterForLoadTimeout()
+        {
+            await client.Send(15, []); await client.ReadUntil(0, 27);
+            using var choice = new PacketWriter();
+            choice.U16(checked((ushort)NativeTutorial.DungeonIdFor(character.Job)));
+            choice.Byte(0); choice.Byte(0); choice.Byte(0);
+            await client.Send(16, choice.ToArray()); await client.ReadUntil(0, 29);
+            await client.Send(439, []); await client.ReadUntil(1, 439);
+        }
+        await EnterForLoadTimeout();
+        int waiting = client.Seen.Count;
+        clock.Advance(119999);
+        await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(!client.Seen.Skip(waiting).Any(p => p.Class == 0 && p.Id == 24), "unfinished map remains active just before its deadline");
+        clock.Advance(1);
+        await client.ReadUntil(0, 24);
+        await client.Send(37, new byte[8]); await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(!client.Seen.Skip(waiting).Any(p => p.Class == 0 && p.Id is 30 or 33 || p.Class == 1 && p.Id == 37),
+            "single-member load timeout returns to town without a weakness or a late loading notification");
+        await EnterForLoadTimeout();
+        clock.Advance(119999);
+        await client.Send(37, new byte[8]); await client.ReadUntil(0, 30);
+        int completed = client.Seen.Count;
+        clock.Advance(120001);
+        await client.Send(439, []); await client.ReadUntil(1, 439);
+        Check(!client.Seen.Skip(completed).Any(p => p.Class == 0 && p.Id == 24), "completed load cancels the room deadline");
+        await client.Send(42, []); await client.ReadUntil(0, 24);
+        Console.WriteLine("PASS encrypted single-member map loading deadline, late completion, re-entry and cancellation");
     }
 
     internal static async Task RunNpcCashPurchase(NativePvfArchive archive, string directory,
@@ -448,7 +615,7 @@ internal static class NativeNetworkRecoverySelfTest
     }
     private static NativeDungeonResult Result(TutorialRun run, NativePvfArchive archive) =>
         NativeDungeonResult.FromCompletedRun(run, NativeDungeonRankRules.Load(archive), new(0, 0, [(0, 0, 95)], 95, 1, 0, new int[5], 0));
-    private static TutorialRun CompletedLorien(NativePvfArchive archive)
+    internal static TutorialRun CompletedLorien(NativePvfArchive archive)
     {
         var dungeon = NativeDungeonCatalog.For(archive).Get(1); var maze = dungeon.Mazes.Single();
         var run = new TutorialRun(NativeDungeonSceneLoader.Load(archive, 0, dungeon, maze, (0, 0), (0, 2)),
@@ -463,7 +630,73 @@ internal static class NativeNetworkRecoverySelfTest
         Check(run.TryComplete(), "network recovery binds real completed-run proof"); return run;
     }
 
-    internal sealed class Client(TcpClient connection, TcpClient peer, Task serving, CancellationToken token) : IAsyncDisposable
+    private static async Task VerifyRainbowPointHistory(Client client, LocalStore store, string database, int accountId, int otherAccountId)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
+        db.Open(); using var seed = db.CreateCommand();
+        seed.CommandText = "INSERT INTO event_ingame_history VALUES ($id,15,3,198)";
+        seed.Parameters.AddWithValue("$id", accountId); seed.ExecuteNonQuery();
+        async Task CheckGauge(byte expected)
+        {
+            await client.Send(580, []);
+            Check((await client.ReadUntil(1, 580)).Body.AsSpan().StartsWith(new byte[] { 1, 3, expected, 0 }),
+                "the empty town query reads the account's current rainbow stage and points");
+        }
+        await CheckGauge(198);
+        byte[] frame = client.Encode(579, [30, 0]);
+        seed.CommandText = "CREATE TRIGGER refuse_rainbow BEFORE UPDATE ON event_ingame_history BEGIN SELECT RAISE(ABORT,'points'); END";
+        seed.ExecuteNonQuery();
+        try
+        {
+            await client.Write(frame);
+            Check((await client.ReadUntil(1, 579)).Body.AsSpan().StartsWith(new byte[] { 0, 1 }), "rainbow point storage failure is retryable");
+        }
+        finally { seed.CommandText = "DROP TRIGGER refuse_rainbow"; seed.ExecuteNonQuery(); }
+        await CheckGauge(198);
+        await client.Write(frame);
+        Check((await client.ReadUntil(1, 579)).Body[0] == 1, "the same frame succeeds after the storage fault is removed");
+        await CheckGauge(200);
+        await client.Send(579, [255, 255]); Check((await client.ReadUntil(1, 579)).Body[0] == 1, "rainbow points accept a signed decrement");
+        await client.Write(frame); Check((await client.ReadUntil(1, 579)).Body[0] == 0, "replaying the credited frame leaves the gauge intact");
+        await client.Send(579, [2, 0]); Check((await client.ReadUntil(1, 579)).Body[0] == 0, "invalid rainbow deltas are rejected");
+        await CheckGauge(199);
+        Check(new LocalStore(database).GetRainbowPoints(accountId) == (3, 199) && store.GetRainbowPoints(otherAccountId) == (0, 0),
+            "rainbow progress persists across reconnects and is scoped to the account");
+        seed.CommandText = "UPDATE event_ingame_history SET history_1=7,history_2=200 WHERE m_id=$id AND type=15";
+        seed.ExecuteNonQuery();
+        frame = client.Encode(581, []);
+        seed.CommandText = "CREATE TRIGGER refuse_rainbow_prize BEFORE UPDATE ON event_ingame_history BEGIN SELECT RAISE(ABORT,'claim'); END";
+        seed.ExecuteNonQuery();
+        try
+        {
+            await client.Write(frame);
+            Check((await client.ReadUntil(1, 581)).Body.AsSpan().StartsWith(new byte[] { 0, 1 })
+                && store.GetRainbowPoints(accountId) == (7, 200), "a rejected terminal award preserves a full gauge");
+        }
+        finally { seed.CommandText = "DROP TRIGGER refuse_rainbow_prize"; seed.ExecuteNonQuery(); }
+        seed.CommandText = "SELECT COUNT(*) FROM creature_item_ids";
+        Check((long)seed.ExecuteScalar()! == 0, "a failed rainbow award rolls back the pet identity and inventory");
+        int before = client.Seen.Count;
+        await client.Write(frame);
+        Check((await client.ReadUntil(1, 581)).Body[0] == 1 && store.GetRainbowPoints(accountId) == (8, 0),
+            "the terminal event claim consumes the full gauge and grants the rainbow creature");
+        var updates = client.Seen.Skip(before).Where(p => p.Class == 0).ToArray();
+        var details = updates.Single(p => p.Id == 105).Body;
+        var inventory = updates.Single(p => p.Id == 14).Body;
+        int petUid = BinaryPrimitives.ReadInt32LittleEndian(details.AsSpan(1));
+        Check(details[0] == 1 && petUid > 0 && details[5] == 0 && details[6] == 0
+            && BinaryPrimitives.ReadInt32LittleEndian(details.AsSpan(7)) == 100
+            && inventory[0] == 7 && BinaryPrimitives.ReadUInt16LittleEndian(inventory.AsSpan(3)) == 0
+            && BinaryPrimitives.ReadInt32LittleEndian(inventory.AsSpan(5)) == 63243
+            && BinaryPrimitives.ReadInt32LittleEndian(inventory.AsSpan(9)) == petUid,
+            "the native pet detail and inventory records identify the same awarded creature");
+        await client.Write(frame);
+        Check((await client.ReadUntil(1, 581)).Body[0] == 0 && (long)seed.ExecuteScalar()! == 1,
+            "replaying the terminal award cannot issue a second pet");
+        Console.WriteLine("PASS encrypted rainbow event query, signed points, terminal pet, rollback and receipt replay");
+    }
+
+    internal sealed class Client(TcpClient connection, TcpClient peer, Task serving, CancellationToken token, int directoryPort) : IAsyncDisposable
     {
         private readonly GameWire _crypto = new(); private ushort _sequence; private bool _disposed;
         internal List<NativePacket> Seen { get; } = [];
@@ -477,7 +710,7 @@ internal static class NativeNetworkRecoverySelfTest
             {
                 await connection.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, token);
                 var peer = await listener.AcceptTcpClientAsync(token); peer.NoDelay = true;
-                var result = new Client(connection, peer, host.ServeGame(peer, channel, Guid.NewGuid(), token), token);
+                var result = new Client(connection, peer, host.ServeGame(peer, channel, Guid.NewGuid(), token), token, host.ChannelPort);
                 await result.ReadUntil(0, 1); return result;
             }
             catch { connection.Dispose(); throw; }
@@ -502,14 +735,14 @@ internal static class NativeNetworkRecoverySelfTest
         internal async Task<NativePacket> LoginWithScriptVersion(string login, uint scriptVersion)
         {
             using var body = new PacketWriter(); body.U32(0);
-            body.Ascii($"1?127.0.0.1?7001?{login}?0?1?0?0?20?1?0?0?0?0?0?47316030");
+            body.Ascii($"1?127.0.0.1?{directoryPort}?{login}?0?1?0?0?20?1?0?0?0?0?0?47316030");
             body.Ascii(""); body.Ascii(""); body.Byte(0); body.U32(8); body.Zeros(8); body.U32(scriptVersion); body.U32(0); body.Byte(1); body.U32(0); body.Byte(0);
             await Send(1, body.ToArray());
             return await ReadUntil(1, 1);
         }
-        internal async Task Select()
+        internal async Task Select(byte slot = 0)
         {
-            int first = Seen.Count; await Send(4, [0]); var ack = await ReadUntil(1, 4); Check(ack.Body[0] == 1, "actual recovery character selection");
+            int first = Seen.Count; await Send(4, [slot]); var ack = await ReadUntil(1, 4); Check(ack.Body[0] == 1, "actual recovery character selection");
             await ReadUntil(0, 124);
             var inventory = Seen.Skip(first).Single(packet => packet.Class == 0 && packet.Id == 13 && packet.Body[0] == 0);
             InitialMoney = BinaryPrimitives.ReadInt32LittleEndian(inventory.Body.AsSpan(11));

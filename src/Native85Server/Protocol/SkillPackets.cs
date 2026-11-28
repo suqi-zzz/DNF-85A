@@ -7,6 +7,24 @@ internal sealed record SkillBuyRequest(byte Tree, SkillBuyEntry[] Entries);
 internal readonly record struct SkillTokenRefundRequest(int ItemId, byte Tree, byte Skill, byte Amount);
 internal static class SkillPackets
 {
+    internal static byte[] PointReturn(Native85Server.Data.NativeTreeRefund refund)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(refund.Tree); writer.I32(refund.Rows.Sum(row => row.Sfp)); writer.I32(refund.Rows.Sum(row => row.Sp));
+        writer.U16(checked((ushort)refund.Rows.Count));
+        foreach (var row in refund.Rows)
+        {
+            writer.U16(row.Skill); writer.U16(checked((ushort)row.Levels)); writer.I32(row.Sp); writer.I32(row.Sfp);
+        }
+        return writer.ToArray();
+    }
+    internal static sbyte ReadSelectedTree(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        sbyte expected = unchecked((sbyte)reader.Byte());
+        reader.EndWithCipherTail();
+        return expected;
+    }
     internal static SkillCommandChange[] ReadCommands(byte[] body)
     {
         var reader = new PacketReader(body);
@@ -38,7 +56,7 @@ internal static class SkillPackets
         if (result.Change == null) throw new InvalidDataException("技能退款成功结果缺少真实技能变化。");
         using var w = new PacketWriter(); w.Byte(1); w.Byte(result.Special ? (byte)1 : (byte)0);
         w.Byte(unchecked((byte)result.Loaded.State.SkillTreeIndex));
-        w.U16(checked((ushort)(result.Special ? result.Loaded.State.Sfp : result.Loaded.State.Sp)));
+        w.U16(unchecked((ushort)(result.Special ? result.Loaded.State.Sfp : result.Loaded.State.Sp)));
         w.Byte(result.Change.Slot); w.Byte(result.Change.Id); w.Byte(result.Change.Level);
         w.I32(request.ItemId); w.Byte(request.Amount); return w.ToArray();
     }
@@ -60,7 +78,7 @@ internal static class SkillPackets
         if (result.Error != 0) return [0, result.Error, result.FailedSkill];
         using var w = new PacketWriter();
         w.Byte(1); w.Byte(unchecked((byte)result.Loaded.State.SkillTreeIndex));
-        w.U16(checked((ushort)result.Loaded.State.Sp)); w.U16(checked((ushort)result.Loaded.State.Sfp));
+        w.U16(unchecked((ushort)result.Loaded.State.Sp)); w.U16(unchecked((ushort)result.Loaded.State.Sfp));
         w.Byte(checked((byte)result.Changes.Count));
         foreach (var skill in result.Changes)
         {

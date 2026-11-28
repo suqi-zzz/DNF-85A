@@ -7,9 +7,25 @@ internal sealed class NativeCharacterNames
     private static readonly UTF8Encoding WireEncoding = new(false, true);
     private readonly List<(int First, int Last)> _allowed = [];
     private readonly bool[] _invalidBytes = new bool[256];
+    private readonly bool[] _invalidBoardBytes = new bool[256];
+    private readonly List<byte[]> _mergePrefixes = [];
 
     internal NativeCharacterNames(NativePvfArchive archive)
     {
+        var parameters = archive.Tokens("etc/serverparameter.etc");
+        for (int at = 0; at < parameters.Count; at++)
+        {
+            if (parameters[at] is not { Type: 5, Text: "[unify server prefix]" }) continue;
+            _mergePrefixes.Clear();
+            if (++at >= parameters.Count || parameters[at] is not { Type: 2, Integer: >= 0 } size)
+                throw new InvalidDataException("合服名称前缀缺少数量。");
+            for (int i = 0; i < size.Integer; i++)
+            {
+                if (++at >= parameters.Count || parameters[at] is not { Type: 7, Text: { Length: > 0 } prefix })
+                    throw new InvalidDataException("合服名称前缀缺少内容。");
+                _mergePrefixes.Add(WireEncoding.GetBytes(prefix));
+            }
+        }
         const string path = "etc/restrictnameunicoderangetable.etc";
         var tokens = archive.Tokens(path);
         for (int at = 0; at < tokens.Count; at++)
@@ -42,16 +58,27 @@ internal sealed class NativeCharacterNames
                         throw new InvalidDataException("角色名禁用字节范围缺少上界。");
                     last = unchecked((byte)tokens[++at].Integer);
                 }
-                for (int value = first; value <= last; value++) _invalidBytes[value] = true;
+                for (int value = first; value <= last; value++)
+                {
+                    _invalidBytes[value] = true;
+                    if (tag == "[one byte]" || value < last) _invalidBoardBytes[value] = true;
+                }
             }
         }
     }
 
     internal bool HasInvalidByte(byte[] name) => name.Any(b => _invalidBytes[b]);
+    internal bool HasInvalidBoardByte(byte[] text) => text.Any(b => _invalidBoardBytes[b]);
+    internal bool HasMergePrefix(byte[] name) => _mergePrefixes.Any(prefix => name.AsSpan().StartsWith(prefix));
 
     internal bool AllowsCreation(byte[] name)
     {
         if (name.Length is < 4 or > 18 || name.Contains((byte)0) || HasInvalidByte(name)) return false;
+        return InAllowedRange(name);
+    }
+
+    internal bool InAllowedRange(byte[] name)
+    {
         try
         {
             foreach (var rune in WireEncoding.GetString(name).EnumerateRunes())

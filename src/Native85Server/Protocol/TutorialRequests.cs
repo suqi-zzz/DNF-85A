@@ -6,7 +6,7 @@ internal readonly record struct TutorialSelectDungeonRequest(ushort DungeonId, b
 internal readonly record struct TutorialFlagRequest(uint Flag, byte Reward);
 internal readonly record struct TutorialFinishLoadingRequest(uint InventoryChecksum, uint SkillChecksum);
 internal readonly record struct TutorialStoryPauseRequest(byte PauseState, byte StoryType);
-internal readonly record struct TutorialSkillRequest(byte Kind, byte Slot, ushort SkillId, ushort Value);
+internal readonly record struct TutorialSkillRequest(byte Kind, byte SkillId, ushort SkillValue, ushort Roll);
 internal readonly record struct TutorialLevelUpRequest;
 internal readonly record struct TutorialBossCheckRequest(ushort ClientReportedMonsterId, ushort MonsterUid, uint SkillChecksum);
 internal readonly record struct TutorialEplpRequest(byte Request, byte Command);
@@ -19,16 +19,33 @@ internal static class GameMasterPackets
         reader.EndWithCipherTail();
         if (text.Length <= 2 || text[0] != '/' || text[1] != '/')
             throw new InvalidDataException("GM debug command must use the native // prefix.");
-        byte[] command = text.AsSpan(2).ToArray();
-        if (command.Any(value => value is < 0x20 or > 0x7e))
-            throw new InvalidDataException("GM command must be nonempty printable ASCII.");
-        return Encoding.ASCII.GetString(command);
+        string command;
+        try { command = new UTF8Encoding(false, true).GetString(text, 2, text.Length - 2); }
+        catch (DecoderFallbackException e) { throw new InvalidDataException("GM 命令文本编码无效。", e); }
+        if (command.Any(char.IsControl)) throw new InvalidDataException("GM 命令含有控制字符。");
+        return command;
     }
 }
 
 /// <summary>Field readers shared by live dispatch and native protocol regression fixtures.</summary>
 internal static class TutorialRequests
 {
+    internal static (ushort Reason, ushort Value) ReadCharacterDeath(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var reason = reader.U16();
+        var value = reader.U16();
+        reader.EndWithCipherTail();
+        return (reason, value);
+    }
+
+    internal static ushort ReadRevivalTarget(byte[] body)
+    {
+        var reader = new PacketReader(body);
+        var uid = reader.U16();
+        reader.EndWithCipherTail();
+        return uid;
+    }
     internal static TutorialBossCheckRequest ReadBossCheck(byte[] body)
     {
         // Native Dispatcher_BossDieCheck::read (0x81CD642) consumes these

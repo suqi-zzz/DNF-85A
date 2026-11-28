@@ -133,6 +133,7 @@ internal sealed class NativeRandomOptionCatalog
     internal IReadOnlyDictionary<NativeRandomOptionItemKey, NativeRandomOptionBaseItemPool> BaseItems
         => _data.Value.BaseItems;
     internal IReadOnlyList<string> LoadedFiles => _data.Value.LoadedFiles;
+    internal static IReadOnlyList<string> RuleFiles => RandomOptionFiles;
 
     private NativeRandomOptionCatalog(NativePvfArchive archive)
     {

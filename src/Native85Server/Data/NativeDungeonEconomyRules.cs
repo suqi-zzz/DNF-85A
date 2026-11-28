@@ -4,6 +4,7 @@ internal sealed record NativeClearExpContext(int KilledMonsters, int StandardLev
     int Members, byte Difficulty, float PartyEventWeight, bool RiskDungeon);
 internal sealed record NativeClearGoldContext(int StandardLevel, int Members, byte Difficulty,
     int RankBonusIndex, ushort OrdinaryWeight, ushort EliteWeight, ushort BossWeight);
+internal readonly record struct NativeHuntingExperience(int Total, int PartyBonus, int WeekendBonus, int AccelerationBonus = 0);
 
 /// <summary>PVF server-parameter economy weights and the supplied native clear
 /// formulas. Required database values are supplied explicitly by their owner.</summary>
@@ -14,28 +15,70 @@ internal sealed class NativeDungeonEconomyRules
     internal IReadOnlyList<float> RankExperience { get; }
     internal float MonsterExperience { get; }
     internal float ClearExperience { get; }
-    private NativeDungeonEconomyRules(float[] party, float[] difficulty, float[] rank, float monster, float clear)
-    { PartyExperience = party; DifficultyExperience = difficulty; RankExperience = rank; MonsterExperience = monster; ClearExperience = clear; }
+    private readonly float[] _monsterKind;
+    private readonly int _weekendExperiencePercent;
+    private NativeDungeonEconomyRules(float[] party, float[] difficulty, float[] rank, float monster, float clear,
+        float[] monsterKind, int weekendExperiencePercent)
+    {
+        PartyExperience = party; DifficultyExperience = difficulty; RankExperience = rank;
+        MonsterExperience = monster; ClearExperience = clear;
+        _monsterKind = monsterKind; _weekendExperiencePercent = weekendExperiencePercent;
+    }
     internal static NativeDungeonEconomyRules Load(NativePvfArchive archive)
     {
         const string resource = "etc/serverparameter.etc";
         var tokens = archive.Tokens(resource);
-        float[] Row(string tag, int count)
+        float[] Row(string tag, int count, bool required = true)
         {
-            int start = NativePvfSections.FindUnique(tokens, resource, tag);
-            int end = start + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
-            var values = tokens.Skip(start + 1).Take(end - start - 1).Select(token => token.Type switch
-            { 2 => (float)token.Integer, 4 => token.Float, _ => throw new InvalidDataException($"经验参数类型无效：{tag}") }).ToArray();
-            if (values.Length != count || values.Any(value => !float.IsFinite(value) || value < 0))
-                throw new InvalidDataException($"原生副本经验参数行数或倍率无效：{tag}");
+            var values = new float[count];
+            bool found = false;
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                if (tokens[i].Type != 5 || tokens[i].Text != tag) continue;
+                if (tokens.Count - i - 1 < count) throw new InvalidDataException($"原生副本经验参数截断：{tag}");
+                for (int field = 0; field < count; field++)
+                {
+                    values[field] = tokens[++i].ScanFloat(tag);
+                    if (values[field] < 0) throw new InvalidDataException($"原生副本经验倍率为负：{tag}");
+                }
+                found = true;
+            }
+            if (!found && required) throw new InvalidDataException($"缺少副本经验参数：{tag}");
             return values;
         }
+        int weekend = 0;
+        for (int i = 0; i < tokens.Count; i++)
+            if (tokens[i] is { Type: 5, Text: "[weekend bonus exp]" })
+            {
+                if (++i >= tokens.Count) throw new InvalidDataException("周末经验倍率截断。");
+                weekend = tokens[i].ScanInt(resource);
+            }
         return new(Row("[party user number exp bonusrate]", 4), Row("[dungeon difficulty exp bonusrate]", 5),
-            Row("[clear rank exp bonusrate]", 5), Row("[monster exp bonusrate]", 1)[0], Row("[clear exp bonusrate]", 1)[0]);
+            Row("[clear rank exp bonusrate]", 5), Row("[monster exp bonusrate]", 1)[0], Row("[clear exp bonusrate]", 1)[0],
+            Row("[drop bonusrate of monster kind]", 4, required: false), weekend);
     }
     internal float RankBonus(int index) => index is >= 0 and <= 4 ? RankExperience[index] : 0;
+    internal int DeathTowerBaseExperience(uint basis) => Truncate(basis / 2.0 * DifficultyExperience[0] * _monsterKind[0]);
     internal float PartyWeight(int members) => members == 0 ? MonsterExperience
         : members is >= 1 and <= 4 ? PartyExperience[members - 1] : 0;
+
+    internal NativeHuntingExperience SoloMonsterExperience(NativeDungeonDefinition dungeon, byte difficulty,
+        TutorialMonster monster, int characterLevel, NativeMonsterRewardTable table, bool weekendEvent, int members = 1,
+        bool accelerated = false)
+    {
+        // CParty::kill_monster uses the character-level reference in dungeon 100.
+        bool characterBased = dungeon.Id == 100;
+        uint basis = table.AtLevel(characterBased ? characterLevel : monster.Level);
+        float kindRate = monster.Kind < _monsterKind.Length ? _monsterKind[monster.Kind] : 1;
+        if (!characterBased && monster.IsNamed) kindRate *= 3;
+        float partyWeight = PartyWeight(members);
+        int monsterTotal = Truncate(basis / 2.0 * partyWeight * DifficultyExperience[difficulty] * dungeon.ExperienceWeight * kindRate);
+        int earned = characterBased ? monsterTotal / members : Truncate(monsterTotal * (double)BaseLevelPenalty(characterLevel, dungeon.BasisLevel) / members);
+        int weekend = weekendEvent ? checked((int)((long)earned * _weekendExperiencePercent / 100)) : 0;
+        int partyBonus = partyWeight == 0 ? 0 : checked(earned - Truncate(earned / (double)partyWeight));
+        int acceleration = accelerated ? checked((int)((long)earned*30/100)) : 0;
+        return new(checked(earned + weekend + acceleration), partyBonus, weekend, acceleration);
+    }
 
     internal uint BaseClearExperience(NativeDungeonDefinition dungeon, NativeMonsterRewardTable table, NativeClearExpContext context)
     {

@@ -4,6 +4,7 @@ using System.Text.Json;
 namespace Native85Server.Data;
 
 internal sealed record WorldSkill(byte Slot, byte Id, byte Level);
+internal sealed record WorldSkillTree(WorldSkill[] Skills, int Sp, int Sfp);
 internal sealed record WorldQuestDependency(int ItemId, int Count, int? InventoryCategory)
 {
     internal bool IsValid => Count > 0 && (ItemId is 0 or 2 ? InventoryCategory == null
@@ -32,18 +33,39 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
     public int AdditionalInfo { get; init; }
     public byte Attributes { get; init; }
     public byte SealState { get; init; }
+    public int Enchantment { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NativeEquipmentOptions? RandomOptions { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public ushort GrowthProgress { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte GrowthFatigue { get; init; }
     public byte AmplifyType { get; init; }
     public ushort AmplifyValue { get; init; }
     // Null is unlocked, zero is locked, and a positive timestamp is the end of the unlock wait.
     public long? UnlockAtUtc { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte RentalType { get; init; }
     internal bool Identified => (AmplifyType & 0x80) == 0;
+    internal bool HasGroundEquipmentLayout(NativeItemDefinition definition)
+    {
+        // Assigned type-1 equipment is created with add_info 1. Random
+        // monster equipment stores the rolled grade's item id instead.
+        bool sealedPrototype = definition.AttachType == "[sealing]";
+        if (SealState != (sealedPrototype ? 1 : 0) || RandomOptions!=null) return false;
+        return AdditionalInfo == 1
+            ? sealedPrototype || definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]"
+            : (sealedPrototype || definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]") && NativeItemFarmingRules.IsEquipmentGradeId(AdditionalInfo);
+    }
     internal byte DisplayAmplifyType => Identified ? AmplifyType : (byte)0x80;
     internal ushort DisplayAmplifyValue => AmplifyType != 0 && Identified ? AmplifyValue : (ushort)0;
     public NativeItemIdentity? Identity { get; init; }
+    public NativeCreatureState? Creature { get; init; }
+    public AvatarInstance? Avatar { get; init; }
     internal int WireAddInfo => Stackable ? Count : AdditionalInfo;
     internal byte ItemSpace => Location switch
     {
-        "main" => 0, "cargo" => 2, "equipment" => 3, "creature" => 7,
+        "main" => 0, "avatar" => 1, "cargo" => 2, "equipment" => 3, "creature" => 7, "reserve_equipment" => 18,
         _ => throw new InvalidDataException($"物品位置无法映射到角色库存：{Location}")
     };
 
@@ -67,11 +89,52 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     // System.Text.Json persists public properties by default. Keep the native
     // 16-byte bitfield public so it survives LocalStore's transaction reloads.
     public byte[] EscaladeTutorialFlags { get; init; } = new byte[16];
+    public long PartyTeleportUntil { get; init; }
     public int InventoryRevision { get; init; }
+    public bool InDeathTower { get; init; }
+    public AltarRidable? Altar { get; init; }
+    public TournamentSettlement? PendingTournament { get; init; }
+    public Guid? LastEscortReward { get; init; }
+    public Dictionary<int,int> UsedDungeonEntries { get; init; } = [];
+    public BloodWeek? BloodWeek { get; init; }
+    public BloodSettlement? PendingBlood { get; init; }
+    public Guid? LastBloodPayout { get; init; }
+    public Dictionary<int,BloodBest> BloodRecords { get; init; }=[];
+    public DeathTowerSettlement? PendingDeathTower { get; init; }
+    internal WorldState LeaveDeathTower() => !InDeathTower ? this : this with
+    {
+        InDeathTower = false,
+        Items = Items.Where(i => !(i.ItemId is >= 6500 and <= 6999 &&
+            (i.Location == "equipment" || i.Location == "main" && i.Slot >= 3))).ToArray()
+    };
+    internal WorldItem? EquippedCreature => Items.FirstOrDefault(item => item.Location == "equipment"
+        && item.Slot == 23 && item.Creature is { Egg: false });
+    public long PlayerTradeDay { get; init; }
+    public int PlayerTradeGold { get; init; }
+    public int GuildId { get; init; }
+    public byte[] GuildName { get; init; } = [];
+    public byte GuildLevel { get; init; }
+    public BookTitle[] BookTitles { get; init; } = [];
+    public int CloneTitle { get; init; }
+    internal bool OwnsTitle(int id) => id>0 && (BookTitles.Any(t=>t.Item.ItemId==id) ||
+        Items.Any(i=>i.ItemId==id && (i.Location=="main" || i.Location=="equipment" && i.Slot==12)));
+    internal int VisibleCloneTitle(NativePvfArchive? archive)
+    {
+        if (!OwnsTitle(CloneTitle) || archive == null) return 0;
+        var catalog = NativeItemCatalog.For(archive);
+        return catalog.Contains(CloneTitle) && catalog.Get(CloneTitle) is { Stackable:false, EquipmentSlot:12 } ? CloneTitle : 0;
+    }
+    public Dictionary<int,WorldAchievement> Achievements { get; init; } = [];
+    public byte[] ItemDictionaryFlags { get; init; } = [];
     public WorldQuest[] ActiveQuests { get; init; } = [];
     public int Sfp { get; init; }
     public int QuestPoints { get; init; }
+    public Dictionary<string,ushort> QuestShopPurchases { get; init; } = [];
+    public ushort QuestShopResets { get; init; }
     public int QuestPieces { get; init; }
+    public byte ExpandedEquipmentSlots { get; init; }
+    public byte ChannelEquipmentSet { get; init; }
+    public byte EquipmentSetFlag { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public WorldPvpMissions? PvpMissions { get; init; }
     // Coins includes the balance in older saves, where the source was not recorded.
@@ -85,20 +148,51 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     internal const ushort DefaultMaximumFatigue = 156; // 85A DEFAULT_MAX_FATIGUE
     public ushort Fatigue { get; init; }
     public long? FatigueDayStartUtc { get; init; }
-    internal WorldState AtFatigueDay(long dayStart, ushort maximum, NativeQuestCatalog quests) => FatigueDayStartUtc switch
+    internal WorldState AtFatigueDay(long dayStart, ushort maximum, NativeQuestCatalog quests)
     {
-        null => this with { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum },
-        long previous when previous < dayStart => this with
-            { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Fatigue = 0, UsedFatigue = 0,
-                ClearedQuests = quests.ResetDailyCompletions(ClearedQuests) },
-        _ => this with { MaximumFatigue = maximum }
-    };
+        var tower = Despair.Day < dayStart && Despair.Entries != 0
+            ? Despair with { Day = dayStart, Entries = 0 } : Despair;
+        return FatigueDayStartUtc switch
+        {
+            null => this with { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Despair = tower },
+            long previous when previous < dayStart => this with
+                { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Fatigue = 0, UsedFatigue = 0,
+                    ClearedQuests = quests.ResetDailyCompletions(ClearedQuests), Despair = tower, UsedDungeonEntries = [] },
+            _ => this with { MaximumFatigue = maximum, Despair = tower }
+        };
+    }
     public int ExpertJobType { get; init; }
     public int ExpertJobExperience { get; init; }
+    public bool AcceleratedFatigue { get; init; }
+    public ushort AccelerationRunUsed { get; init; }
+    public byte ExpertGiveups { get; init; }
+    public int[] LearnedRecipeSlots { get; init; } = [];
+    public int DisjointEndurance { get; init; }
+    public int DisjointGrade { get; init; }
     public int HelpControlRatio { get; init; }
+    public Dictionary<byte,ComboChain[]> ComboTrees { get; init; } = [];
     public sbyte SkillTreeIndex { get; init; } = -1;
+    public WorldSkillTree? InactiveSkillTree { get; init; }
+    internal FairSkillData? DungeonSkillData { get; init; }
+    internal WorldSkillTree ActiveSkillTree() => new(Skills, Sp, Sfp);
+    internal WorldState GainSkillPoints(long sp, int sfp)
+    {
+        if (sp < 0 || sfp < 0) throw new InvalidDataException("原生技能点增量不能为负。");
+        if (sp == 0 && sfp == 0) return this;
+        var other = InactiveSkillTree ?? ActiveSkillTree();
+        int Add(int saved, long grant) => (int)(saved + Math.Min(int.MaxValue - (long)saved, grant));
+        return this with
+        {
+            Sp = Add(Sp, sp), Sfp = Add(Sfp, sfp),
+            InactiveSkillTree = other with { Sp = Add(other.Sp, sp), Sfp = Add(other.Sfp, sfp) }
+        };
+    }
+    internal WorldSkillTree GetSkillTree(int index) => (SkillTreeIndex == 1) == (index == 1)
+        ? ActiveSkillTree() : InactiveSkillTree ?? ActiveSkillTree();
+    internal bool MatchesSkillTree(byte requested) => (SkillTreeIndex == 1) == (requested == 1);
     public Dictionary<ushort, byte[]> SkillCommands { get; init; } = [];
     public WorldDungeonBestTime[] DungeonBestTimes { get; init; } = [];
+    public Dictionary<int, byte>? DungeonPermissions { get; init; }
     public WorldCoolTimeItem[] CoolTimeItems { get; init; } = [];
     // Native UserQuest persists ten 32-bit quest_notify entries (40 bytes);
     // CMD504 exposes at most the first five and zero-fills the rest, while
@@ -114,6 +208,9 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public int? LuckPoint { get; init; }
     // CUserCharacInfo::luck_point_update_count_ counts native minute ticks.
     public uint LuckPointUpdateCount { get; init; }
+    public Dictionary<int, NpcRelationship> NpcRelationships { get; init; } = [];
+    public Dictionary<byte,CollectionBoxState> CollectionBoxes { get; init; } = [];
+    public DespairProgress Despair { get; init; } = new();
 }
 internal sealed record LoadedCharacter(LocalCharacter Character, WorldState State);
 
@@ -174,9 +271,24 @@ internal sealed partial class LocalStore
             if (row.Read())
             {
                 state = ReadWorldState(row, characterId, accountId);
+                if (state.InactiveSkillTree == null)
+                {
+                    // Previous versions published the same saved ranks in both trees.
+                    state = state with { InactiveSkillTree = state.ActiveSkillTree() };
+                    SaveWorldDocument(db, transaction, characterId, state);
+                }
+                if (state.DungeonPermissions == null)
+                    state = RestoreDungeonPermissions(db, transaction, character, state);
                 state = NormalizeStartingInventory(db, transaction, character, state, archive);
+                long avatarNow = _clock.GetUtcNow().ToUnixTimeSeconds();
+                if (state.Items.Any(i => i.Avatar is { ExpiresUtc: > 0 } avatar && avatar.ExpiresUtc < avatarNow))
+                {
+                    state = state with { Items = state.Items.Where(i => i.Avatar is not { ExpiresUtc: > 0 } avatar ||
+                        avatar.ExpiresUtc >= avatarNow).ToArray() };
+                    SaveWorldAndItems(db,transaction,character.Id,state);
+                }
                 state = RefreshDerivedStats(db, transaction, character, state, template, archive);
-                return new LoadedCharacter(character, state);
+                return FairChannelView(db,transaction,character,state,archive);
             }
         }
         // Prior native85-local-v1 only implemented new level-one characters.
@@ -212,7 +324,7 @@ internal sealed partial class LocalStore
         if (!InsertWorldDocument(db, transaction, characterId, state))
             throw new InvalidDataException($"角色 {characterId} 的世界记录初始化失败。");
         state = NormalizeStartingInventory(db, transaction, character, state, archive);
-        return new LoadedCharacter(character, state);
+        return FairChannelView(db,transaction,character,state,archive);
     }
 
     private static bool InsertWorldDocument(SqliteConnection db, SqliteTransaction transaction, int characterId, WorldState state)
@@ -225,7 +337,7 @@ internal sealed partial class LocalStore
         return command.ExecuteNonQuery() == 1;
     }
 
-    private static WorldState InitialWorld(CharacterTemplate template, InitialTown town, long created, WorldItem[] items)
+    internal static WorldSkill[] StartingSkillSlots(CharacterTemplate template)
     {
         var skillSlots = new Dictionary<int,WorldSkill>();
         foreach (var skill in template.Skills)
@@ -240,12 +352,18 @@ internal sealed partial class LocalStore
             if (slot < 0) throw new InvalidDataException("初始技能槽位溢出。");
             skillSlots.Add(slot,new WorldSkill(checked((byte)slot),skill.Id,skill.Level));
         }
+        return skillSlots.Values.OrderBy(x => x.Slot).ToArray();
+    }
+
+    private static WorldState InitialWorld(CharacterTemplate template, InitialTown town, long created, WorldItem[] items)
+    {
         // Native CreateCharac/DB_CreateCharac/InventoryMemory defaults, not
         // fabricated rewards: stamina 100, max fatigue 156, no spent fatigue,
         // empty cleared-quest bitset, unexpanded inventories, zero balances.
-        return new WorldState(template.StatBytes.ToArray(),skillSlots.Values.OrderBy(x=>x.Slot).ToArray(),template.InitialSp,
+        var starting = StartingSkillSlots(template);
+        return new WorldState(template.StatBytes.ToArray(),starting,template.InitialSp,
             town.Id,town.GateArea,town.X,town.Y,WorldState.DefaultMaximumFatigue,0,100,0,0,0,0,8,new byte[30000],created,items)
-        { LuckPoint = 0 };
+        { LuckPoint = 0, DungeonPermissions = [], InactiveSkillTree = new(starting, template.InitialSp, 0) };
     }
 
     private WorldState RefreshDerivedStats(Microsoft.Data.Sqlite.SqliteConnection db, Microsoft.Data.Sqlite.SqliteTransaction transaction,
@@ -295,11 +413,13 @@ internal sealed partial class LocalStore
             || state.RedeemItems.Select(r => r.SaleId).Distinct().Count() != state.RedeemItems.Length
             || state.PaidCoins < 0 || state.PaidCoins > state.Coins
             || state.LuckPoint is < 0 or > 100000
-            || state.Sp is < 0 or > ushort.MaxValue || state.Sfp is < 0 or > ushort.MaxValue
-            || state.QuestPoints < 0 || state.QuestPieces < 0
+            || state.Sp < 0 || state.Sfp < 0
+            || state.QuestPoints < 0 || state.QuestPieces < 0 || state.ExpandedEquipmentSlots > 3
             || state.ExpertJobType is < 0 or > 4 || state.ExpertJobExperience < 0 || state.HelpControlRatio < 0
             || state.X is < 0 or > ushort.MaxValue || state.Y is < 0 or > ushort.MaxValue
             || state.SkillTreeIndex is < -1 or > 1
+            || state.InactiveSkillTree is { } other && (other.Sp < 0 || other.Sfp < 0
+                || !ValidSkills(other.Skills,state.DungeonSkillData!=null))
             || state.SkillCommands == null || state.SkillCommands.Any(entry => entry.Key == 0
                 || entry.Value is not { Length: >= 1 and <= 5 } || entry.Value.Any(key => key > 7))
             || state.CoolTimeItems is not { Length: <= 50 } || state.CoolTimeItems.Any(item => item == null || item.ItemId is < 0 or > 0x7ffffffe
@@ -308,8 +428,9 @@ internal sealed partial class LocalStore
             || state.DungeonBestTimes == null || state.DungeonBestTimes.Any(time => time == null || time.DungeonId is <= 0 or > ushort.MaxValue || time.Difficulty > 4 || time.Milliseconds < 0)
             || state.DungeonBestTimes.Select(time => (time.DungeonId, time.Difficulty)).Distinct().Count() != state.DungeonBestTimes.Length
             || state.DungeonBestTimes.Select(time => time.DungeonId).Distinct().Count() > 1000
-            || state.Skills is not { Length: > 0 } || state.Skills.Any(skill => skill == null || skill.Id == 0 || skill.Level == 0 || skill.Slot >= 204)
-            || state.Skills.Select(x=>x.Slot).Distinct().Count()!=state.Skills.Length
+            || state.DungeonPermissions?.Count > ushort.MaxValue
+            || state.DungeonPermissions?.Any(entry => entry.Key is <= 0 or > ushort.MaxValue || entry.Value is < 1 or > 4) == true
+            || !ValidSkills(state.Skills,state.DungeonSkillData!=null)
             || state.InventoryRevision is < 0 or > 1
             || state.InventoryCapacity is not (0 or 8 or 16)
             || state.ActiveQuests is not { Length: <= 20 } || state.ActiveQuests.Any(quest => quest == null || quest.Slot is < 0 or >= 20 || quest.QuestId is <= 0 or >= 30000 || quest.Trigger < 0
@@ -319,18 +440,33 @@ internal sealed partial class LocalStore
             || state.ActiveQuests.Select(quest => quest.QuestId).Distinct().Count() != state.ActiveQuests.Length
             || state.QuestNotify is not { Length: 10 } || state.QuestNotify.Any(questId => questId > int.MaxValue)
             || state.UrgentQuestIndex is <= 0 or >= 30000
-            || state.Items == null || state.Items.Any(x=>x == null || x.ItemId<=0 || x.Count<=0 || x.Count>x.StackLimit || x.StackLimit<=0
+            || state.Items == null || state.Items.Any(x=>x == null || x.ItemId<=0 || x.Count<=0 || x.StackLimit<=0
+                || x.Count > x.StackLimit && !(x.Location == "main" && x.Stackable
+                    && NativeItemDefinition.StorageSlots(4, state.InventoryCapacity).Contains(x.Slot))
                 || (!x.Stackable && x.Count!=1) || (x.Stackable && x.Location=="equipment")
                 || !ValidAmplification(x)
+                || x.Stackable && x.RandomOptions != null
+                || (x.GrowthProgress != 0 || x.GrowthFatigue != 0) && (x.Stackable || x.Identity == null)
                 || x.UnlockAtUtc is < 0 || x.UnlockAtUtc.HasValue && x.Stackable
-                || x.Location == "creature" && (!x.Stackable || x.Slot is < 189 or > 237 || x.Identity != null)
+                || x.Creature != null && (!(x.Location == "creature" && x.Slot is >= 0 and < 140
+                    || x.Location == "equipment" && x.Slot == 23 && !x.Creature.Egg) || x.Stackable
+                    || x.AdditionalInfo <= 0 || x.Creature.Experience < 0 || x.Creature.Stomach > 100)
+                || x.Location == "creature" && (x.Identity != null || x.Creature == null && (!x.Stackable || x.Slot is < 189 or > 237))
                 || x.Location == "cargo" && (x.Slot >= LocalStore.PersonalCargoSlots || x.Slot >= (state.CargoCapacity == 0 ? 8 : state.CargoCapacity))
-                || x.Slot<0 || x.Location is not ("main" or "equipment" or "creature" or "cargo") || x.Durability is < 0 or > ushort.MaxValue
+                || x.Location == "reserve_equipment" && (x.Stackable || x.Slot is < 11 or > 22)
+                || x.Location == "avatar" && (x.Avatar == null || x.Slot >= 105)
+                || x.Avatar != null && (x.Stackable || x.AdditionalInfo <= 0 || x.Avatar.Sockets is not { Length: 30 } ||
+                    !(x.Location == "avatar" || x.Location == "equipment" && x.Slot <= 10))
+                || x.Slot<0 || x.Location is not ("main" or "avatar" or "equipment" or "creature" or "cargo" or "reserve_equipment") || x.Durability is < 0 or > ushort.MaxValue
                 || x.Identity is { Sequence: > 0xEA5F })
             || state.Items.Select(x=>(x.Location,x.Slot)).Distinct().Count()!=state.Items.Length
             || state.Stamina>100 || accountId<=0)
             throw new InvalidDataException("角色世界数据结构不完整或校验失败。");
     }
+
+    private static bool ValidSkills(WorldSkill[]? skills,bool allowEmpty=false) => skills is { Length: <= 204 } && (allowEmpty || skills.Length>0)
+        && skills.All(s => s != null && s.Id != 0 && s.Level != 0 && s.Slot < 204)
+        && skills.Select(s => s.Slot).Distinct().Count() == skills.Length;
 
     private static bool ValidAmplification(WorldItem item) => item.AmplifyType switch
     {

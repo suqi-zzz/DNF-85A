@@ -19,7 +19,6 @@ internal sealed class NativeTutorialMonsterDropGenerator
     private readonly NativeItemFarmingRules _itemFarming;
     private readonly NativeDungeonCatalog _dungeons;
     private readonly NativeMonsterDropScriptCatalog _monsterScripts;
-    private readonly NativeMapCatalog _maps;
     private readonly NativeItemFactory _itemFactory;
     private readonly NativeMonsterDropRandomSuite _streams;
     private readonly NativeMonsterDropRandomSuite _objectStreams;
@@ -62,7 +61,6 @@ internal sealed class NativeTutorialMonsterDropGenerator
         // the actually loaded scene.
         _dungeons = NativeDungeonCatalog.For(archive);
         _monsterScripts = NativeMonsterDropScriptCatalog.For(archive);
-        _maps = NativeMapCatalog.For(archive);
 
         _streams = owners.Monster;
         _objectStreams = owners.Object;
@@ -98,7 +96,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
             int level = assignment.DungeonLevel == -1 ? scene.BasisLevel : assignment.DungeonLevel;
             if (level is < 1 or > 200)
                 throw new InvalidDataException("Native special passive-object level is outside the dungeon level range.");
-            var context = new NativeMonsterDropContext(level, 0, level, 0, 1, 0, 100);
+            var context = new NativeMonsterDropContext(level, 0, level, scene.Difficulty, 1, 0, 100);
             var randomItems = new List<WorldItem>();
             for (int attempt = 0; attempt < action.RandomDropCount; attempt++)
                 GenerateObjectRandom(context, randomItems);
@@ -146,35 +144,25 @@ internal sealed class NativeTutorialMonsterDropGenerator
             int rarity = _luck.SelectRarity(_objectRules.RarityDecisions
                     .Skip(rarityBase).Take(6).ToArray(),
                 checked((int)_objectStreams.Normal.Draw(1, 1_000_000)), dropType, noLuck);
-            if (dropType == 2)
+            int? selectedId=null;
+            if (dropType==2)
             {
-                var option = NativeRandomOptionCatalog.For(_archive)
-                    .ChooseItem(rarity, context.CharacterLevel, _objectRandomOptionRandom);
-                if (option.ItemId is not null)
-                    throw new NotSupportedException("Native object drop selected a random-option item without its complete item owner.");
-                rarity = option.Rarity;
+                var option=NativeRandomOptionCatalog.For(_archive).ChooseItem(rarity,context.CharacterLevel,_objectRandomOptionRandom);
+                selectedId=option.ItemId;
+                rarity=option.Rarity;
             }
-
-            var pool = _items.MonsterPool(_objectRules, dropType, rarity, context.CharacterLevel);
-            if (pool.Rows.Count == 0) continue;
-            var selectedItem = pool.AtInclusiveDraw(_objectItemRateRandom.Draw(0, pool.TotalWeight));
-            if (selectedItem == null) continue;
-            var definition = _itemDefinitions.Get(selectedItem.Id);
-            if (dropType == 2)
+            if(selectedId==null)
             {
-                if (selectedItem.Rarity > 1 || definition.InventoryCategory != 1
-                    || definition.EquipmentSlot == 12 || definition.RandomOption
-                    || definition.AttachType != "[free]")
-                    throw new NotSupportedException($"Native object equipment {definition.Id} requires a complete equipment/random-option owner.");
-                int upgradeLevel = context.CharacterLevel - selectedItem.Grade;
-                int grade = _itemFarming.GenerateEquipmentGrade(upgradeLevel,
-                    limit => _objectUpgradeRandom.Draw(0, limit));
-                int upgrade = definition.CanNormalUpgrade
-                    ? _itemFarming.GenerateUpgrade(selectedItem.Rarity, upgradeLevel,
-                        limit => _objectUpgradeRandom.Draw(0, limit))
-                    : 0;
-                generated.Add(_itemFactory.CreateMonsterEquipment(definition, selectedItem.Rarity,
-                    grade, upgrade > 0 ? upgrade & 31 : 0, _itemFarming.DamagedEquipmentRatio));
+                var pool=_items.MonsterPool(_objectRules,dropType,rarity,context.CharacterLevel);
+                if(pool.Rows.Count==0) continue;
+                selectedId=pool.AtInclusiveDraw(_objectItemRateRandom.Draw(0,pool.TotalWeight))?.Id;
+            }
+            if(selectedId==null) continue;
+            var definition=_itemDefinitions.Get(selectedId.Value);
+            if(dropType==2)
+            {
+                if(!CanDropGear(definition)) throw new NotSupportedException($"物件掉落需要专用背包：{definition.Id}");
+                generated.Add(_itemFactory.CreateFarmingEquipment(definition,context.CharacterLevel,_archive,_itemFarming,_objectUpgradeRandom));
                 continue;
             }
             if (!definition.Stackable || definition.RandomOption || definition.AttachType == "[trade limit]"
@@ -196,6 +184,10 @@ internal sealed class NativeTutorialMonsterDropGenerator
         return _itemFactory.CreateObjectSpecificEquipment(definition, _itemFarming.DamagedEquipmentRatio, _archive);
     }
 
+    private static bool CanDropGear(NativeItemDefinition item) => item.InventoryCategory==1 &&
+        (item.EquipmentSlot==11 || item.EquipmentSlot is >=13 and <=22) &&
+        item.AttachType is "[free]" or "[sealing]" or "[trade]" or "[account]" or "[trade delete]";
+
     internal static int? SelectStrictWeighted(IReadOnlyList<NativeDungeonItemRate> items, uint draw)
     {
         if (draw > 10000) throw new ArgumentOutOfRangeException(nameof(draw));
@@ -211,7 +203,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
 
     internal IReadOnlyList<WorldItem> Generate(TutorialScene scene, int mapId,
         TutorialMonster monster, byte suppressRandomDrop, int characterLevel = 1, int characterMoney = 0,
-        int? characterLuckPoint = 0, Action<string>? onUnsupportedEquipment = null)
+        int? characterLuckPoint = 0, Action<string>? onUnsupportedEquipment = null, bool dropLimitExcluded = false,
+        bool markCompleted = false, IReadOnlyList<int?>? partyLuck = null,NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1)
     {
         if (suppressRandomDrop == 1 || monster.Team != 100)
             return [];
@@ -219,20 +212,36 @@ internal sealed class NativeTutorialMonsterDropGenerator
             || monster.Level is < 1 or > 200)
             throw new InvalidDataException("Tutorial drop context does not belong to its pinned native dungeon/PVF.");
         var dungeon = _dungeons.Get(scene.DungeonId);
-        uint mapCap = _maps.MonsterDropCap(mapId, _rules.MaximumMonsterDropPerMap);
-        if (mapCap != 0)
-            throw new NotSupportedException("Native tutorial monster-drop cap selection requires the room's complete kill-count history.");
-
-        ValidateNoUnmodeledTutorialRoutes(scene, dungeon, monster, mapId, characterLevel);
+        var generated = new List<WorldItem>();
+        if (dropLimitExcluded)
+        {
+            GenerateDungeonItem(dungeon, generated);
+            return generated;
+        }
 
         int role = NativeDungeonKillStatistics.MonsterRole(monster.Kind);
         int levelMoneyLimit = _goldLimits.AtLevel(characterLevel);
         int bourgeoisRate = levelMoneyLimit > 0 ? unchecked(100 * characterMoney / levelMoneyLimit) : 0;
         var context = new NativeMonsterDropContext(characterLevel, role, scene.BasisLevel,
-            0, 1, bourgeoisRate, 100);
-        var luckContext = new NativeLuckContext([characterLuckPoint], 0, 0);
-        var generated = new List<WorldItem>();
-        ConsumeEmptySpecialRoutes(context, monster.RandomDropCount);
+            scene.Difficulty, partyLuck?.Count ?? 1, bourgeoisRate, standardDropRate,tableRatio);
+        var luckContext = new NativeLuckContext(lootLuck?.Points ?? partyLuck ?? [characterLuckPoint], 0, 0);
+        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false);
+    }
+
+    internal IReadOnlyList<WorldItem> WarDrops(NativeDungeonDefinition dungeon,WarFieldMonster mob,LoadedCharacter? target)
+    {
+        int limit=target==null ? 0 : _goldLimits.AtLevel(target.Character.Level);
+        int ratio=limit>0 ? (int)(100L*target!.State.Money/limit) : 0;
+        var monster=new TutorialMonster(mob.Item,mob.Level,mob.Group,100,0);
+        var context=new NativeMonsterDropContext(mob.Level,mob.Group,dungeon.BasisLevel,1,1,ratio,100);
+        return GenerateKillDrops(dungeon,monster,context,new NativeLuckContext([0],0,0),0,null,false,null,true);
+    }
+
+    private IReadOnlyList<WorldItem> GenerateKillDrops(NativeDungeonDefinition dungeon,TutorialMonster monster,NativeMonsterDropContext context,
+        NativeLuckContext luckContext,int? characterLuckPoint,NativeLootLuck? lootLuck,bool markCompleted,Action<string>? onUnsupportedEquipment,bool warArea)
+    {
+        var generated=new List<WorldItem>();
+        ConsumeSpecialRoutes(context, monster.RandomDropCount, onUnsupportedEquipment);
         for (int attempt = 0; attempt < monster.RandomDropCount; attempt++)
         {
             int goldThreshold = NativeMonsterDropThresholds.Gold(_rules.Normal, context);
@@ -256,58 +265,48 @@ internal sealed class NativeTutorialMonsterDropGenerator
                 int rarityBase = checked((dropType - 1) * 6);
                 int rarity = _luck.SelectRarity(_rules.Normal.RarityDecisions
                         .Skip(rarityBase).Take(6).ToArray(), checked((int)rarityDraw), dropType, luckContext);
-                if (dropType == 2)
+                int? id=null;
+                if (dropType==2)
                 {
-                    var randomOption = NativeRandomOptionCatalog.For(_archive)
-                        .ChooseItem(rarity, context.CharacterLevel, _randomOptionRandom);
-                    if (randomOption.ItemId is { } randomOptionItem)
-                    {
-                        onUnsupportedEquipment?.Invoke($"random-option item={randomOptionItem} rarity={randomOption.Rarity} level={context.CharacterLevel}");
-                        continue;
-                    }
-                    rarity = randomOption.Rarity;
+                    var selected=NativeRandomOptionCatalog.For(_archive).ChooseItem(rarity,context.CharacterLevel,_randomOptionRandom);
+                    id=selected.ItemId; rarity=selected.Rarity;
                 }
-                var pool = _items.MonsterPool(_rules.Normal, dropType, rarity, context.CharacterLevel);
-                if (pool.Rows.Count == 0) continue;
-                uint itemDraw = _itemRateRandom.Draw(0, pool.TotalWeight);
-                NativeItemDropDefinition? selectedItem = dropType == 2
-                    ? pool.AtInclusiveDraw(itemDraw)
-                    : _items.SelectMonsterItem(_rules.Normal, dropType, rarity, context.CharacterLevel,
-                        randomOptionDraws: null, ordinaryPoolDraw: itemDraw).Item;
-                if (selectedItem == null) continue;
-                if (dropType == 2)
+                if(id==null)
                 {
-                    var definition = _itemDefinitions.Get(selectedItem.Id);
-                    if (selectedItem.Rarity > 1 || definition.InventoryCategory != 1
-                        || definition.EquipmentSlot == 12 || definition.RandomOption
-                        || definition.AttachType != "[free]")
+                    var pool=_items.MonsterPool(_rules.Normal,dropType,rarity,context.CharacterLevel);
+                    if(pool.Rows.Count==0) continue;
+                    id=pool.AtInclusiveDraw(_itemRateRandom.Draw(0,pool.TotalWeight))?.Id;
+                }
+                if(id==null) continue;
+                var selectedItem=_items.Definitions[id.Value];
+                if(dropType==2)
+                {
+                    var definition=_itemDefinitions.Get(selectedItem.Id);
+                    if(!CanDropGear(definition))
                     {
-                        onUnsupportedEquipment?.Invoke($"item={selectedItem.Id} rarity={selectedItem.Rarity} level={context.CharacterLevel} category={definition.InventoryCategory} randomOption={definition.RandomOption} attach={definition.AttachType}");
+                        onUnsupportedEquipment?.Invoke($"item={definition.Id} category={definition.InventoryCategory} attach={definition.AttachType}");
                         continue;
                     }
-
-                    int upgradeDungeonLevel = context.CharacterLevel - selectedItem.Grade;
-                    int itemGrade = _itemFarming.GenerateEquipmentGrade(upgradeDungeonLevel,
-                        limit => _upgradeRandom.Draw(0, limit));
-                    int upgrade = definition.CanNormalUpgrade
-                        ? _itemFarming.GenerateUpgrade(selectedItem.Rarity, upgradeDungeonLevel,
-                            limit => _upgradeRandom.Draw(0, limit))
-                        : 0;
-                    generated.Add(_itemFactory.CreateMonsterEquipment(definition,
-                        selectedItem.Rarity, itemGrade, upgrade > 0 ? upgrade & 31 : 0,
-                        _itemFarming.DamagedEquipmentRatio));
+                    generated.Add(_itemFactory.CreateFarmingEquipment(definition,context.CharacterLevel,_archive,_itemFarming,_upgradeRandom));
+                    lootLuck?.Spend(definition,_luck);
                     continue;
                 }
-                if (!selectedItem.Stackable)
-                    throw new NotSupportedException($"Selected tutorial monster item {selectedItem.Id} requires a complete equipment Inven_Item owner.");
+                var stackable = _itemDefinitions.Get(selectedItem.Id);
+                if (!stackable.Stackable || stackable.RandomOption || stackable.AttachType == "[trade limit]"
+                    || stackable.InventoryCategory is not (2 or 3 or 4 or 9 or 10))
+                {
+                    onUnsupportedEquipment?.Invoke($"random-drop item={selectedItem.Id} category={stackable.InventoryCategory}");
+                    continue;
+                }
                 var created = _itemFactory.CreateMonsterStackable(
-                    _itemDefinitions.Get(selectedItem.Id), 1);
+                    stackable, 1);
                 generated.Add(created.Item);
             }
         }
 
-        ConsumeEmptyMonsterSpecificRoutes(monster);
-        ConsumeEmptyDungeonAndWorldRoutes(monster, context);
+        GenerateMonsterSpecificItems(monster, context, markCompleted, generated, onUnsupportedEquipment);
+        GenerateDungeonItem(dungeon, generated);
+        GenerateWorldItems(monster, context, generated, onUnsupportedEquipment,warArea);
         return generated;
     }
 
@@ -338,42 +337,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
             generated.Add(new WorldItem("ground", 0, 0, amount, 0, true, int.MaxValue));
     }
 
-    private void ValidateNoUnmodeledTutorialRoutes(TutorialScene scene, NativeDungeonDefinition dungeon,
-        TutorialMonster monster, int mapId, int characterLevel)
-    {
-        var script = _monsterScripts.Get(monster.Id);
-        if (script.DropKinds.Values.Any(rows => rows.Length != 0) || script.SpecificRateItems.Count != 0
-            || script.CatchItems.Count != 0 || script.AvatarDrop?.DropCount > 0
-            || script.BaseIndependentDrops.Count != 0
-            || dungeon.MonsterDropItems.Count != 0)
-            throw new NotSupportedException($"Tutorial monster {monster.Id} has a native specific/auxiliary/dungeon drop route not yet materialized.");
-
-        for (int dropType = 1; dropType <= 4; dropType++)
-        for (int rarity = 0; rarity <= 5; rarity++)
-        {
-            if (_items.SpecialMonsterPool(_rules.Extra, dropType, rarity, characterLevel, 0, 0).Rows.Count != 0)
-                throw new NotSupportedException($"Tutorial map {mapId} has an enabled special monster drop pool.");
-            var normalPool = _items.MonsterPool(_rules.Normal, dropType, rarity, characterLevel);
-            if (dropType == 2)
-            {
-                continue;
-            }
-
-            foreach (var row in normalPool.Rows)
-            {
-                var definition = _itemDefinitions.Get(row.Item.Id);
-                if (!definition.Stackable || definition.RandomOption || definition.AttachType == "[trade limit]"
-                    || definition.InventoryCategory is not (2 or 3 or 4 or 9 or 10))
-                    throw new NotSupportedException($"Tutorial monster pool item {definition.Id} requires an unsupported inventory/amplifier owner.");
-            }
-        }
-
-        var world = monster.Level == 1 ? _rules.WorldWarArea : _rules.World;
-        if (world.At(monster.Level).Items.Any(item => item.Weight > 0))
-            throw new NotSupportedException("Tutorial world-drop table contains items but its independent output owner is incomplete.");
-    }
-
-    private void ConsumeEmptySpecialRoutes(NativeMonsterDropContext context, int attemptCount)
+    private void ConsumeSpecialRoutes(NativeMonsterDropContext context, int attemptCount, Action<string>? onUnsupported)
     {
         for (int attempt = 0; attempt < attemptCount; attempt++)
         for (int dropType = 1; dropType <= 4; dropType++)
@@ -385,32 +349,126 @@ internal sealed class NativeTutorialMonsterDropGenerator
             for (int rarity = 0; rarity <= 5; rarity++)
                 if (_items.SpecialMonsterPool(_rules.Extra, dropType, rarity,
                         context.CharacterLevel, context.Difficulty, 0).Rows.Count != 0)
-                    throw new NotSupportedException("Tutorial extra-drop candidate became available; its map-item owner is not implemented.");
+                {
+                    onUnsupported?.Invoke($"extra-drop pool type={dropType} level={context.CharacterLevel}");
+                    break;
+                }
         }
     }
 
-    private void ConsumeEmptyMonsterSpecificRoutes(TutorialMonster monster)
+    private void GenerateMonsterSpecificItems(TutorialMonster monster, NativeMonsterDropContext context, bool markCompleted,
+        List<WorldItem> generated, Action<string>? onUnsupported)
     {
-        if (monster.Kind > 4) return; // HellParty specific items have a separate unsupported owner.
-        for (int index = 0; index < monster.SpecificDropCount; index++)
-            _ = _streams.Normal.Draw(2, 10000);
-        if (monster.Kind != 0) _ = _streams.Normal.Draw(2, 10000);
+        if (monster.Kind > 4) return;
+        var script = _monsterScripts.Get(monster.Id);
+        foreach (var entry in script.BaseIndependentDrops)
+            GenerateIndependentItems(entry, monster.Level, context, generated, onUnsupported);
+        if (script.AvatarDrop?.DropCount > 0)
+            onUnsupported?.Invoke($"monster={monster.Id} avatar={script.AvatarDrop.DropCount}");
+        if (markCompleted)
+        {
+            foreach (var rule in script.CatchItems)
+            {
+                if (rule.Count <= 0 || rule.Probability <= 0 || rule.Probability <= _itemFactory.Random.GetRandInt(100)) continue;
+                AddSelectedItem(rule.ItemId, generated, onUnsupported, typeOne: true, copies: rule.Count);
+            }
+        }
+        void Select(int kind)
+        {
+            int draw = checked((int)_streams.Normal.Draw(2, 10000));
+            int alternative = script.UsesSpecificRateItems ? _itemFactory.Random.GetRandInt(script.SpecificDropTotalRate) : 0;
+            int itemId = script.SelectSpecificItem(kind, draw, alternative);
+            if (itemId > 0) AddSelectedItem(itemId, generated, onUnsupported, typeOne: true);
+        }
+        for (int i = 0; i < monster.SpecificDropCount; i++) Select(0);
+        if (monster.Kind != 0) Select(monster.Kind);
     }
 
-    private void ConsumeEmptyDungeonAndWorldRoutes(TutorialMonster monster,
-        NativeMonsterDropContext context)
+    private void GenerateDungeonItem(NativeDungeonDefinition dungeon, List<WorldItem> generated)
     {
-        _ = _dungeonRandom.Draw(1, 10000);
-        var world = monster.Level == 1 ? _rules.WorldWarArea : _rules.World;
-        int routineCount = _rules.DropRoutineForParty(1);
+        int? item = SelectStrictWeighted(dungeon.MonsterDropItems, _dungeonRandom.Draw(1, 10000));
+        if (item.HasValue) generated.Add(CreateObjectSpecificItem(item.Value));
+    }
+
+    private void GenerateIndependentItems(NativeIndependentDropEntry entry, int monsterLevel,
+        NativeMonsterDropContext context, List<WorldItem> generated, Action<string>? onUnsupported)
+    {
+        if ((entry.MinimumMonsterLevel != 0 || entry.MaximumMonsterLevel != 0)
+            && (monsterLevel < entry.MinimumMonsterLevel || monsterLevel > entry.MaximumMonsterLevel)) return;
+        int attempts = entry.AttemptsByPartyCount[context.PartyMemberCount - 1];
+        if (entry.ItemId == 0 && entry.TotalItemWeight == 0)
+        {
+            if (attempts > 0) generated.Add(new WorldItem("ground", 0, 0, attempts, 0, true, int.MaxValue));
+            return;
+        }
+
+        int rate = entry.DifficultyRates[context.Difficulty];
+        int gap = context.CharacterLevel - monsterLevel;
+        foreach (var control in NativeIndependentDropCatalog.For(_archive).RateControls)
+        {
+            if (control.ItemId != entry.ItemId || gap < control.MinimumGap || rate == 0) continue;
+            float scale = 10000 - gap * control.RateScale;
+            if (scale < 0) scale = 1;
+            rate = (int)(rate * (double)(scale / 10000f));
+        }
+        int accepted = 0;
+        for (int i = 0; i < attempts; i++)
+            if (rate > _itemFactory.Random.GetRandInt(1000000)) accepted++;
+        accepted = Math.Min(accepted, entry.MaximumAccepted);
+        if (accepted == 0) return;
+        if (entry.TotalItemWeight == 0)
+        {
+            AddSelectedItem(entry.ItemId, generated, onUnsupported, typeOne: true, copies: accepted);
+            return;
+        }
+        // The native loop initializes one Inven_Item outside the draw loop.
+        // An inclusive draw at total weight keeps the previous item index.
+        int selected = 0;
+        for (int i = 0; i < accepted; i++)
+        {
+            int draw = _itemFactory.Random.GetRandInt(entry.TotalItemWeight);
+            int cumulative = 0;
+            foreach (var candidate in entry.Items)
+            {
+                cumulative += candidate.Weight;
+                if (draw >= cumulative) continue;
+                selected = candidate.ItemId;
+                break;
+            }
+            if (selected > 0) AddSelectedItem(selected, generated, onUnsupported, typeOne: true);
+        }
+    }
+
+    private void AddSelectedItem(int itemId, List<WorldItem> generated, Action<string>? onUnsupported, bool typeOne, int copies = 1)
+    {
+        var definition = _itemDefinitions.Get(itemId);
+        if (definition.RandomOption || definition.AttachType is not ("[free]" or "[trade]" or "[account]" or "[trade delete]")
+            || definition.InventoryCategory is not (1 or 2 or 3 or 4 or 9 or 10))
+        {
+            onUnsupported?.Invoke($"assigned item={itemId} category={definition.InventoryCategory} attach={definition.AttachType}");
+            return;
+        }
+        if (copies > byte.MaxValue - generated.Count)
+            throw new InvalidDataException("Monster drop rows exceed the death notification count.");
+        var item = typeOne ? CreateObjectSpecificItem(itemId) : _itemFactory.CreateDefault(definition, 1, 0, addInfo: 1);
+        for (int i = 0; i < copies; i++) generated.Add(item);
+    }
+
+    private void GenerateWorldItems(TutorialMonster monster, NativeMonsterDropContext context, List<WorldItem> generated,
+        Action<string>? onUnsupported,bool warArea)
+    {
+        if (monster.Level > 199) return;
+        var world = warArea || monster.Level == 1 ? _rules.WorldWarArea : _rules.World;
+        int routineCount = _rules.DropRoutineForParty(context.PartyMemberCount);
         var row = world.At(monster.Level);
-        if (row.TotalWeight != 0)
-            throw new NotSupportedException("Tutorial world-drop row is nonempty but its independent generator has not been materialized.");
-        int threshold = checked(context.StandardDropRate * row.TotalWeight / 100);
+        long threshold = (long)context.StandardDropRate * row.TotalWeight / 100;
         for (int routine = 0; routine < routineCount; routine++)
         {
             uint chance = _worldRandom.Draw(0, 100000);
-            if (chance <= (uint)threshold) _ = _worldRandom.Draw(1, checked((uint)row.TotalWeight));
+            if (chance > threshold) continue;
+            uint draw = _worldRandom.Draw(1, checked((uint)row.TotalWeight));
+            int? item = NativeWorldDropGenerator.Select(world, monster.Level, context.StandardDropRate, chance, draw);
+            if (item.HasValue) AddSelectedItem(item.Value, generated, onUnsupported, typeOne: false);
         }
     }
 }

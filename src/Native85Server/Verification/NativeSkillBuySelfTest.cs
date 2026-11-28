@@ -112,6 +112,25 @@ internal static class NativeSkillBuySelfTest
         var awakeningContext = learner with { Character = learner.Character with { Level = 55, GrowType = 0x13 } };
         Check(NativeCharacterSkillGrants.For(archive).Mandatory(awakeningContext)[19] == 2,
             "real awakening gift floors normalize GigaBlade from its PVF five-level policy");
+        var prior = awakeningContext with
+        {
+            Character = awakeningContext.Character with { Level = 54 },
+            State = awakeningContext.State with { Experience = NativeCharacterInitialData.LevelExperience(archive, 55) - 1,
+                Skills = [..awakeningContext.State.Skills.Where(s => s.Id != 19 && s.Slot != 199), new(199, 19, 1)] }
+        };
+        var promoted = NativeExperience.Add(prior, 1, template, archive);
+        Check(promoted.Character.Level == 55 && promoted.State.Skills.Single(s => s.Id == 19) == new WorldSkill(199, 19, 2)
+            && promoted.State.Sp == prior.State.Sp + NativeCharacterInitialData.SpAtLevelUp(archive, 55)
+            && promoted.State.Sfp == prior.State.Sfp + 1, "awakening level changes in place at the real EXP threshold without charging skill points");
+        var stale = promoted.State with { Skills = [..promoted.State.Skills.Where(s => s.Id != 19), new(199, 19, 7)] };
+        var grants = NativeCharacterSkillGrants.For(archive);
+        var normalized = grants.ReconcileAwakening(promoted.Character, stale);
+        Check(normalized.Skills.Single(s => s.Id == 19) == new WorldSkill(199, 19, 2)
+            && ReferenceEquals(normalized, grants.ReconcileAwakening(promoted.Character, normalized))
+            && ReferenceEquals(stale, grants.ReconcileAwakening(learner.Character, stale)),
+            "fixed skill reconciliation lowers an excess saved level once and skips an unawakened character");
+        var full = promoted.State with { Skills = Enumerable.Range(0, 204).Select(i => new WorldSkill((byte)i, 1, 1)).ToArray() };
+        Check(ReferenceEquals(full, grants.ReconcileAwakening(promoted.Character, full)), "full skill storage preserves its occupants");
         var zeroAmount = SkillPackets.ReadBuy(new byte[] { 0, 1, 1, 0, 0 }.Concat(Enumerable.Repeat((byte)0xA5, 11)).ToArray());
         Check(zeroAmount.Entries.Single().Amount == 1, "native zero requested amount means one level");
         Check(store.BuySkills(account.Id, learner.Character.Id, template, archive, new(1, [new(1, 0, 1)])).Error == 19,
@@ -194,6 +213,7 @@ internal static class NativeSkillBuySelfTest
         var savedUpgrade = Buy(learner, new SkillBuyEntry(1, 0, 1));
         var savedPrerequisite = Buy(expert, new SkillBuyEntry(1, 0, 9));
         Check(savedUpgrade.Error == 0 && savedPrerequisite.Error == 0, "prepare existing paid skills under the original archive");
+        VerifyPrerequisiteSlots(archive, database, store, savedPrerequisite.Loaded, template);
         VerifyReplacedSkillRules(archive, directory, database, store, savedUpgrade.Loaded, savedPrerequisite.Loaded, template);
         for (byte job = 0; job < NativeJobIds.Count; job++)
         {
@@ -237,6 +257,45 @@ internal static class NativeSkillBuySelfTest
                 $"profession-{job} learns a PVF-owned skill level using its correct SP/SFP pool");
         }
         Console.WriteLine("PASS native skill costs, level/awakening/prerequisite gates, SP/SFP accounting, ordered batches and atomic persistence");
+    }
+
+    private static void VerifyPrerequisiteSlots(NativePvfArchive archive, string database, LocalStore store,
+        LoadedCharacter owner, CharacterTemplate template)
+    {
+        int account = owner.Character.AccountId, character = owner.Character.Id;
+        var required = NativeSkillCatalog.For(archive).Get(template.Job, 1);
+        byte wrongSlot = (byte)(6 + 48 * ((required.Group + 1) % 4));
+        WorldSkill[] Place(byte slot) => [..owner.State.Skills.Where(s => s.Id != required.Id && s.Slot != slot),
+            new(slot, required.Id, 10)];
+        var misplaced = Place(wrongSlot);
+        var extended = Place(203);
+        PersistProgress(database, character, owner with { State = owner.State with { Skills = misplaced } });
+        Check(store.BuySkills(account, character, template, archive, new(0, [new(210, 0, 1)])).Error == 18,
+            "a prerequisite stored in the wrong PVF group cannot authorize learning");
+        PersistProgress(database, character, owner with { State = owner.State with { Skills = extended } });
+        var bought = store.BuySkills(account, character, template, archive, new(0, [new(210, 0, 1)]));
+        Check(bought.Error == 0, "an extended shortcut qualifies a prerequisite in the pending purchase buffer");
+        var dependent = bought.Changes.Single();
+        var state = bought.Loaded.State with { Skills = [..misplaced, dependent],
+            InactiveSkillTree = new([..extended, dependent], bought.Loaded.State.Sp, bought.Loaded.State.Sfp) };
+        PersistProgress(database, character, owner with { State = state });
+        var refunds = new List<NativeTreeRefund>();
+        var refreshed = store.RefreshSkillTrees(account, character, template, archive, refunds, false);
+        Check(refunds.Count == 1 && refunds[0].Tree == 0 && refunds[0].Rows.Single() == new NativeSkillReturn(210, 1, 0, 1)
+            && refreshed.State.Skills.All(s => s.Id != dependent.Id) && refreshed.State.Sfp == state.Sfp + 1
+            && refreshed.State.GetSkillTree(1).Skills.Contains(dependent) && refreshed.State.GetSkillTree(1).Sfp == state.Sfp,
+            "the saved tree with the misplaced prerequisite alone receives the refund");
+        refunds.Clear();
+        var reloaded = new LocalStore(database).RefreshSkillTrees(account, character, template, archive, refunds, false);
+        Check(refunds.Count == 0 && reloaded.State.Sfp == refreshed.State.Sfp,
+            "reopening the repaired character cannot refund the removed rank again");
+        var reserved = required with { Group = 2 };
+        var slots = new[] { new WorldSkill(149, required.Id, 10), new WorldSkill(198, required.Id, 2) }
+            .ToDictionary(s => (int)s.Slot);
+        Check(reserved.IsMastered(slots, 10, checkExtensionBeforeGroup: false)
+            && !reserved.IsMastered(slots, 10, checkExtensionBeforeGroup: true),
+            "group 2 includes slot 149 and both native overloads honor their own search order");
+        PersistProgress(database, character, owner);
     }
 
     private static void VerifyReplacedSkillRules(NativePvfArchive archive, string directory, string database, LocalStore store,
@@ -309,6 +368,14 @@ internal static class NativeSkillBuySelfTest
             && saved.Skills.Single(skill => skill.Id == learned.Id) == refunded.Changes.Single()
             && saved.Sp == learner.State.Sp + learned.Learning.Cost(1, 2, 0, 0) && saved.Sfp == learner.State.Sfp,
             "a current skill can be refunded without modifying an unrelated learned skill removed from the PVF");
+        var savedAfterUnknown = learner.State.Skills.Select(s => s.Id == historical.Id ? s with { Slot = 0 }
+            : s.Id == learned.Id ? s with { Slot = 203 } : s)
+            .Where(s => s.Slot != 0 || s.Id == historical.Id).ToArray();
+        var retained = NativeCharacterSkillGrants.For(changed).ReconcileOwnedSkills(learner.Character,
+            learner.State with { Skills = savedAfterUnknown }, []);
+        Check(retained.Skills.Contains(new WorldSkill(0, historical.Id, historical.Level))
+            && retained.Skills.Contains(savedAfterUnknown.Single(s => s.Id == learned.Id)) && retained.Sp == learner.State.Sp,
+            "an unregistered definition stops this tree before a later over-level record");
     }
 
     private static void PersistProgress(string database, int characterId, LoadedCharacter loaded)

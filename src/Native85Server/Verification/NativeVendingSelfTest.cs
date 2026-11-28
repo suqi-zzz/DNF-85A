@@ -1,0 +1,224 @@
+using Microsoft.Data.Sqlite;
+using Native85Server.Data;
+using Native85Server.Protocol;
+using Native85Server.Runtime;
+
+namespace Native85Server.Verification;
+
+internal static class NativeVendingSelfTest
+{
+    internal static void EffectBonuses(NativePvfArchive source,string directory)
+    {
+        using var settings=new NativePvfResources(source.Path,1);
+        var archive=settings.Archive;
+        var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        var account=store.Login("aura-bonus",20,1);
+        var template=settings.Templates[0];
+        Check(store.Create(account,"AuraBonus"u8.ToArray(),template)==0);
+        var role=store.Characters(account.Id).Single();
+        var owner=store.LoadCharacter(account.Id,role.Id,template,archive);
+        var channel=settings.Channels.First(c=>c.ChannelId==11);
+        var run=NativeNetworkRecoverySelfTest.CompletedLorien(archive);
+        var report=new PlayResultReport(0,0,[(0,0,95)],95,1,0,new int[5],0);
+        var result=NativeDungeonResult.FromCompletedRun(run,settings.Ranks,report);
+        using var effects=new NativeChannelEffects(TimeProvider.System,_=>{});
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var effectItem=NativeItemCatalog.For(archive).Get(7451);
+        var experience=NativeGlobalEffectRule.Read(archive,effectItem).Single();
+        effects.Reserve([experience,new(1,1.5f,60),new(4,2f,60),new(3,1.0625f,60)],role.Name,now-6);
+        var plan=new NativeSoloClearPlan(report,0);
+        NativeClearExperienceResult Award(float rate) => plan.GenerateMember(run,result,owner,channel,settings,
+            store.MonsterRewards,store.ClearRewardEvents,store.CharacterManage(account.Id,settings.CharacterManage),1,
+            globalExperience:rate).Experience;
+        var ordinary=Award(0);
+        var enhanced=Award(effects.Value(2));
+        Check(enhanced.BaseAfterDeathPenalty>0 && enhanced.EventType==4 &&
+            enhanced.Total==ordinary.Total+(uint)(enhanced.BaseAfterDeathPenalty*experience.Value));
+        Check(effects.MonsterDropRate(1)==300 && effects.MonsterDropRate(2)==100);
+        var catalog=NativeItemCatalog.For(archive);
+        var sword=catalog.Get(101000042);
+        var upgrade=NativeEquipmentUpgradeRules.For(archive);
+        var step=upgrade.Steps.Select((s,lv)=>(s,lv)).First(pair=>pair.lv<10 && pair.s.FailureProbability>6250 &&
+            pair.s.MaterialCount>0);
+        var material=catalog.Get(step.s.MaterialItemId);
+        var target=NativeItemFactory.Standalone.CreateDefault(sword,1,9) with {Attributes=(byte)step.lv};
+        int materialSlot=material.StorageSlots(owner.State.InventoryCapacity).First(n=>!owner.State.Items.Any(i=>i.Location=="main" && i.Slot==n));
+        var stack=NativeItemFactory.Standalone.CreateDefault(material,step.s.MaterialCount,materialSlot);
+        var state=owner.State with {Money=2000000,Items=[..owner.State.Items,target,stack]};
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString());
+        db.Open(); using var setup=db.CreateCommand();
+        setup.CommandText="UPDATE character_world_state SET document=$s WHERE character_id=$id";
+        setup.Parameters.AddWithValue("$s",System.Text.Json.JsonSerializer.Serialize(state)); setup.Parameters.AddWithValue("$id",role.Id);
+        setup.ExecuteNonQuery();
+        var request=new NativeUpgradeRequest(0,9,(uint)sword.Id,(short)materialSlot,ushort.MaxValue,[]);
+        uint draw=(uint)(step.s.FailureProbability-6250);
+        var changed=store.UpgradeEquipment(account.Id,role.Id,template,archive,request,_=>draw,effects.Value(3));
+        Check(changed.Error==0 && (changed.Loaded.State.Items.Single(i=>i.Location=="main" && i.Slot==9).Attributes & 31)==step.lv+1);
+        Console.WriteLine($"PASS channel effect business: Lorien clear EXP {ordinary.Total}->{enhanced.Total}, drop rate 100->300 and PVF upgrade failure threshold {step.s.FailureProbability}->{draw}");
+    }
+
+    internal static async Task GlobalEffects(NativePvfArchive source,string directory)
+    {
+        const int aura=7451;
+        const string table="etc/pcroom.vm";
+        string effect=NativeItemCatalog.For(source).Get(aura).Resource;
+        var tokens=source.Tokens(table);
+        int first=NativePvfSections.FindUnique(tokens,table,"[output]")+1;
+        int material=tokens[NativePvfSections.FindUnique(tokens,table,"[material]")+1].ScanInt(table);
+        var pool=NativePvfFixture.ChangeToken(source,table,tokens[first],aura);
+        for(int at=first;at<tokens.Count && tokens[at].Type!=5;at+=4)
+            NativePvfFixture.ChangeToken(source,table,tokens[at+1],at==first ? 1u : 0u,pool);
+        var config=NativePvfFixture.ChangeAfter(source,effect,"[int data]",2,12500);
+        NativePvfFixture.ChangeAfter(source,effect,"[int data]",3,3,config);
+        string path=Path.Combine(directory,"channel-effects.pvf");
+        NativePvfFixture.Write(source,path,new Dictionary<string,byte[]> { [table]=pool,[effect]=config });
+        using var archive=new NativePvfArchive(path);
+        var template=CharacterTemplates.Load(archive)[0];
+        var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        using var log=new StringWriter(); await using var host=new ServerHost(archive,directory,log);
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        var channels=ChannelCatalog.Enabled(archive);
+        var channel=channels.Single(c=>c.ChannelId==11);
+        async Task<(NativeNetworkRecoverySelfTest.Client Client,LocalAccount Account)> Connect(string name,ChannelDefinition ch)
+        {
+            var account=store.Login(name,20,1);
+            Check(store.Create(account,System.Text.Encoding.ASCII.GetBytes(name),template)==0);
+            var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,ch,deadline.Token);
+            await client.Login(account.Login); await client.Select(); return (client,account);
+        }
+        var buyer=await Connect("AuraBuyer",channel); await using var firstClient=buyer.Client;
+        var listener=await Connect("AuraPeer",channel); await using var peer=listener.Client;
+        var elsewhere=await Connect("AuraOther",channels.Single(c=>c.ChannelId==12)); await using var other=elsewhere.Client;
+        var role=store.Characters(buyer.Account.Id).Single();
+        var seed=store.PickupMonsterStackable(buyer.Account.Id,role.Id,template,archive,
+            new("ground",0,material,2,0,true,NativeItemCatalog.For(archive).Get(material).StackLimit));
+        Check(seed.Error==0);
+        using var request=new PacketWriter(); request.U32(1); request.U32(1); request.U16((ushort)seed.DestinationSlot);
+        await firstClient.Send(215,request.ToArray());
+        var granted=new PacketReader((await firstClient.ReadUntil(1,215)).Body);
+        Check(granted.Byte()==1 && granted.U16()==seed.DestinationSlot && granted.I32()==1 && granted.I32()==aura);
+        await firstClient.Send(215,request.ToArray());
+        Check((await firstClient.ReadUntil(1,215)).Body[1]==1);
+        async Task<uint> Notice(bool active)
+        {
+            var r=new PacketReader((await peer.ReadUntil(0,181)).Body);
+            Check(r.Byte()==(active ? 1 : 0) && r.I32()==1 && r.I32()==2 && r.I32()==12500 &&
+                r.Dstr(29).SequenceEqual("AuraBuyer"u8));
+            return r.U32();
+        }
+        uint expires=await Notice(true); Check(expires==await Notice(false));
+        await other.Send(439,[]); await other.ReadUntil(1,439);
+        Check(!other.Seen.Any(p=>p.Class==0 && p.Id==181));
+        var saved=store.LoadCharacter(buyer.Account.Id,role.Id,template,archive).State;
+        Check(saved.Items.Single(i=>i.ItemId==material).Count==1 && !saved.Items.Any(i=>i.ItemId==aura));
+        Console.WriteLine("PASS global effects: vending award, reserved reroll, PVF value/duration, channel-local activation and timeout");
+    }
+
+    internal static async Task Crane(NativePvfArchive source,string directory)
+    {
+        const string script = "etc/craneminigameitem.etc";
+        string path = Path.Combine(directory,"crane.pvf");
+        var tokens = source.Tokens(script);
+        var data = source.Read(script);
+        void First(string tag,int offset,uint value)
+        {
+            int pos = Enumerable.Range(0,tokens.Count).First(i => tokens[i].Text == tag);
+            NativePvfFixture.ChangeToken(source,script,tokens[pos+offset],value,data);
+        }
+        First("[item]",1,3055); First("[cnt]",1,6); First("[pickRatio]",1,100); First("[material]",2,2);
+        NativePvfFixture.Write(source,path,new Dictionary<string,byte[]> { [script]=data });
+        using var archive = new NativePvfArchive(path);
+        string database = Path.Combine(directory,"native85.db");
+        var store = new LocalStore(database);
+        var account = store.Login("crane",20,1);
+        var template = CharacterTemplates.Load(archive)[7];
+        Check(store.Create(account,"Crane"u8.ToArray(),template)==0);
+        var role = store.Characters(account.Id).Single();
+        int material = NativeNpcShopCatalog.For(archive).CraneProduct;
+        var item = NativeItemCatalog.For(archive).Get(material);
+        var supply = store.PickupMonsterStackable(account.Id,role.Id,template,archive,new("ground",0,material,4,0,true,item.StackLimit));
+        Check(supply.Error==0);
+        int Quantity() => store.LoadCharacter(account.Id,role.Id,template,archive).State.Items.Where(i=>i.ItemId==3055).Sum(i=>i.Count);
+        int initial = Quantity();
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host = new ServerHost(archive,directory,TextWriter.Null);
+        await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,ChannelCatalog.Enabled(archive).First(c=>c.ChannelId==11),limit.Token);
+        await client.Login(account.Login); await client.Select();
+        async Task<PacketReader> Pick(int id)
+        {
+            using var w = new PacketWriter(); w.U16(0); w.I32(id);
+            await client.Send(484,w.ToArray());
+            return new((await client.ReadUntil(1,484)).Body);
+        }
+        async Task Start(int remaining)
+        {
+            using var w = new PacketWriter(); w.U16((ushort)supply.DestinationSlot);
+            await client.Send(483,w.ToArray());
+            var r = new PacketReader((await client.ReadUntil(1,483)).Body);
+            Check(r.Byte()==1 && r.U16()==supply.DestinationSlot && r.I32()==remaining);
+        }
+        var denied = await Pick(3055); Check(denied.Byte()==0 && denied.Byte()==17);
+        await Start(2);
+        var miss = await Pick(3); Check(miss.Byte()==0 && miss.Byte()==190);
+        await Start(0);
+        var won = await Pick(3055); Check(won.Byte()==1 && won.I32()==3055 && won.U16()==6);
+        var duplicate = await Pick(3055); Check(duplicate.Byte()==0 && duplicate.Byte()==17 && Quantity()==initial+6);
+        Console.WriteLine("PASS crane: paid attempts, configured cost and prize, mismatch, direct inventory and duplicate pickup");
+    }
+
+    internal static async Task Run(NativePvfArchive source,string directory)
+    {
+        const string path="etc/pcroom.vm";
+        var tokens=source.Tokens(path);
+        int at=NativePvfSections.FindUnique(tokens,path,"[output]")+1;
+        var raw=source.Read(path);
+        int material=tokens[NativePvfSections.FindUnique(tokens,path,"[material]")+1].ScanInt(path);
+        for(int i=at;i<tokens.Count && tokens[i].Type!=5;i+=4)
+            NativePvfFixture.ChangeToken(source,path,tokens[i+1],i==at ? 1u : 0u,raw);
+        NativePvfFixture.ChangeToken(source,path,tokens[at],3055,raw);
+        NativePvfFixture.ChangeToken(source,path,tokens[at+2],7,raw);
+        string pvf=Path.Combine(directory,"vending.pvf");
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]> { [path]=raw });
+        using var archive=new NativePvfArchive(pvf);
+        string database=Path.Combine(directory,"native85.db");
+        var store=new LocalStore(database);
+        var account=store.Login("vending",20,1);
+        var template=CharacterTemplates.Load(archive)[8];
+        Check(store.Create(account,"Vending"u8.ToArray(),template)==0);
+        var role=store.Characters(account.Id).Single();
+        var item=NativeItemCatalog.For(archive).Get(material);
+        var purchased=store.PickupMonsterStackable(account.Id,role.Id,template,archive,new("ground",0,material,2,0,true,item.StackLimit));
+        Check(purchased.Error==0);
+        int before=purchased.Loaded.State.Items.Where(i=>i.ItemId==3055).Sum(i=>i.Count);
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+        db.Open(); using var cmd=db.CreateCommand();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var log=new StringWriter(); await using var host=new ServerHost(archive,directory,log);
+        var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await client.Login(account.Login); await client.Select();
+        byte[] Request(ushort slot)
+        {
+            using var w=new PacketWriter(); w.U32(1); w.U32(1); w.U16(slot); return w.ToArray();
+        }
+        await client.Send(215,Request(0)); Check((await client.ReadUntil(1,215)).Body[1]==17);
+        var frame=client.Encode(215,Request((ushort)purchased.DestinationSlot));
+        cmd.CommandText="CREATE TRIGGER stop_vend BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'fixture'); END";
+        cmd.ExecuteNonQuery(); await client.Write(frame);
+        Check((await client.ReadUntil(1,215)).Body[0]==0);
+        cmd.CommandText="DROP TRIGGER stop_vend"; cmd.ExecuteNonQuery();
+        await client.Write(frame);
+        var r=new PacketReader((await client.ReadUntil(1,215)).Body);
+        Check(r.Byte()==1 && r.U16()==purchased.DestinationSlot && r.I32()==1 && r.I32()==3055 && r.I32()==7 &&
+            r.I32()==-1 && r.I32()==0 && r.U16()==1 && r.Byte()==0);
+        int slot=r.U16();
+        Check(r.I32()==3055 && r.I32()==before+7);
+        await client.Write(frame); await client.Send(13,[]); await client.ReadUntil(1,13);
+        var state=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(state.Items.Single(i=>i.ItemId==material).Count==1 && state.Items.Single(i=>i.Location=="main" && i.Slot==slot).Count==before+7);
+        Console.WriteLine("PASS vending: machine and group from PVF, altered prize, wrong material, rollback, same-frame retry, packed item and replay");
+    }
+
+    private static void Check(bool value,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression=null)
+    { if(!value) throw new InvalidDataException("Vending: "+expression); }
+}

@@ -2,7 +2,7 @@ namespace Native85Server.Data;
 
 internal sealed record NativeMonsterDropContext(int CharacterLevel, int MonsterRole,
     int DungeonStandardLevel, int Difficulty, int PartyMemberCount, int BourgeoisRate,
-    int StandardDropRate);
+    int StandardDropRate, int TableRatio=1);
 
 /// <summary>PVF-driven probability math before native CMTRand, LuckPoint and item creation owners.</summary>
 internal static class NativeMonsterDropThresholds
@@ -30,7 +30,7 @@ internal static class NativeMonsterDropThresholds
         var row = Probability(table, context.DungeonStandardLevel);
         if (row == null) return 0;
         int party = context.PartyMemberCount - 1;
-        double value = Truncate((double)row.Weights[0]
+        double value = Truncate((double)checked(row.Weights[0]*context.TableRatio)
             * table.DifficultyBonusRates[context.Difficulty]
             * table.MonsterTypeBonusRates[context.MonsterRole]
             * table.PartyMemberBonusRates[party]);
@@ -55,7 +55,7 @@ internal static class NativeMonsterDropThresholds
         var row = Probability(table, context.DungeonStandardLevel);
         if (row == null) return 0;
         int party = context.PartyMemberCount - 1;
-        float probability = row.Weights[dropType];
+        float probability = checked(row.Weights[dropType]*context.TableRatio);
         if (dropType == 2)
         {
             probability = (float)(firstKillScale * probability);

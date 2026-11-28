@@ -59,7 +59,7 @@ internal sealed class NativeDungeonCardRound
     internal static NativeDungeonCardRound AfterRewardPreparation(INativeDungeonRun completedRun,
         IReadOnlyList<NativeCardMember?> members, long? nowMilliseconds = null)
     {
-        if (!completedRun.ClearNotificationSent)
+        if (!completedRun.CanReportResult)
             throw new InvalidDataException("普通翻牌必须绑定已完成副本、真实成员和已准备费用/奖励。");
         ValidateMembers(members);
         return new(members.ToArray(), [[255, 255, 255, 255], [255, 255, 255, 255]], 0, 2, null,

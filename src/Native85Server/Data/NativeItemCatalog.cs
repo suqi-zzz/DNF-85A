@@ -24,6 +24,20 @@ internal sealed record NativeEquipmentGrowth(int BeginLevel, int EndLevel, int B
 internal sealed record NativeItemDefinition(int Id, string Resource, bool Stackable, int StackLimit, int Durability,
     int EquipmentSlot, int MinimumLevel, int[] UsableJobs, string StackableType)
 {
+    internal int QuestItemDropRateBonus { get; init; }
+    internal int ShopDollIndex { get; init; } = -1;
+    internal (bool Percent,int Value) WarPointBonus {get;init;}
+    internal bool RoutingPriority { get; init; }
+    internal IReadOnlySet<(int Job,int Growth)> PriorityJobs { get; init; } = new HashSet<(int,int)>();
+    internal int MinimumPvpRank { get; init; }
+    internal int CreatureSpecies { get; init; } = -1;
+    internal int CreatureSubtype { get; init; }
+    internal bool IsCreatureRenameCard => StackableType == "[creature]" &&
+        Resource.Equals("stackable/cash/creature/rename_card.stk", StringComparison.OrdinalIgnoreCase);
+    internal bool IsSupportedCreatureSupply => StackableType == "[feed]" || IsCreatureRenameCard;
+    internal int HatchItem { get; init; }
+    internal bool GrantsStatusExperience { get; init; }
+    internal int? StatusItemValue { get; init; }
     internal int Grade { get; init; }
     internal int Price { get; init; }
     internal int SellPrice { get; init; }
@@ -31,6 +45,9 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int WinPointPrice { get; init; }
     internal int FinishPointPrice { get; init; }
     internal int GuildPowerPrice { get; init; }
+    internal int LotteryCost { get; init; }
+    internal int LotteryGoldAnnouncement { get; init; }
+    internal int AltarGaugeCost { get; init; }
     internal int UserPowerPrice { get; init; }
     internal int NeedMaterialId { get; init; } = -1;
     internal int NeedMaterialCount { get; init; }
@@ -46,10 +63,16 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int ExpirationDate { get; init; }
     internal int UnsealPeriodDays { get; init; }
     internal int TradeLimitCount { get; init; }
+    internal int UnsealScroll { get; init; } = -1;
+    internal int OptionGrade { get; init; }
+    internal string? OptionPart { get; init; }
     internal bool RandomOption { get; init; }
     internal bool Packagable { get; init; } = true;
     internal bool AuctionFree { get; init; }
     internal bool ImpossibleUpgrade { get; init; }
+    internal bool ImpossibleDisjoint { get; init; }
+    internal bool Uncompoundable { get; init; }
+    internal int PortableDisjointIndex { get; init; } = -1;
     internal bool BanRedeem { get; init; }
     internal bool CannotStoreInCharacterCargo { get; init; }
     internal int Rarity { get; init; }
@@ -61,12 +84,31 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal (int Level, int Rate)? AmplificationTicket { get; init; }
     internal IReadOnlyDictionary<int, int>? RandomAmplifyRates { get; init; }
     internal int? PortableUpgradeMinimum { get; init; }
+    internal bool CharacterRenameCard { get; init; }
+    internal bool CargoUpgradeCard { get; init; }
+    internal int? CargoTransportType { get; init; }
+    internal int? AvatarSocketMachine { get; init; }
+    internal ushort EmblemTargetMask { get; init; }
+    internal IReadOnlySet<int>? SocketAvatarAllowlist { get; init; }
+    internal bool HasGrowthRecord { get; init; }
+    internal (byte Group,byte Stage)? GrowthStage { get; init; }
+    internal string GiftGroup { get; init; } = "";
+    internal bool ImpossibleGift { get; init; }
     internal int? PortableUpgradeMaximum { get; init; }
     internal (int Minimum, int Maximum)? UsableEquipmentLevel { get; init; }
     internal bool AllowsKiriProtection { get; init; }
     internal bool ImpossibleAmplify { get; init; }
     internal bool DropAmplificationIdentified { get; init; }
     internal int UsableWorldMask { get; init; } = 1;
+    internal string EquipmentType { get; init; } = "";
+    internal int MonsterCard { get; init; }
+    internal NativeAvatarDefinition? Avatar { get; init; }
+    internal int CardBindRateIndex { get; init; } = -1;
+    internal IReadOnlyDictionary<int, int>? ExtractionTools { get; init; }
+    internal bool BindableMonsterCard { get; init; }
+    internal bool IsEnchantCard { get; init; }
+    internal IReadOnlySet<int> BeadTargets { get; init; } = new HashSet<int>();
+    internal IReadOnlySet<string> CardEquipmentTypes { get; init; } = new HashSet<string>(StringComparer.Ordinal);
     internal IReadOnlyDictionary<int, (int Min, int Max)> UpgradeLevels { get; init; } = new Dictionary<int, (int, int)>();
     internal bool AllowsUpgradeLevel(int type, int level) =>
         !UpgradeLevels.TryGetValue(type, out var bounds) || (level >= bounds.Min && level <= bounds.Max);
@@ -75,11 +117,19 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int RequiredSkill { get; init; } = -1;
     internal int ControlRateLimit { get; init; } = -1;
     internal (int Type, int MinimumLevel)[] ExpertJobs { get; init; } = [];
+    internal NativeExpertEquipment? ExpertModifiers { get; init; }
+    internal bool UsableByProfession(int type, int level)
+    {
+        if (ExpertJobs.Length == 0) return true;
+        foreach (var expert in ExpertJobs)
+            if (expert.Type == type || expert.Type == 5 && type != 0) return expert.MinimumLevel <= level;
+        return false;
+    }
     internal Func<LocalCharacter, WorldState, int>? ResolveExpertLevel { get; init; }
     internal byte EquipError(LocalCharacter character, int slot, WorldState? state = null, bool revisedLevelChannel = false)
     {
         // IsEquipable owns restrictions, not [suitable job] (a preference set).
-        if (Stackable || EquipmentSlot != slot || !(UsableJobs.Contains(NativeJobIds.AllTag) || UsableJobs.Contains(character.Job))) return 17;
+        if (Stackable || EquipmentSlot == 23 || EquipmentSlot != slot || !(UsableJobs.Contains(NativeJobIds.AllTag) || UsableJobs.Contains(character.Job))) return 17;
         if (ControlRateLimit >= 0 && (state?.HelpControlRatio ?? 0) / 10000 > ControlRateLimit) return 17;
         if (character.Level < MinimumLevel || AttachType == "[account]" && character.Level > MaximumLevel)
             return revisedLevelChannel ? (byte)7 : (byte)14;
@@ -89,14 +139,12 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
             int type = state?.ExpertJobType ?? 0;
             int level = state != null && ResolveExpertLevel != null ? ResolveExpertLevel(character, state) : 0;
             // Native isExpertJobUsable returns on the first matching type.
-            foreach (var expert in ExpertJobs)
-                if (expert.Type == type || expert.Type == 5 && type != 0) return expert.MinimumLevel <= level ? (byte)0 : (byte)17;
-            return 17;
+            return UsableByProfession(type,level) ? (byte)0 : (byte)17;
         }
         return 0;
     }
     internal bool CanEquip(LocalCharacter character, int slot, WorldState? state = null) => EquipError(character, slot, state) == 0;
-    internal int InventoryCategory => !Stackable ? 1 : StackableType switch
+    internal int InventoryCategory => !Stackable ? (Avatar != null ? 8 : EquipmentSlot == 23 ? 5 : 1) : StackableType switch
     {
         // CStackableItem::make_item / CInventory::GetItemType project the
         // stackable subtype into an inventory category. [etc] is subtype11,
@@ -192,19 +240,6 @@ internal sealed class NativeItemCatalog
             {
                 throw new InvalidDataException($"物品 {id} 的原生定义缺少 PVF 条目：{path}。{error.Message}", error);
             }
-            ScriptToken[] Row(string tag)
-            {
-                int at = -1;
-                for (int i = 0; i < tokens.Count; i++)
-                {
-                    if (tokens[i].Type != 5 || tokens[i].Text != tag) continue;
-                    at = i;
-                    break;
-                }
-                if (at < 0) return [];
-                int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
-                return tokens.Skip(at + 1).Take(end - at - 1).ToArray();
-            }
             int ReadInt(int index, string tag)
             {
                 if (index < tokens.Count)
@@ -219,21 +254,36 @@ internal sealed class NativeItemCatalog
                 return value;
             }
             var jobs = new HashSet<int>();
+            bool grantsStatusExperience = false;
+            int? statusValue = null;
             // STStackableScript::Clear supplies 9,999,999 when [stack limit]
             // is absent, including ordinary quest materials such as 3080.
-            int level = 0, durability = 0, limit = stackable ? 9999999 : 1;
-            string type = Row(equipment ? "[equipment type]" : "[stackable type]").FirstOrDefault(token => token.Type == 7)?.Text
-                ?? throw new InvalidDataException($"物品 {id} 缺少类型标签。");
+            int level = 0, durability = 0, limit = stackable ? 9999999 : 1, questItemDropRateBonus = 0, minimumPvpRank = 0;
+            string typeTag = equipment ? "[equipment type]" : "[stackable type]";
+            string? type = null;
+            foreach (int at in NativeItemDropCatalog.RootTags(tokens))
+                if (tokens[at].Text == typeTag) type = NativeItemDropCatalog.TypeAt(tokens, at, path);
+            if (type == null) throw new InvalidDataException($"物品 {id} 缺少类型标签。");
             int slot = equipment ? type switch
             {
                 "[weapon]" => 11, "[title name]" => 12, "[coat]" => 13, "[shoulder]" => 14, "[pants]" => 15,
                 "[shoes]" => 16, "[waist]" => 17, "[amulet]" => 18, "[wrist]" => 19, "[ring]" => 20,
-                "[support]" => 21, "[magic stone]" => 22,
+                "[support]" => 21, "[magic stone]" => 22, "[creature]" => 23,
+                _ when NativeAvatarDefinition.Slot(type)>=0 => NativeAvatarDefinition.Slot(type),
                 _ => throw new InvalidDataException($"物品 {id} 的装备分类尚未核验：{type}")
             } : -1;
             var expertJobs = new List<(int, int)>();
+            int creatureSpecies = -1, creatureSubtype = 0;
+            int hatchItem = 0;
+            int unsealScroll=-1, optionGrade=0;
+            int cardId = 0, cardSubtype = 0;
+            int bindIndex = -1;
+            Dictionary<int, int>? extractionTools = null;
+            bool isCard = false, cannotBind = false;
+            var beadTargets = new HashSet<int>();
+            var stringData = new List<string>();
             int gold = 0, cash = 0, medal = 0, finishPoints = 0, equipmentRepairPrice = 0;
-            int guildPoints = 0, userPoints = 0, maximumLevel = equipment ? 85 : 0, rarity = 0;
+            int guildPoints = 0, userPoints = 0, maximumLevel = equipment ? 85 : 0, rarity = 0, altarGaugeCost = 0;
             int period = 0, expirationDate = 0, unsealPeriod = 0, tradeLimit = 0, requiredSkill = -1, controlIndex = -1;
             string attachType = "[free]";
             int reinforceValue = 0, reinforceRate = 0;
@@ -242,6 +292,16 @@ internal sealed class NativeItemCatalog
             SortedDictionary<int, int>? randomAmplifyRates = null;
             float upgradeCostDiscount = 0, upgradeProbabilityIncrease = 0;
             int? portableUpgradeMinimum = null, portableUpgradeMaximum = null;
+            bool characterRenameCard = false;
+            bool cargoUpgradeCard = false;
+            int? cargoTransportType = null;
+            int? socketMachine = null;
+            ushort emblemTargetMask = 0;
+            HashSet<int>? socketAllowlist = null;
+            (byte Group,byte Stage)? growthStage = null;
+            bool growthPath = false;
+            string giftGroup = "";
+            bool impossibleGift = false;
             (int, int)? usableEquipmentLevel = null;
             bool allowsKiriProtection = false;
             int sellValue = -1;
@@ -250,6 +310,15 @@ internal sealed class NativeItemCatalog
             int needMaterialId = -1, needMaterialCount = 0;
             bool impossibleUpgrade = false, impossibleAmplify = false, banRedeem = false, packagable = true;
             bool cannotStoreInCharacterCargo = false;
+            bool impossibleDisjoint = false,uncompoundable=false;
+            int portableDisjointIndex = -1;
+            int shopDollIndex = -1;
+            (bool Percent,int Value) warPointBonus=default;
+            bool routingPriority = false;
+            int lotteryCost=0, lotteryGoldAnnouncement=0;
+            var priorityJobs = new HashSet<(int,int)>();
+            float professionMaterial = 0, professionChance = 0, professionExpChance = 0;
+            int professionExp = 0;
             var upgradeLevels = new Dictionary<int, (int, int)>();
             int usableWorlds = 1;
             bool dropAmplificationIdentified = false;
@@ -258,6 +327,78 @@ internal sealed class NativeItemCatalog
                 if (tokens[at].Type != 5) continue;
                 switch (tokens[at].Text)
                 {
+                    case "[prof material variation]" when equipment:
+                        professionMaterial = NumericFloat(at+1,"[prof material variation]");
+                        if (professionMaterial <= -100) throw new InvalidDataException(path);
+                        break;
+                    case "[prof compound rate]" when equipment:
+                        professionChance = NumericFloat(at+1,"[prof compound rate]"); break;
+                    case "[prof additional gain exp]" when equipment:
+                        professionExpChance = NumericFloat(at+1,"[prof additional gain exp]");
+                        professionExp = ReadInt(at+2,"[prof additional gain exp]"); break;
+                    case "[monster card id]" when stackable:
+                        cardId = ReadInt(++at, "[monster card id]"); break;
+                    case "[monstercard bind]" when stackable:
+                        bindIndex = ReadInt(++at, "[monstercard bind]"); break;
+                    case "[alchemist extraction]" or "[enchanter extraction]" or "[doll_controller extraction]" when stackable:
+                        string extractionTag = tokens[at].Text!;
+                        int extractionJob = extractionTag switch { "[enchanter extraction]" => 1, "[alchemist extraction]" => 2, _ => 4 };
+                        (extractionTools ??= [])[extractionJob] = ReadInt(++at, extractionTag);
+                        break;
+                    case "[item category]" when stackable:
+                        while (at + 1 < tokens.Count && tokens[at + 1].Type == 7)
+                        {
+                            string? category = tokens[++at].Text;
+                            isCard |= category == "monster card";
+                            cannotBind |= category == "cannot bind";
+                        }
+                        break;
+                    case "[bead item]" when stackable:
+                        while (at+1 < tokens.Count && tokens[at+1].Type is 2 or 3 or 4)
+                            beadTargets.Add(tokens[++at].ScanInt(path));
+                        break;
+                    case "[sub type]" when stackable:
+                        cardSubtype = ReadInt(++at,"[sub type]"); break;
+                    case "[string data]" when stackable:
+                        stringData.Clear();
+                        while (at+1 < tokens.Count && tokens[at+1].Type == 7)
+                            stringData.Add(tokens[++at].Text!);
+                        break;
+                    case "[portable disjoint]" when stackable:
+                        portableDisjointIndex = ReadInt(++at, "[portable disjoint]"); break;
+                    case "[unseal scroll level limit]" when stackable: unsealScroll=ReadInt(at+1,"[unseal scroll level limit]"); break;
+                    case "[shop doll]" when stackable:
+                        shopDollIndex = ReadInt(++at, "[shop doll]"); break;
+                    case "[war room point bonus]" when !stackable:
+                        if(++at>=tokens.Count || tokens[at].Text is not ("+" or "%")) throw new InvalidDataException(path);
+                        bool percent=tokens[at].Text=="%";
+                        warPointBonus=(percent,ReadInt(++at,"[war room point bonus]"));break;
+                    case "[routing priority]":
+                        routingPriority = true;
+                        while (at+1 < tokens.Count && tokens[at+1].Type == 7)
+                        {
+                            var jobTag = tokens[++at].Text!;
+                            if (jobTag == "[/routing priority]") break;
+                            int job = NativeJobIds.FromItemTag(jobTag);
+                            if (job == NativeJobIds.AllTag && jobTag != "[all]") break;
+                            int growth = ReadInt(++at,"[routing priority]");
+                            if (growth > 4 || stackable && growth <= 0) throw new InvalidDataException(path);
+                            priorityJobs.Add((job,growth));
+                        }
+                        break;
+                    case "[increase status type]" when stackable:
+                        if (++at >= tokens.Count || tokens[at].Type != 7)
+                            throw new InvalidDataException($"物品 {path} 的状态类型缺失。");
+                        grantsStatusExperience = tokens[at].Text == "[expUp]";
+                        // The 85A importer appends integer arguments even if a later tag changes the type.
+                        while (at + 1 < tokens.Count && tokens[at + 1].Type is 2 or 3 or 4)
+                        {
+                            int value = ReadInt(++at, "[increase status type]");
+                            statusValue ??= value;
+                        }
+                        break;
+                    case "[quest item drop rate bonus]" when equipment:
+                        questItemDropRateBonus = ReadInt(++at, "[quest item drop rate bonus]"); break;
                     case "[usable world]":
                         usableWorlds = 0;
                         while (at + 1 < tokens.Count && tokens[at + 1].Type == 7)
@@ -267,6 +408,11 @@ internal sealed class NativeItemCatalog
                             else if (world == "[fair]") usableWorlds |= 2;
                             else break;
                         }
+                        break;
+                    case "[item group name]":
+                        if (at + 1 >= tokens.Count || tokens[at + 1] is not { Type: 7, Text: string groupName })
+                            throw new InvalidDataException($"物品 {id} 缺少组名。");
+                        giftGroup = groupName;
                         break;
                     case "[limit upgradable level]" when equipment:
                     {
@@ -335,6 +481,10 @@ internal sealed class NativeItemCatalog
                             attachType = attachment;
                         break;
                     case "[rarity]": rarity = ReadInt(at + 1, "[rarity]"); break;
+                    case "[creature species]" when slot == 23: creatureSpecies = ReadInt(at + 1, "[creature species]"); break;
+                    case "[sub type]" when slot == 23: creatureSubtype = ReadInt(at + 1, "[sub type]"); break;
+                    case "[output index]" when slot == 23: hatchItem = ReadInt(at + 1, "[output index]"); break;
+                    case "[random option]" when equipment: optionGrade=unchecked((byte)ReadInt(at+1,"[random option]")); break;
                     case "[guild power war point]": guildPoints = ReadInt(at + 1, "[guild power war point]"); break;
                     case "[user power war point]": userPoints = ReadInt(at + 1, "[user power war point]"); break;
                     case "[usable period]": period = ReadInt(at + 1, "[usable period]"); break;
@@ -348,6 +498,7 @@ internal sealed class NativeItemCatalog
                             tradeLimit = ReadInt(at + 1, "[trade limit max]");
                         break;
                     case "[minimum level]": level = ReadInt(at + 1, "[minimum level]"); break;
+                    case "[minimum rank]": minimumPvpRank = ReadInt(at + 1, "[minimum rank]"); break;
                     case "[stack limit]" when stackable: limit = ReadInt(at + 1, "[stack limit]"); break;
                     case "[durability]" when equipment: durability = ReadInt(at + 1, "[durability]"); break;
                     case "[upgrade cost discount]" when equipment: upgradeCostDiscount = NumericFloat(at + 1, "[upgrade cost discount]"); break;
@@ -379,7 +530,27 @@ internal sealed class NativeItemCatalog
                         usableEquipmentLevel = (ReadInt(at + 1, "[check usable itemlevel]"),
                             ReadInt(at + 2, "[check usable itemlevel]"));
                         break;
+                    case "[avatar emblem target type]" when stackable:
+                        for (int i = at + 1; i < tokens.Count && tokens[i].Type == 7; i++)
+                            emblemTargetMask |= NativeAvatarDefinition.SocketMask(tokens[i].Text, path);
+                        break;
+                    case "[add socket limited avatar]" when stackable:
+                        socketAllowlist = [];
+                        for (int i = at + 1; i < tokens.Count && tokens[i].Type != 5; i++)
+                            socketAllowlist.Add(ReadInt(i,"[add socket limited avatar]"));
+                        break;
                     case "[action type]" when stackable:
+                        if (at + 1 < tokens.Count && tokens[at + 1].Type == 7)
+                        {
+                            characterRenameCard = tokens[at + 1].Text == "[character name change]";
+                            cargoUpgradeCard = tokens[at + 1].Text == "[upgrade cargo]";
+                            if (tokens[at + 1].Text == "[add avatar socket]" && at + 2 < tokens.Count &&
+                                (at + 3 == tokens.Count || tokens[at + 3].Type == 5))
+                                socketMachine = ReadInt(at + 2, "[add avatar socket]");
+                            cargoTransportType = tokens[at + 1].Text == "[cargo transport stone]" &&
+                                at + 2 < tokens.Count && (at + 3 == tokens.Count || tokens[at + 3].Type == 5)
+                                ? ReadInt(at + 2, "[cargo transport stone]") : null;
+                        }
                         if (at + 1 < tokens.Count && tokens[at + 1] is { Type: 7, Text: "[portable upgrade]" })
                         {
                             int actionEnd = at + 2;
@@ -392,13 +563,26 @@ internal sealed class NativeItemCatalog
                                 throw new InvalidDataException($"物品 {id} 的 portable upgrade 等级范围无效。");
                         }
                         break;
+                    case "[equipment grow]" when equipment:
+                        byte group = checked((byte)ReadInt(at + 1, "[equipment grow]"));
+                        byte stage = checked((byte)ReadInt(at + 2, "[equipment grow]"));
+                        growthStage = group > 0 && stage > 0 ? (group,stage) : null;
+                        break;
+                    case "[expand path]" when equipment:
+                        growthPath |= at + 1 < tokens.Count && tokens[at + 1] is { Type: 7, Text.Length: > 0 };
+                        break;
                     case "[packagable]": packagable = ReadInt(at + 1, "[packagable]") != 0; break;
                     case "[grade]": grade = ReadInt(at + 1, "[grade]"); break;
+                    case "[lottery use cost]" when stackable: lotteryCost=ReadInt(at+1,"[lottery use cost]"); break;
+                    case "[chat notice gold]" when stackable: lotteryGoldAnnouncement=ReadInt(at+2,"[chat notice gold]"); break;
                     case "[value]": sellValue = ReadInt(at + 1, "[value]"); break;
                     case "[cash]": cash = ReadInt(at + 1, "[cash]"); break;
                     case "[medal]": medal = ReadInt(at + 1, "[medal]"); break;
                     case "[finish point price]": finishPoints = ReadInt(at + 1, "[finish point price]"); break;
                     case "[repair price]" when equipment: equipmentRepairPrice = ReadInt(at + 1, "[repair price]"); break;
+                    case "[advance altar need gage]" when stackable: altarGaugeCost = ReadInt(at + 1, "[advance altar need gage]"); break;
+                    case "[Uncompoundable]" when equipment:
+                        uncompoundable |= ReadInt(at+1,"[Uncompoundable]")==1;break;
                     case "[need material]":
                         needMaterialId = ReadInt(at + 1, "[need material]");
                         needMaterialCount = ReadInt(at + 2, "[need material]");
@@ -409,8 +593,10 @@ internal sealed class NativeItemCatalog
                 {
                     string? content = tokens[++at].Text;
                     impossibleUpgrade |= equipment && content == "upgrade";
+                    impossibleDisjoint |= equipment && content == "disjoint";
                     impossibleAmplify |= equipment && content == "amplify upgrade";
                     banRedeem |= content == "ban redeemitem";
+                    impossibleGift |= content == "gift";
                     cannotStoreInCharacterCargo |= content == "charac cargo";
                 }
             }
@@ -420,24 +606,48 @@ internal sealed class NativeItemCatalog
             definition = new NativeItemDefinition(id, path, stackable, limit, durability, slot, level, jobs.ToArray(), stackable ? type : "")
             {
                 Grade = grade,
+                AvatarSocketMachine = socketMachine, SocketAvatarAllowlist = socketAllowlist,
+                EmblemTargetMask = emblemTargetMask,
+                ShopDollIndex = shopDollIndex,
+                WarPointBonus = warPointBonus,
+                RoutingPriority = routingPriority,
+                PriorityJobs = priorityJobs,
+                CreatureSpecies = creatureSpecies, CreatureSubtype = creatureSubtype,
+                HatchItem = hatchItem,
+                EquipmentType = equipment ? type : "",
+                MonsterCard = cardId,
+                Avatar = equipment && slot is >=0 and <=10 ? new(tokens,path) : null,
+                CardBindRateIndex = bindIndex, BindableMonsterCard = isCard && !cannotBind,
+                IsEnchantCard = type == "[material expert job]" && cardSubtype == 1,
+                ExtractionTools = extractionTools,
+                BeadTargets = beadTargets,
+                CardEquipmentTypes = type == "[material expert job]" && cardSubtype == 1
+                    ? stringData.Skip(1).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal),
                 Growth = growsWithLevel ? new(beginLevel, endLevel, beginGrade, endGrade, beginCost, endCost) : null,
                 Price = gold,
+                ImpossibleDisjoint = impossibleDisjoint, PortableDisjointIndex = portableDisjointIndex, Uncompoundable=uncompoundable,
                 // Both native loaders resolve an unspecified [value] after parsing the final [price].
                 SellPrice = sellValue == -1 ? gold : sellValue,
                 CashPrice = cash,
+                QuestItemDropRateBonus = questItemDropRateBonus,
                 WinPointPrice = medal,
                 FinishPointPrice = finishPoints,
                 GuildPowerPrice = guildPoints,
+                LotteryCost=lotteryCost, LotteryGoldAnnouncement=lotteryGoldAnnouncement,
+                AltarGaugeCost = altarGaugeCost,
                 UserPowerPrice = userPoints,
                 NeedMaterialId = needMaterialId,
                 NeedMaterialCount = needMaterialCount,
                 RepairPrice = equipmentRepairPrice,
                 MaximumLevel = maximumLevel,
+                MinimumPvpRank = minimumPvpRank,
+                GrantsStatusExperience = grantsStatusExperience, StatusItemValue = statusValue,
                 AttachType = attachType,
                 PeriodDays = period,
                 ExpirationDate = expirationDate,
                 UnsealPeriodDays = unsealPeriod,
                 TradeLimitCount = tradeLimit,
+                UnsealScroll=unsealScroll, OptionGrade=optionGrade, OptionPart=giftGroup,
                 RandomOption = equipment && tokens.Any(token => token.Type == 5 && token.Text == "[random option]"),
                 Packagable = packagable,
                 AuctionFree = tokens.Any(token => token.Type == 5 && token.Text == "[auction free]"),
@@ -457,12 +667,18 @@ internal sealed class NativeItemCatalog
                 AmplificationTicket = amplificationTicket,
                 RandomAmplifyRates = randomAmplifyRates,
                 PortableUpgradeMinimum = portableUpgradeMinimum,
+                CharacterRenameCard = characterRenameCard,
+                CargoUpgradeCard = cargoUpgradeCard,
+                CargoTransportType = cargoTransportType, HasGrowthRecord = growthStage != null || growthPath, GrowthStage = growthStage,
+                GiftGroup = giftGroup, ImpossibleGift = impossibleGift,
                 PortableUpgradeMaximum = portableUpgradeMaximum,
                 UsableEquipmentLevel = usableEquipmentLevel,
                 AllowsKiriProtection = allowsKiriProtection,
                 RequiredSkill = requiredSkill,
                 ControlRateLimit = controlIndex,
                 ExpertJobs = expertJobs.ToArray(),
+                ExpertModifiers = professionMaterial == 0 && professionChance == 0 && professionExpChance == 0 && professionExp == 0
+                    ? null : new(professionMaterial,professionChance,professionExpChance,professionExp),
                 ResolveExpertLevel = (character, state) => NativeExpertJobCatalog.For(_archive)
                     .Level(character.Level, state.ExpertJobType, state.ExpertJobExperience)
             };

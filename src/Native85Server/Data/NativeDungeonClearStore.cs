@@ -13,6 +13,8 @@ internal sealed record NativeDungeonMemberPreparation(int AccountId, int Charact
     NativePaidCardCapacity Capacity, bool DuplicatePaidReward)
 {
     public NativeQuestClearPlan? QuestClear { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte UnlockedDifficulty { get; init; }
 }
 internal sealed record NativeDungeonExperienceCredit(int CharacterId, int Requested, int BeforeExperience,
     int AfterExperience, byte BeforeLevel, byte AfterLevel);
@@ -50,8 +52,9 @@ internal sealed partial class LocalStore
         NativePvfArchive archive, IReadOnlyDictionary<byte, CharacterTemplate> templates,
         IReadOnlyList<NativeDungeonMemberPreparation?> members, long? nowMilliseconds = null)
     {
-        if (!run.ClearNotificationSent || run.Scene.ArchiveHash != archive.ContentHash || result.DungeonId != run.Scene.DungeonId
-            || result.ClearMilliseconds != unchecked((int)run.Clock.PlayingMilliseconds) || result.Difficulty > 4
+        if (!run.CanReportResult || run.Scene.ArchiveHash != archive.ContentHash || result.DungeonId != run.Scene.DungeonId
+            || result.ClearMilliseconds != unchecked((int)run.Clock.PlayingMilliseconds) || result.Difficulty != run.Scene.Difficulty
+            || result.Difficulty > 4
             || result.QuestMaze != run.Scene.QuestMaze || members.Count != 4 || members.All(member => member == null))
             throw new InvalidDataException("奖励准备未绑定已完成的原生副本及其PVF版本。");
         var cardMembers = members.Select(member => member == null ? null
@@ -92,6 +95,7 @@ internal sealed partial class LocalStore
             lookup.CommandText = "SELECT job FROM characters WHERE id=$character AND account_id=$account AND slot>=0";
             var characterId = lookup.Parameters.Add("$character", SqliteType.Integer);
             var accountId = lookup.Parameters.Add("$account", SqliteType.Integer);
+            var mailed = new List<LocalCharacter>();
             for (int seat = 0; seat < 4; seat++)
             {
                 var member = members[seat]; if (member == null) continue;
@@ -104,11 +108,24 @@ internal sealed partial class LocalStore
                 var before = LoadCharacter(db, transaction, member.AccountId, member.CharacterId, template, archive);
                 int gained = checked((int)member.Experience.Total);
                 var upgraded = NativeExperience.Add(before, gained, template, archive);
+                if (PostLevelQuestMail(db, transaction, before.Character.Level, upgraded, archive, _clock.GetUtcNow()))
+                    mailed.Add(upgraded.Character);
                 if (run.Scene.OrdinaryDungeon)
                 {
                     var best = PlanDungeonBestTime(upgraded, result);
                     bestTimes.Add(best);
                     upgraded = best.Loaded;
+                    if (member.UnlockedDifficulty > 0 && upgraded.Character.Level >= run.Scene.MinimumRequiredLevel)
+                    {
+                        var permissions = upgraded.State.DungeonPermissions ?? throw new InvalidDataException("副本权限尚未载入。");
+                        if (member.UnlockedDifficulty != result.Difficulty + 1 || member.UnlockedDifficulty > 3)
+                            throw new InvalidDataException("结算申请的副本难度与本局不符。");
+                        if (permissions.GetValueOrDefault(result.DungeonId) < member.UnlockedDifficulty)
+                            upgraded = upgraded with { State = upgraded.State with
+                            {
+                                DungeonPermissions = new Dictionary<int, byte>(permissions) { [result.DungeonId] = member.UnlockedDifficulty }
+                            } };
+                    }
                 }
                 var questApplied = NativeQuestClearRewards.Apply(member.QuestClear, upgraded, result.DungeonId, result.Difficulty, archive);
                 upgraded = upgraded with { State = questApplied.State }; questItems.AddRange(questApplied.Receipts);
@@ -144,7 +161,9 @@ internal sealed partial class LocalStore
                 membership.Parameters.AddWithValue("$character", member.CharacterId); membership.Parameters.AddWithValue("$account", member.AccountId);
                 if (membership.ExecuteNonQuery() != 1) throw new InvalidDataException("结算成员记录写入失败。");
             }
-            transaction.Commit(); return new(new(document, 0, false), loaded, true) { BestTimes = bestTimes };
+            transaction.Commit();
+            foreach (var recipient in mailed) QuestMailDelivered?.Invoke(recipient.AccountId, recipient.Id);
+            return new(new(document, 0, false), loaded, true) { BestTimes = bestTimes };
         }
     }
 

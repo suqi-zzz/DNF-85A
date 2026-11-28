@@ -17,10 +17,11 @@ internal sealed class NativeGroundItemRegistry
     }
 
     internal int Count => _items.Count;
+    internal bool HasAvailableUid => _nextUniqueId <= ushort.MaxValue;
     internal IReadOnlyList<NativeGroundDrop> Snapshot => _items.Values.OrderBy(item => item.UniqueId).ToArray();
 
     internal NativeGroundDrop Register(WorldItem item, ushort monsterType,
-        bool amplifierResolved, byte amplifyType = 0, ushort amplifyValue = 0,
+        bool amplifierResolved, byte? amplifyType = null, ushort? amplifyValue = null,
         sbyte packetValue01 = 0)
     {
         var drop = Prepare([item], monsterType, amplifierResolved, amplifyType, amplifyValue, packetValue01).Single();
@@ -29,7 +30,7 @@ internal sealed class NativeGroundItemRegistry
     }
 
     internal NativeGroundDrop[] Prepare(IReadOnlyList<WorldItem> items, ushort monsterType,
-        bool amplifierResolved, byte amplifyType = 0, ushort amplifyValue = 0,
+        bool amplifierResolved, byte? amplifyType = null, ushort? amplifyValue = null,
         sbyte packetValue01 = 0)
     {
         ArgumentNullException.ThrowIfNull(items);
@@ -38,7 +39,8 @@ internal sealed class NativeGroundItemRegistry
         return items.Select((item, index) => item == null
                 ? throw new InvalidDataException("Native ground item is null.")
                 : new NativeGroundDrop(checked((ushort)(_nextUniqueId + index)), monsterType,
-                    item with { Location = "ground", Slot = 0 }, amplifierResolved, amplifyType, amplifyValue,
+                    item with { Location = "ground", Slot = 0 }, amplifierResolved,
+                    amplifyType ?? item.DisplayAmplifyType, amplifyValue ?? item.DisplayAmplifyValue,
                     packetValue01))
             .ToArray();
     }

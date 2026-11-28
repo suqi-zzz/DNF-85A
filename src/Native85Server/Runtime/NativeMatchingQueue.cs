@@ -4,7 +4,7 @@ using Native85Server.Protocol;
 namespace Native85Server.Runtime;
 
 // One instance per game channel, as in the reference game process.
-internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publishChannel = null,
+internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[]>? publishChannel = null,
     TimeProvider? clock = null, Func<IReadOnlyList<NativePvpScoreAward>, IReadOnlyList<NativePvpWalletReceipt>>? settle = null,
     Action<string>? log = null)
 {
@@ -12,14 +12,19 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
     {
         internal Action<uint, NativePacket>? SendRoomPacket { get; init; }
         internal Action<uint, NativePvpWalletReceipt, NativePvpGrades>? SendWinPoints { get; init; }
+        internal Action<int>? ExcludeManager { get; init; }
         internal Action<bool>? ReturnFromPvp { get; init; }
     }
     private sealed record Waiting(Member Member, ushort Mode, NativePvpMode Rules);
-    private sealed class Match(uint token, ushort mode, Member[] members, NativePvpMode rules, NativePvpBattleRules battleRules)
+    private sealed class Match(uint token, ushort mode, Member?[] members, NativePvpMode rules, NativePvpBattleRules battleRules)
     {
         internal uint Token { get; } = token;
         internal ushort Mode { get; } = mode;
-        internal Member[] Members { get; } = members;
+        internal Member?[] Members { get; } = members;
+        internal Member Occupant(int seat) => Members[seat] ?? throw new InvalidOperationException("决斗席位为空。");
+        internal NativePvpRoomPackets.RoomSettings? Manual { get; set; }
+        internal byte[] Teams { get; } = Enumerable.Repeat(byte.MaxValue,8).ToArray();
+        internal byte Team(int seat) => Manual != null ? Teams[seat] : Mode == 2 ? (byte)0 : seat < Rules.LeftSeats ? (byte)1 : (byte)2;
         internal NativePvpMode Rules { get; } = rules;
         internal NativePvpBattleRules BattleRules { get; set; } = battleRules;
         internal int StartCount { get; set; }
@@ -78,8 +83,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         // A later PVF generation may specify a different seat layout.
         var group = _waiting.Where(row => row.Mode == mode && row.Rules == rules).Take(rules.Capacity).ToArray();
         if (group.Length != rules.Capacity) return;
-        uint token;
-        do { token = unchecked(++_lastToken); } while (token == 0 || _matched.Values.Any(match => match.Token == token));
+        uint token = NextToken();
         var members = group.Select(row => row.Member).ToArray();
         var match = new Match(token, mode, members, rules, battleRules);
         var roster = NativeMatchingPackets.Roster(token, members.Select(m => m.Uid).ToArray(), mode, rules.LeftSeats);
@@ -128,9 +132,10 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         }
     }
 
-    internal bool InRoom(Guid selection, uint token)
+    internal bool InRoom(Guid selection, uint? token = null)
     {
-        lock (_gate) return _matched.TryGetValue(selection, out var match) && match.Token == token && match.Room.HasValue;
+        lock (_gate) return _matched.TryGetValue(selection, out var match) && match.Room.HasValue
+            && (!token.HasValue || match.Token == token.Value);
     }
 
     internal byte[] RoomList()
@@ -142,12 +147,13 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             writer.U16(checked((ushort)rooms.Length));
             foreach (var match in rooms)
             {
-                var seats = match.Members.Select((member, i) =>
+                var seats = Enumerable.Range(0,8).Select(i =>
                 {
-                    byte team = match.Mode == 2 ? (byte)0 : i < match.Rules.LeftSeats ? (byte)1 : (byte)2;
-                    return match.Confirmed.ContainsKey(member.Selection) ? (team, member.Uid) : (byte.MaxValue, ushort.MaxValue);
+                    var member = i < match.Members.Length ? match.Members[i] : null;
+                    if (member != null && match.Confirmed.ContainsKey(member.Selection)) return (match.Team(i), member.Uid);
+                    return (match.Manual == null ? byte.MaxValue : match.Teams[i], ushort.MaxValue);
                 }).ToArray();
-                NativePvpRoomPackets.WriteRoom(writer, match.Room!.Value, match.BattleMode, match.State, match.ManagerSeat, seats);
+                NativePvpRoomPackets.WriteRoom(writer, match.Room!.Value, match.BattleMode, match.State, match.ManagerSeat, seats, match.Manual);
             }
             return writer.ToArray();
         }
@@ -168,13 +174,13 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
                 return;
             }
             ushort room = (ushort)free;
-            var players = match.Members.Select(m => match.Confirmed[m.Selection]).ToArray();
+            var players = match.Members.Select(m => match.Confirmed[m!.Selection]).ToArray();
             var packets = NativePvpRoomPackets.Start(room, match.Mode, match.Rules.LeftSeats, players, draw.Value);
             _rooms.Add(room);
             match.Room = room;
             BeginRound(match, draw.Value.BattleMode);
             foreach (var (recipient, packet) in packets)
-                match.Members[recipient].SendRoomPacket?.Invoke(token, packet);
+                match.Occupant(recipient).SendRoomPacket?.Invoke(token, packet);
         }
     }
 
@@ -187,7 +193,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         var grades = new byte[match.Members.Length];
         for (int seat = 0; seat < sides.Length; seat++)
         {
-            if (match.Confirmed.TryGetValue(match.Members[seat].Selection, out var participant))
+            if (match.Members[seat] is { } member && match.Confirmed.TryGetValue(member.Selection, out var participant))
             { sides[seat] = Side(match, seat); grades[seat] = participant.Grade; }
             else sides[seat] = -1;
         }
@@ -199,7 +205,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         lock (_gate)
         {
             if (!_matched.TryGetValue(selection, out var match) || match.Room is not ushort room || match.State != 1) return 0;
-            int seat = Array.FindIndex(match.Members, m => m.Selection == selection);
+            int seat = Array.FindIndex(match.Members, m => m?.Selection == selection);
             bool manager = seat == match.ManagerSeat;
             if (manager && !ready) return 0;
             if (ready) match.Ready.Add(selection); else match.Ready.Remove(selection);
@@ -207,9 +213,9 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             if (manager && !match.Confirmed.Keys.All(match.Ready.Contains))
             { match.Ready.Remove(selection); return 22; }
             if (manager && match.BattleMode is 2 or 3 or 5 && currentRules.Environment != 7 &&
-                occupied.Count(i => i < match.Rules.LeftSeats) * 2 != occupied.Length) return 14;
+                occupied.Count(i => match.Team(i) == 1) * 2 != occupied.Length) return 14;
             foreach (int i in occupied)
-                match.Members[i].SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_PVP_READY_STATE,
+                match.Occupant(i).SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_PVP_READY_STATE,
                     [(byte)seat, ready ? (byte)1 : (byte)0]));
             if (!manager || occupied.Length <= 1) return 0;
             return RestartRound(match, room, occupied, currentRules);
@@ -218,15 +224,16 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
 
     private byte RestartRound(Match match, ushort room, int[] occupied, NativePvpBattleRules rules)
     {
-        var draw = rules.Maps.Draw(match.Mode, Random.Shared);
+        var draw = match.Manual is { } manual ? rules.Maps.ManualMap(manual.Map, match.BattleMode)
+            : rules.Maps.Draw(match.Mode, Random.Shared);
         if (draw == null) return 19;
         match.BattleRules = rules;
         BeginRound(match, draw.Value.BattleMode);
         foreach (int i in occupied)
-            match.Members[i].SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_PVP,
+            match.Occupant(i).SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_PVP,
                 [draw.Value.Map, draw.Value.BattleMode]));
         publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_STATE,
-            NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat));
+            NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat, match.Manual?.Map ?? 0));
         return 0;
     }
 
@@ -255,7 +262,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             }
             match.RankRequested = true;
             foreach (int seat in occupied)
-                match.Members[seat].SendRoomPacket?.Invoke(match.Token,
+                match.Occupant(seat).SendRoomPacket?.Invoke(match.Token,
                     new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REQ_PVP_RANK, []));
             return 0;
         }
@@ -269,15 +276,15 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             if (match.State != 2) return 19;
             if (match.BattleMode is not (1 or 2)) return 19;
             if (!match.Dead.Add(selection)) return 18;
-            int dead = Array.FindIndex(match.Members, m => m.Selection == selection);
-            int killer = Array.FindIndex(match.Members, m => m.Uid == killerUid && match.Confirmed.ContainsKey(m.Selection));
+            int dead = Array.FindIndex(match.Members, m => m?.Selection == selection);
+            int killer = Array.FindIndex(match.Members, m => m != null && m.Uid == killerUid && match.Confirmed.ContainsKey(m.Selection));
             var death = new NativePacket(0, (ushort)NotificationType.ENUM_NOTIPACKET_DIE_PVP_CHARACTER,
                 [(byte)dead, unchecked((byte)killer)]);
             var occupied = OccupiedSeats(match);
             bool rank = RequestRankIfDecided(match, occupied);
             foreach (int i in occupied)
             {
-                var send = match.Members[i].SendRoomPacket;
+                var send = match.Occupant(i).SendRoomPacket;
                 send?.Invoke(match.Token, death);
                 if (rank) send?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REQ_PVP_RANK, []));
             }
@@ -294,9 +301,9 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
                 !match.Confirmed.ContainsKey(selection) || match.BattleMode is not (1 or 2) ||
                 match.RankReports.ContainsKey(selection)) return;
             var occupied = OccupiedSeats(match);
-            bool complete = occupied.All(i => match.Members[i].Selection == selection || match.RankReports.ContainsKey(match.Members[i].Selection));
-            var awards = complete ? Awards(match, occupied, i => match.Members[i].Selection == selection
-                ? report : match.RankReports[match.Members[i].Selection]) : [];
+            bool complete = occupied.All(i => match.Occupant(i).Selection == selection || match.RankReports.ContainsKey(match.Occupant(i).Selection));
+            var awards = complete ? Awards(match, occupied, i => match.Occupant(i).Selection == selection
+                ? report : match.RankReports[match.Occupant(i).Selection]) : [];
             var wallets = save(awards);
             match.RankReports.Add(selection, report);
             if (complete) PublishResults(match, occupied, wallets);
@@ -307,7 +314,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
     private static List<NativePvpScoreAward> Awards(Match match, int[] occupied, Func<int, NativePvpResult> stats)
     {
         var awards = new List<NativePvpScoreAward>();
-        int left = occupied.Count(i => i < match.Rules.LeftSeats);
+        int left = occupied.Count(i => match.Team(i) == 1);
         bool duel = match.StartCount == 2 || (left == 1 && occupied.Length - left == 1);
         var category = match.BattleMode == 1 ? NativePvpScoreMode.Individual :
             duel ? NativePvpScoreMode.Duel : NativePvpScoreMode.Team;
@@ -317,7 +324,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         for (int rank = 0; rank < ranking.Length; rank++)
         {
             int seat = ranking[rank];
-            Guid player = match.Members[seat].Selection;
+            Guid player = match.Occupant(seat).Selection;
             int side = Side(match, seat);
             bool won = side == match.WinningSide;
             int points = 0;
@@ -347,7 +354,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         var ranked = new List<NativePvpRoomPackets.RankedPlayer>();
         foreach (int seat in occupied)
         {
-            var member = match.Members[seat];
+            var member = match.Occupant(seat);
             var wallet = wallets.Single(w => w.Character == match.Confirmed[member.Selection].CharacterId);
             var stats = match.RankReports[member.Selection];
             match.Confirmed[member.Selection] = match.Confirmed[member.Selection] with { Grade = wallet.Record.Grade };
@@ -356,7 +363,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         var publishedRanking = ranked.OrderByDescending(player => player.Score).ToArray();
         foreach (var player in publishedRanking)
         {
-            var member = match.Members[player.Seat];
+            var member = match.Occupant(player.Seat);
             using var remaining = new PacketWriter();
             remaining.I32(Math.Max(0, match.BattleRules.Grades.RematchLimit - match.RewardedRounds));
             member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REMATCH_REMAIN_COUNT, remaining.ToArray()));
@@ -367,9 +374,9 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
     }
 
     private static int[] OccupiedSeats(Match match) => Enumerable.Range(0, match.Members.Length)
-        .Where(i => match.Confirmed.ContainsKey(match.Members[i].Selection)).ToArray();
+        .Where(i => match.Members[i] is { } member && match.Confirmed.ContainsKey(member.Selection)).ToArray();
 
-    private static int Side(Match match, int seat) => match.BattleMode == 1 ? seat : seat < match.Rules.LeftSeats ? 1 : 2;
+    private static int Side(Match match, int seat) => match.BattleMode == 1 ? seat : match.Team(seat);
 
     private static void CancelDeadline(Match match)
     {
@@ -399,11 +406,11 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
                 return;
             }
             var occupied = OccupiedSeats(match);
-            var reporting = occupied.Where(i => match.RankReports.ContainsKey(match.Members[i].Selection)).ToArray();
+            var reporting = occupied.Where(i => match.RankReports.ContainsKey(match.Occupant(i).Selection)).ToArray();
             IReadOnlyList<NativePvpWalletReceipt> wallets = [];
             if (reporting.Length > 0)
             {
-                var awards = Awards(match, reporting, i => match.RankReports[match.Members[i].Selection]);
+                var awards = Awards(match, reporting, i => match.RankReports[match.Occupant(i).Selection]);
                 try { wallets = settle!(awards); }
                 catch (Exception e) when (e is Microsoft.Data.Sqlite.SqliteException or InvalidDataException or OverflowException)
                 {
@@ -414,9 +421,10 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             }
             foreach (int seat in occupied.Except(reporting))
             {
-                Guid departed = match.Members[seat].Selection;
+                Guid departed = match.Occupant(seat).Selection;
                 _matched.Remove(departed);
                 match.Confirmed.Remove(departed);
+                if (match.Manual != null) { match.Members[seat]=null; match.Teams[seat]=byte.MaxValue; }
                 publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_SEAT_STATE,
                     NativePvpRoomPackets.Seat(room, match.BattleMode, (byte)seat, byte.MaxValue, ushort.MaxValue));
             }
@@ -431,7 +439,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             {
                 match.ManagerSeat = (byte)reporting[0];
                 publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_STATE,
-                    NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat));
+                    NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat, match.Manual?.Map ?? 0));
             }
             PublishResults(match, reporting, wallets);
         }
@@ -444,15 +452,15 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             if (!_matched.TryGetValue(selection, out var match) || !match.Settled || answer > 2 ||
                 !match.Choices.TryAdd(selection, answer)) return;
             var seats = OccupiedSeats(match);
-            int seat = Array.FindIndex(match.Members, m => m.Selection == selection);
+            int seat = Array.FindIndex(match.Members, m => m?.Selection == selection);
             bool canRematch = seats.Length == match.StartCount && match.RewardedRounds < match.BattleRules.Grades.RematchLimit;
             if (answer == 2 && (!canRematch || match.Choices.Values.Any(value => value != 2)))
                 match.Choices[selection] = 1;
-            bool allRematch = seats.All(i => match.Choices.GetValueOrDefault(match.Members[i].Selection, byte.MaxValue) == 2);
+            bool allRematch = seats.All(i => match.Choices.GetValueOrDefault(match.Occupant(i).Selection, byte.MaxValue) == 2);
             if (allRematch) match.RematchRules = nextRules;
             foreach (int i in seats)
             {
-                var member = match.Members[i];
+                var member = match.Occupant(i);
                 if (allRematch || (match.Choices[selection] != 2 &&
                     (Side(match, i) == Side(match, seat) || match.Choices.GetValueOrDefault(member.Selection) == 2)))
                     member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_END_PVP_RESULT, []));
@@ -484,12 +492,13 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
         }
         match.State = 1;
         bool sameOpponents = occupied.Length == match.StartCount && occupied.All(i =>
-            match.Choices.GetValueOrDefault(match.Members[i].Selection, byte.MaxValue) == 2);
+            match.Choices.GetValueOrDefault(match.Occupant(i).Selection, byte.MaxValue) == 2);
         foreach (int seat in occupied)
         {
-            var member = match.Members[seat];
+            var member = match.Occupant(seat);
             if (!match.Choices.TryGetValue(member.Selection, out byte choice) || sameOpponents) continue;
             match.Confirmed.Remove(member.Selection);
+            if (match.Manual != null) { match.Members[seat]=null; match.Teams[seat]=byte.MaxValue; }
             _matched.Remove(member.Selection);
             member.ReturnFromPvp?.Invoke(choice != 0);
             publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_SEAT_STATE,
@@ -502,7 +511,7 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             match.State = 0;
         }
         else if (!occupied.Contains(match.ManagerSeat)) match.ManagerSeat = (byte)occupied[0];
-        var state = NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat);
+        var state = NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat, match.Manual?.Map ?? 0);
         publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_STATE, state);
         match.Dead.Clear();
         match.Ready.Clear();
@@ -519,13 +528,13 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
     private static bool RequestRankIfDecided(Match match, int[] occupied)
     {
         if (match.RankRequested) return false;
-        var live = occupied.Where(i => !match.Dead.Contains(match.Members[i].Selection)).ToArray();
+        var live = occupied.Where(i => !match.Dead.Contains(match.Occupant(i).Selection)).ToArray();
         bool decided = match.BattleMode switch
         {
             1 => live.Length == 1,
-            2 or 3 => live.Length > 0 && (live.All(i => i < match.Rules.LeftSeats) || live.All(i => i >= match.Rules.LeftSeats)),
+            2 or 3 => live.Length > 0 && live.All(i => match.Team(i) == match.Team(live[0])),
             4 => occupied.Length == 1,
-            5 => occupied.All(i => i < match.Rules.LeftSeats) || occupied.All(i => i >= match.Rules.LeftSeats),
+            5 => occupied.Length > 0 && occupied.All(i => match.Team(i) == match.Team(occupied[0])),
             _ => false
         };
         match.RankRequested = decided;
@@ -546,7 +555,12 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
 
     private void LeaveRoom(Guid selection, Match match, ushort room)
     {
-        int seat = Array.FindIndex(match.Members, member => member.Selection == selection);
+        int seat = Array.FindIndex(match.Members, member => member?.Selection == selection);
+        if(match.Manual != null && match.State == 1)
+        {
+            RemoveManualSeat(match,room,seat,false,3);
+            return;
+        }
         _matched.Remove(selection);
         match.Confirmed.Remove(selection);
         if (match.Confirmed.Count == 0)
@@ -556,25 +570,26 @@ internal sealed class NativeMatchingQueue(Action<NotificationType, byte[]>? publ
             return;
         }
         var occupied = OccupiedSeats(match);
+        if(match.Manual != null) { match.Members[seat]=null; match.Teams[seat]=byte.MaxValue; }
         bool managerLeft = seat == match.ManagerSeat;
         if (managerLeft) match.ManagerSeat = (byte)occupied[0];
         bool requestRank = match.State == 2 && RequestRankIfDecided(match, occupied);
         foreach (int i in occupied)
         {
-            var send = match.Members[i].SendRoomPacket;
+            var send = match.Occupant(i).SendRoomPacket;
             send?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_WALKOUT, [(byte)seat, 3]));
             if (requestRank) send?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REQ_PVP_RANK, []));
             send?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_PVP_SEAT_STATE,
                 NativePvpRoomPackets.Seat(room, match.BattleMode, (byte)seat, byte.MaxValue, ushort.MaxValue)));
             if (managerLeft || requestRank)
                 send?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_PVP_ROOM_STATE,
-                    NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat)));
+                    NativePvpRoomPackets.State(room, match.State, match.BattleMode, match.ManagerSeat, match.Manual?.Map ?? 0)));
         }
     }
 
     private void CancelMatch(Match match)
     {
-        foreach (var member in match.Members)
+        foreach (var member in match.Members.OfType<Member>())
         {
             _matched.Remove(member.Selection);
             member.Notify(NotificationType.ENUM_NOTIPACKET_INTEGRATE_MATCHING_STATE, [2]);

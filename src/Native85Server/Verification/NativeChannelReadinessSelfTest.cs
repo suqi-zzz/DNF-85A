@@ -52,6 +52,10 @@ internal static class NativeChannelReadinessSelfTest
         Check(store.Create(account, "ChannelCount"u8.ToArray(), CharacterTemplates.Load(archive)[0]) == 0,
             "create the character used for channel population checks");
         var cfg = Directory.CreateDirectory(Path.Combine(directory, "cfg")).FullName;
+        File.WriteAllText(Path.Combine(cfg, "channel.cfg"),
+            "this_ip=127.0.0.1\nthis_tcp_port=7001\n[SERVER]\nthis_ip '127.0.0.2'\nthis_tcp_port '7101' // VM directory\n[bridge]\nthis_tcp_port=65536\n");
+        Check(NativeChannelSchedule.Load(directory).DirectoryEndpoint.Equals(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 7101)),
+            "the original local client can select its configured loopback alias and directory port");
         File.WriteAllText(Path.Combine(cfg, $"siroco{existing[2].ChannelId}.cfg"), "max_user_num = 237");
         await using var stun = new NativeStunService(Enumerable.Repeat(new IPEndPoint(IPAddress.Loopback, 0), 3).ToArray());
         await VerifyStun(stun, deadline.Token);
@@ -81,7 +85,8 @@ internal static class NativeChannelReadinessSelfTest
         try
         {
             await WaitForLog("PVF_ACTIVE generation=1 ");
-            int discoveryPort = Port(listeners[ServerHost.ChannelPort]);
+            Check(host.ChannelPort == 7101, "directory listener uses the server section of the native channel.cfg");
+            int discoveryPort = Port(listeners[host.ChannelPort]);
             Check(await ReplyType(discoveryPort, 1) == 3, "baseline list is served after startup binds");
             await using (var counter = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token))
             {

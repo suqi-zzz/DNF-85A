@@ -6,6 +6,43 @@ internal sealed partial class LocalStore
 {
     internal const int PersonalCargoSlots = 152; // CCargo::IsOperatorable
 
+    internal (byte Error, LoadedCharacter? Updated) UseCapacityTicket(LocalCharacter role, NativePvfResources resources,
+        int slot, bool cargo, int place)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction(deferred: false);
+            var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+            var items = owner.State.Items.ToList();
+            var ticket = items.Find(i => i.Location == "main" && i.Slot == slot);
+            if (ticket is not { Stackable: true, Count: > 0 } || ticket.UnlockAtUtc.HasValue) return (17, null);
+            if (cargo)
+            {
+                if (!NativeItemCatalog.For(resources.Archive).Get(ticket.ItemId).CargoUpgradeCard) return (17, null);
+                var use = NativeStackableUseCatalog.For(resources.Archive).Get(ticket.ItemId);
+                if (!use.AllowsGeneralServer || use.UsablePlaces.Length != 0 && !use.UsablePlaces.Contains(place) &&
+                    !(place == 4 && use.UsablePlaces.Contains(1))) return (17, null);
+                if (owner.State.CargoCapacity == 0 || owner.State.CargoCapacity + 16 > PersonalCargoSlots) return (19, null);
+            }
+            else
+            {
+                // VM Dispatcher_UpgradeInventory 0x8611320 compares the inventory item keys directly.
+                if (ticket.ItemId is not (8251 or 2660298)) return (17, null);
+                if (owner.State.InventoryCapacity > 15) return (19, null);
+            }
+            var change = new NativeCeraCapacity(cargo ? (ushort)7 : (ushort)11,
+                cargo ? owner.State.CargoCapacity : owner.State.InventoryCapacity);
+            if (ticket.Count == 1) items.Remove(ticket);
+            else items[items.IndexOf(ticket)] = ticket with { Count = ticket.Count - 1 };
+            var updated = change.Apply(owner.State) with { Items = items.ToArray() };
+            ValidateWorldState(role, updated);
+            SaveWorldAndItems(db, tx, role.Id, updated);
+            tx.Commit();
+            return (0, owner with { State = updated });
+        }
+    }
+
     private static InventoryMoveResult MovePersonalCargo(LoadedCharacter owner, NativeItemCatalog catalog, InventoryMoveRequest move)
     {
         InventoryMoveResult Reject(byte error) => new(owner, error, move.DestinationSlot);

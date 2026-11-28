@@ -2,6 +2,7 @@ namespace Native85Server.Data;
 
 internal readonly record struct CharacterDisplayRules(bool SuppressUpgrades, int? RevisedExperience)
 {
+    internal TownDisguise? Disguise { get; init; }
     // 85A config.h, kCharacterLevelRevision. Experience at this level comes from the current archive.
     internal const byte RevisedLevel = 70;
 }
@@ -63,7 +64,7 @@ internal sealed class NativePvpChannelRules
     internal int ChannelType(ChannelDefinition channel) => _rows.GetValueOrDefault((channel.ServerGroup,channel.ChannelId)).ChannelType;
 
     internal bool SuppressEquipmentUpgrades(ChannelDefinition channel) =>
-        channel.Environment is >= 0 and <= 16 && ((1u << channel.Environment) & 0x1E700u) != 0
+        channel.IntegratedPvp
         && UpgradeRevision(channel) == 0;
 
     internal CharacterDisplayRules CharacterDisplay(ChannelDefinition channel) => new(

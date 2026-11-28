@@ -1,3 +1,5 @@
+using Native85Server.Runtime;
+
 namespace Native85Server.Data;
 
 /// <summary>Native RankSystemInfo tables; score thresholds are distinct from grade ordinals.</summary>
@@ -7,32 +9,73 @@ internal sealed class NativeDungeonRankRules
     private readonly (int Threshold, int Bonus)[] _bonuses;
     private readonly int[] _grades;
     internal IReadOnlyList<int> Grades => _grades;
+    private HashSet<int> UltimateDungeons { get; init; } = [];
+    internal byte UnlockedDifficulty(NativeDungeonResult result, bool qualifiedMember)
+        => result.Difficulty switch
+        {
+            0 => 1,
+            1 when result.GradeScore >= _grades[2] => 2,
+            2 when qualifiedMember && result.GradeScore >= _grades[0] && UltimateDungeons.Contains(result.DungeonId) => 3,
+            _ => 0
+        };
     private NativeDungeonRankRules(Dictionary<(int, int), int[]> averages, (int, int)[] bonuses, int[] grades)
     { _averages = averages; _bonuses = bonuses; _grades = grades; }
     internal static NativeDungeonRankRules Load(NativePvfArchive archive)
     {
         const string resource = "etc/ranksysteminfo.etc";
         var tokens = archive.Tokens(resource);
-        int[] Row(string tag)
-        {
-            int at = NativePvfSections.FindUnique(tokens, resource, tag);
-            int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
-            return tokens.Skip(at + 1).Take(end - at - 1).Select(token => token.Type == 2 ? token.Integer
-                : throw new InvalidDataException($"原生结算参数 {tag} 不是整数表。")).ToArray();
-        }
-        var averages = new Dictionary<(int, int), int[]>(); int[] times = Row("[dungeon clear time average]");
-        if (times.Length % 7 != 0) throw new InvalidDataException("原生结算平均时间记录截断。");
-        for (int at = 0; at < times.Length; at += 7)
-            if (!averages.TryAdd((times[at], times[at + 1]), times.Skip(at + 2).Take(5).ToArray()))
-                throw new InvalidDataException("原生结算平均时间键重复。");
-        int[] bonusValues = Row("[dungeon clear time reduction bonus]");
-        if (bonusValues.Length % 2 != 0) throw new InvalidDataException("原生结算时间奖励记录截断。");
+        var averages = new Dictionary<(int, int), int[]>();
         var bonuses = new List<(int, int)>();
-        for (int at = 0; at < bonusValues.Length; at += 2) bonuses.Add((bonusValues[at], bonusValues[at + 1]));
-        int[] grades = Row("[rank grade]");
-        if (grades.Length < 8 || grades.Any(grade => grade is < 0 or > ushort.MaxValue))
+        int[] grades = new int[9];
+        int gradeCount = 0;
+        bool foundTimes = false, foundBonuses = false;
+        for (int at = 0; at < tokens.Count;)
+        {
+            var tag = tokens[at++];
+            if (tag.Type != 5) continue;
+            int begin = at;
+            while (at < tokens.Count && tokens[at].Type != 5) at++;
+            int count = at - begin;
+            int Read(int index) => tokens[index].ScanInt(resource);
+            switch (tag.Text)
+            {
+                case "[dungeon clear time average]":
+                    foundTimes = true;
+                    if (count % 7 != 0) throw new InvalidDataException("原生结算平均时间记录截断。");
+                    for (int i = begin; i < at; i += 7)
+                        if (!averages.TryAdd((Read(i), Read(i + 1)),
+                            [Read(i + 2), Read(i + 3), Read(i + 4), Read(i + 5), Read(i + 6)]))
+                            throw new InvalidDataException("原生结算平均时间键重复。");
+                    break;
+                case "[dungeon clear time reduction bonus]":
+                    foundBonuses = true;
+                    if (count % 2 != 0) throw new InvalidDataException("原生结算时间奖励记录截断。");
+                    for (int i = begin; i < at; i += 2) bonuses.Add((Read(i), Read(i + 1)));
+                    break;
+                case "[rank grade]":
+                    // Each section writes from index zero into the same native nine-word array.
+                    int written = Math.Min(count, grades.Length);
+                    for (int i = 0; i < written; i++) grades[i] = unchecked((ushort)Read(begin + i));
+                    gradeCount = Math.Max(gradeCount, written);
+                    break;
+            }
+        }
+        if (!foundTimes || !foundBonuses || gradeCount < 8)
             throw new InvalidDataException("原生结算评级阈值不完整。");
-        return new(averages, bonuses.ToArray(), grades);
+        const string ultimateResource = "etc/ultimatedungeonlist.etc";
+        var ultimate = new HashSet<int>();
+        bool inList = false;
+        foreach (var token in archive.Tokens(ultimateResource))
+        {
+            if (token.Type == 5)
+            {
+                if (token.Text == "[/apply ultimate]") break;
+                inList = token.Text == "[apply ultimate]";
+            }
+            else if (inList && token.Type is 2 or 3 or 4) ultimate.Add(token.ScanInt(ultimateResource));
+            else inList = false;
+        }
+        return new(averages, bonuses.ToArray(), grades[..gradeCount]) { UltimateDungeons = ultimate };
     }
     internal IReadOnlyList<int> AverageColumns(int dungeon, int members) => _averages.GetValueOrDefault((dungeon, members), []);
     internal int AverageTime(int dungeon, int members, int difficulty)

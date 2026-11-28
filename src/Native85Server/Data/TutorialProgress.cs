@@ -5,6 +5,107 @@ namespace Native85Server.Data;
 
 internal sealed partial class LocalStore
 {
+    internal (LoadedCharacter Owner, NativeHuntingExperience Award, List<WorldItem> QuestItems) AwardSoloMonsterKill(int accountId,
+        int characterId, NativePvfResources resources, TutorialScene scene, TutorialMonster monster, bool allowGrowth, NativeLootLuck? lootLuck=null,
+        bool escortStarted=false)
+        => AwardMonsterKill([(accountId, characterId, scene.Job)], resources, scene, monster,allowGrowth,lootLuck,escortStarted)[0];
+
+    internal (LoadedCharacter Owner, NativeHuntingExperience Award, List<WorldItem> QuestItems)[] AwardMonsterKill(
+        IReadOnlyList<(int Account, int Role, byte Job)> members, NativePvfResources resources, TutorialScene scene, TutorialMonster monster,bool allowGrowth, NativeLootLuck? lootLuck=null,
+        bool escortStarted=false)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            var awards = new (LoadedCharacter, NativeHuntingExperience, List<WorldItem>)[members.Count];
+            var mail = new List<LocalCharacter>();
+            for (int i = 0; i < members.Count; i++)
+            {
+                var (account, role, job) = members[i];
+                var template = resources.Templates[job];
+                var owner = LoadCharacter(db, tx, account, role, template, resources.Archive);
+                if(lootLuck!=null) owner=owner with { State=lootLuck.Apply(i,owner.State) };
+                var award = resources.Economy.SoloMonsterExperience(resources.Dungeons.Get(scene.DungeonId),
+                    scene.Difficulty, monster, owner.Character.Level, MonsterRewards, WeekendFatigueEvent, members.Count,
+                    scene.OrdinaryDungeon && !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId));
+                var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone);
+                if (escortStarted && scene.EscortCart!=null)
+                    award=award with { Total=checked((int)((long)award.Total*resources.GoldenCommerce.ExperiencePermyriad/10000)) };
+                var updated = NativeExperience.Add(owner with { State = items.State }, award.Total, template, resources.Archive);
+                var withGrowth = allowGrowth ? resources.GrowthEquipment.Award(updated.State, NativeItemCatalog.For(resources.Archive),monster.Kind,scene.Difficulty) : updated.State;
+                bool equipmentChanged = !ReferenceEquals(updated.State,withGrowth);
+                updated = updated with { State = withGrowth };
+                if (updated.Character.Level != owner.Character.Level || items.Updates.Count != 0) SaveDungeonCharacter(db, tx, updated);
+                else if (equipmentChanged || updated.State.Experience != owner.State.Experience) SaveWorldDocument(db, tx, role, updated.State);
+                if (PostLevelQuestMail(db, tx, owner.Character.Level, updated, resources.Archive, _clock.GetUtcNow())) mail.Add(updated.Character);
+                awards[i] = (updated, award, items.Updates);
+            }
+            tx.Commit();
+            foreach (var role in mail) QuestMailDelivered?.Invoke(role.AccountId, role.Id);
+            return awards;
+        }
+    }
+
+    internal (LoadedCharacter Owner, bool Penalized) ApplySoloGiveupPenalty(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            if (owner.Character.Level <= 17) return (owner, false);
+            var state = owner.State with { Stamina = 10 };
+            if (owner.State.Stamina != state.Stamina)
+                SaveWorldDocument(db, tx, characterId, state);
+            tx.Commit();
+            return (owner with { State = state }, true);
+        }
+    }
+
+    internal (LoadedCharacter Owner, byte Error) ReviveSoloCharacter(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, bool free, byte stateError)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var state = owner.State;
+            if (!free && state.Coins == 0) return (owner, 17);
+            if (stateError != 0) return (owner, stateError);
+            if (!free)
+            {
+                var updated = state with { Coins = state.Coins - 1,
+                    PaidCoins = state.PaidCoins - (state.PaidCoins == state.Coins ? 1 : 0) };
+                ValidateWorldState(owner.Character, updated);
+                SaveWorldDocument(db, tx, characterId, updated);
+                owner = owner with { State = updated };
+            }
+            tx.Commit();
+            return (owner, 0);
+        }
+    }
+
+    internal (LoadedCharacter Loaded, byte Error) PurchaseStaminaRecovery(LocalCharacter role, NativePvfResources resources)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var tx = db.BeginTransaction(deferred: false);
+            var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+            if (owner.State.Stamina == 100) return (owner, 18);
+            int price = NativeTownEconomyRules.For(resources.Archive).StaminaPrice(owner.Character.Level, owner.State.Stamina);
+            if (owner.State.Money < price) return (owner, 22);
+            var state = owner.State with { Stamina = 100, Money = owner.State.Money - price };
+            ValidateWorldState(owner.Character, state);
+            SaveWorldDocument(db, tx, role.Id, state);
+            tx.Commit();
+            return (owner with { State = state }, 0);
+        }
+    }
+
     internal (LoadedCharacter Loaded, bool StaminaChanged) RecoverStaminaOnTimer(int accountId,
         int characterId, CharacterTemplate template, NativePvfArchive archive, NativeLuckRules luck,
         bool recoverStamina = true)
@@ -41,8 +142,8 @@ internal sealed partial class LocalStore
         }
     }
 
-    internal LoadedCharacter? TryEnterDungeon(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, TutorialScene scene, NativeLuckRules? luck = null)
+    internal (LoadedCharacter Owner, bool Refilled)? TryEnterDungeon(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, TutorialScene scene, NativeLuckRules luck, NativeFatigueRules fatigue)
     {
         lock (_gate)
         {
@@ -51,49 +152,152 @@ internal sealed partial class LocalStore
             if (scene.OrdinaryDungeon)
             {
                 var dungeon = NativeDungeonCatalog.For(archive).Get(scene.DungeonId);
-                if (!HasLeftIntroduction(loaded.State) || scene.ArchiveHash != archive.ContentHash
-                    || NativeSoloDungeon.CheckEntry(archive, loaded, dungeon, 0) != 0
-                    || !dungeon.SoloMazeCandidates(loaded, 0).Any(maze => maze.Index == scene.MazeIndex)) return null;
+                if (!scene.MarbleDungeon && !HasLeftIntroduction(loaded.State) || scene.ArchiveHash != archive.ContentHash
+                    || !scene.MarbleDungeon && NativeSoloDungeon.CheckEntry(archive, loaded, dungeon, scene.Difficulty) != 0
+                    || !dungeon.SoloMazeCandidates(loaded, scene.Difficulty,scene.HellDifficulty!=0).Any(maze => maze.Index == scene.MazeIndex)) return null;
+                if(scene.HellDifficulty!=0)
+                {
+                    var paid=ConsumeHellPass(db,transaction,archive,loaded,dungeon);
+                    if(paid==null) return null;
+                    loaded=paid;
+                }
             }
             if (!NativeTutorial.MeetsEntryRequirements(loaded, scene)) return null;
-            if (scene.NoFatigue) { transaction.Commit(); return loaded; }
+            if (scene.EscortCart != null) loaded = ChargeEscortEntry(db,transaction,loaded,scene.DungeonId);
+            if (scene.NoFatigue) { transaction.Commit(); return (loaded, false); }
             // Native fatigue_acceleration::ConsumeFatigue's ordinary charge
             // is one without an active personal acceleration benefit.
-            var charged = ChargeRoomFatigue(db, transaction, loaded, luck ?? NativeLuckRules.Load(archive));
+            var charged = ChargeRoomFatigue(db, transaction, loaded, luck, fatigue,
+                scene.OrdinaryDungeon ? NativeFatigueAcceleration.For(archive) : null,scene.DungeonId,true);
             transaction.Commit();
             return charged;
         }
     }
-    internal (LoadedCharacter Owner, int? Slot) ConsumeDungeonTicket(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, int itemId, int count)
+    internal (byte Error, byte Seat, bool[] Refills) TryEnterPartyDungeon(NativePvfResources resources,
+        NativeDungeonDefinition dungeon, byte difficulty, IReadOnlyList<(byte Seat, LocalCharacter Character)> members,
+        Action<LoadedCharacter[]> prepareRoom, List<byte>? hellMissing=null)
     {
         lock (_gate)
         {
-            using var db = Open(); using var tx = db.BeginTransaction();
-            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
-            var ticket = NativeSoloDungeon.FindTicket(owner.State, archive, itemId, count);
-            if (ticket == null) return (owner, null);
-            var items = owner.State.Items.ToList();
-            if (ticket.Count == count) items.Remove(ticket);
-            else items[items.IndexOf(ticket)] = ticket with { Count = ticket.Count - count };
-            var state = owner.State with { Items = items.ToArray() };
-            ValidateWorldState(owner.Character, state);
-            SaveWorldAndItems(db, tx, characterId, state);
+            using var db = Open();
+            using var tx = db.BeginTransaction();
+            if (members.Count > dungeon.MaximumPartyMembers) return (243, 0, []);
+            var loaded = new LoadedCharacter[members.Count];
+            for (int i = 0; i < members.Count; i++)
+            {
+                var (seat, role) = members[i];
+                loaded[i] = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+                if (!HasLeftIntroduction(loaded[i].State)) return (19, seat, []);
+                byte error = NativeSoloDungeon.CheckEntry(resources.Archive, loaded[i], dungeon, difficulty,
+                    members:members.Count);
+                if (error != 0) return (error, seat, []);
+                if(hellMissing!=null)
+                {
+                    var charged=ConsumeHellPass(db,tx,resources.Archive,loaded[i],dungeon);
+                    if(charged==null) hellMissing.Add(seat);
+                    else loaded[i]=charged;
+                }
+            }
+            if(hellMissing is {Count:>0}) return (27,hellMissing[0],[]);
+            prepareRoom(loaded);
+            if (dungeon.GoldenCommerce)
+                for (int i=0;i<loaded.Length;i++) loaded[i]=ChargeEscortEntry(db,tx,loaded[i],dungeon.Id);
+            var refills = new bool[members.Count];
+            if (!dungeon.NoFatigue)
+                for (int i = 0; i < members.Count; i++)
+                    refills[i] = ChargeRoomFatigue(db, tx, loaded[i], resources.Luck, resources.Fatigue,
+                        resources.Acceleration,dungeon.Id,true).Refilled;
             tx.Commit();
-            return (owner with { State = state }, ticket.Slot);
+            return (0, 0, refills);
         }
     }
 
-    internal LoadedCharacter EnterNewRoom(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeLuckRules luck)
+    private static LoadedCharacter? ConsumeHellPass(Microsoft.Data.Sqlite.SqliteConnection db,
+        Microsoft.Data.Sqlite.SqliteTransaction tx,NativePvfArchive archive,LoadedCharacter owner,NativeDungeonDefinition dungeon)
+    {
+        var costs=NativeHellParty.EntryItems(archive,owner,dungeon);
+        if(costs==null) return null;
+        var items=owner.State.Items.ToList();
+        foreach(var group in costs.GroupBy(c=>c.Item.Slot))
+        {
+            var item=group.First().Item;int count=group.Sum(c=>c.Count);
+            if(item.Count<count) return null;
+            if(item.Count==count) items.Remove(item);
+            else items[items.IndexOf(item)]=item with {Count=item.Count-count};
+        }
+        var state=owner.State with {Items=items.ToArray()};
+        SaveWorldAndItems(db,tx,owner.Character.Id,state);
+        return owner with {State=state};
+    }
+
+    private static LoadedCharacter ChargeEscortEntry(Microsoft.Data.Sqlite.SqliteConnection db,
+        Microsoft.Data.Sqlite.SqliteTransaction tx,LoadedCharacter owner,int dungeon)
+    {
+        var used = new Dictionary<int,int>(owner.State.UsedDungeonEntries);
+        used[dungeon] = checked(used.GetValueOrDefault(dungeon)+1);
+        var state = owner.State with {UsedDungeonEntries=used};
+        SaveWorldDocument(db,tx,owner.Character.Id,state);
+        return owner with {State=state};
+    }
+    internal (LoadedCharacter Owner, int? Slot,bool Accepted) FinishDungeonAdmission(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeDungeonDefinition dungeon)
     {
         lock (_gate)
         {
             using var db = Open(); using var tx = db.BeginTransaction();
             var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
-            var updated = ChargeRoomFatigue(db, tx, owner, luck);
+            var state=owner.State;
+            int? slot=null;
+            if(dungeon.DeclaredTags.Contains("[dimension dungeon]"))
+            {
+                if(NativeDungeonEntryCounts.For(archive).Remaining(state,dungeon.Id)<=0) return (owner,null,false);
+                var used=new Dictionary<int,int>(state.UsedDungeonEntries);
+                used[dungeon.Id]=checked(used.GetValueOrDefault(dungeon.Id)+1);
+                state=state with {UsedDungeonEntries=used};
+            }
+            if (dungeon.RequiredItem is {Consume:true} required)
+            {
+                var ticket=NativeSoloDungeon.FindTicket(state,archive,required.Id,required.Count);
+                if(ticket==null) return (owner,null,false);
+                var items=state.Items.ToList();slot=ticket.Slot;
+                if(ticket.Count==required.Count) items.Remove(ticket);
+                else items[items.IndexOf(ticket)]=ticket with {Count=ticket.Count-required.Count};
+                state=state with {Items=items.ToArray()};
+            }
+            ValidateWorldState(owner.Character, state);
+            SaveWorldAndItems(db, tx, characterId, state);
+            tx.Commit();
+            return (owner with { State = state }, slot,true);
+        }
+    }
+
+    internal (LoadedCharacter Owner, bool Refilled) EnterNewRoom(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, NativeLuckRules luck, NativeFatigueRules fatigue, int ordinaryDungeon = 0)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
+            var updated = ChargeRoomFatigue(db, tx, owner, luck, fatigue,NativeFatigueAcceleration.For(archive),ordinaryDungeon);
             tx.Commit();
             return updated;
+        }
+    }
+
+    internal bool[] ChargePartyRoom(IReadOnlyList<LocalCharacter> members, NativePvfResources resources,int dungeonId)
+    {
+        lock (_gate)
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var refills = new bool[members.Count];
+            for (int i = 0; i < members.Count; i++)
+            {
+                var role = members[i];
+                var loaded = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+                refills[i] = ChargeRoomFatigue(db, tx, loaded, resources.Luck, resources.Fatigue,resources.Acceleration,dungeonId).Refilled;
+            }
+            tx.Commit();
+            return refills;
         }
     }
 
@@ -111,19 +315,37 @@ internal sealed partial class LocalStore
         }
     }
 
-    private static LoadedCharacter ChargeRoomFatigue(SqliteConnection db, SqliteTransaction tx, LoadedCharacter owner,
-        NativeLuckRules luck)
+    private (LoadedCharacter Owner, bool Refilled) ChargeRoomFatigue(SqliteConnection db, SqliteTransaction tx,
+        LoadedCharacter owner, NativeLuckRules luck, NativeFatigueRules rules,
+        NativeFatigueAcceleration? acceleration = null,int dungeonId = 0,bool newRun = false,int baseCost = 1)
     {
         var state = owner.State;
-        ushort fatigue = (ushort)Math.Min(state.MaximumFatigue, state.Fatigue + 1);
-        int delta = (fatigue - state.Fatigue) * luck.PointPerFatigue;
+        int cost = baseCost;
+        if (state.AcceleratedFatigue && acceleration?.Supports(dungeonId) == true)
+        {
+            int already = newRun ? 0 : state.AccelerationRunUsed;
+            cost = Math.Min(state.Fatigue > acceleration.Limit ? 2 : 1,Math.Max(0,acceleration.Limit-already));
+            if(cost==0)return (owner,false);
+            state = state with { AccelerationRunUsed = checked((ushort)(already+cost)) };
+        }
+        ushort fatigue = state.Fatigue;
+        int delta = luck.EventPointPerFatigue;
+        ushort used = unchecked((ushort)(state.UsedFatigue + cost));
+        int refill = 0;
+        if (!UnlimitedFatigueEvent)
+        {
+            fatigue = (ushort)Math.Min(state.MaximumFatigue, fatigue + cost);
+            delta = (fatigue - state.Fatigue) * luck.PointPerFatigue;
+            if (ClearRewardEvents.BurningFatigue) refill = rules.BurningRefill(used, (ushort)cost);
+        }
         int? points = state.LuckPoint;
         if (points is int previous && previous != 100000)
             points = delta == 100000 ? 100000 : Math.Clamp(unchecked(previous + delta), 0, 99999);
-        var updated = state with { Fatigue = fatigue, UsedFatigue = unchecked((ushort)(state.UsedFatigue + 1)), LuckPoint = points };
+        var updated = state with { Fatigue = (ushort)Math.Max(0, fatigue - refill), UsedFatigue = used, LuckPoint = points };
         ValidateWorldState(owner.Character, updated);
         SaveWorldDocument(db, tx, owner.Character.Id, updated);
-        return owner with { State = updated };
+        AddAttendanceFatigue(db,tx,owner.Character.AccountId,rules.Events,cost);
+        return (owner with { State = updated }, refill != 0);
     }
     internal LoadedCharacter TutorialLevelUp(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, int mapId)
@@ -169,8 +391,11 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$id", characterId);
             command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(upgraded));
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("教程升级世界状态事务失败。");
+            var result = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            bool mailSent = PostLevelQuestMail(db, transaction, character.Level, result, archive, _clock.GetUtcNow());
             transaction.Commit();
-            return new LoadedCharacter(character with { Level = 2 }, upgraded);
+            if (mailSent) QuestMailDelivered?.Invoke(accountId, characterId);
+            return result;
         }
     }
 }

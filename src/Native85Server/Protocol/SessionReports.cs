@@ -99,10 +99,10 @@ internal static class SessionReports
         // DisPatcher_SetPlayResult. Each member contributes seven bytes.
         var r = new PacketReader(body);
         byte kind = r.Byte(); ushort shots = r.U16(); byte count = r.Byte();
-        // The native dispatcher requires these two fixed guard fields and
-        // accepts up to the four CParty result slots in the variable list.
-        if (kind != 1 || shots != 1 || count > 4)
-            throw new InvalidDataException("副本结果报告头或成员数量不符合原生校验。");
+        // PacketBuf reports read success separately from the field value.
+        // sub_AD8A40 writes zero followed by the player's variable u16 statistic.
+        if (count > 4)
+            throw new InvalidDataException("副本结果报告超过四个队伍成员槽。");
         var members = new (ushort, uint, byte)[count];
         for (int i = 0; i < count; i++) members[i] = (r.U16(), r.U32(), r.Byte());
         byte rank = r.Byte(); int boss = r.I32(), value = r.I32();

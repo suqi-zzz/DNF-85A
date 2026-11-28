@@ -15,10 +15,10 @@ def main():
     commands = {int(value): name for name,value in re.findall(r'(ENUM_CMDPACKET_\w+)\s*=\s*(\d+)',packet_types)}
     notifications = {int(value): name for name,value in re.findall(r'(ENUM_NOTIPACKET_\w+)\s*=\s*(\d+)',packet_types)}
     host = (ROOT/'src/Native85Server/Runtime/ServerHost.cs').read_text(encoding='utf-8-sig')
-    cases = set(re.findall(r'case CommandType\.(ENUM_CMDPACKET_\w+)\s*:',host)) | {'ENUM_CMDPACKET_LOGIN'}
+    cases = set(re.findall(r'case\s+CommandType\.(ENUM_CMDPACKET_\w+)\s*(?=:|when\b)',host)) | {'ENUM_CMDPACKET_LOGIN'}
     reference = ROOT/'reference/85A-native-source/DOF-TAIWAN-SERVER-main/df_game_r/src'
     dispatcher = (reference/'infra/security/policy/packet_dispatcher.cpp').read_text(encoding='utf-8-sig')
-    owners = dict(re.findall(r'dispatchers_\[(ENUM_CMDPACKET_\w+)\]\s*=\s*new\s+(\w+)',dispatcher))
+    owners = dict(re.findall(r'dispatchers_\[(ENUM_CMDPACKET_\w+)\]\s*=\s*new\s+([\w:]+)',dispatcher))
     initializers = {1:['0x57ea40','0x55b830','0x93ebc0'],0:['0x5af3c0','0x58f8b0','0x93ecd0']}
     readers = {0:{},1:{}}
     for cls, functions in initializers.items():

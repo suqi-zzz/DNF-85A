@@ -29,7 +29,7 @@ internal static class LobbyPackets
     // character, inventory and ETC signals have completed.  The 140828
     // client reads the complete 170-byte record in sub_55E2F0; sending only
     // [1] leaves its global packet cursor pointed at the next notification.
-    internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid, int cera)
+    internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid, int cera, IReadOnlyList<NativePremiumTime>? contracts = null)
     {
         var state = loaded.State;
         using var writer = new PacketWriter();
@@ -41,7 +41,13 @@ internal static class LobbyPackets
         writer.U16(state.Fatigue); // total consumed fatigue, distinct from the maximum
         writer.U16(state.MaximumFatigue); // total maximum fatigue
         writer.U16(state.UsedFatigue);
-        writer.Byte(0); // premium row count
+        writer.Byte(checked((byte)(contracts?.Count ?? 0)));
+        if (contracts != null)
+            foreach (var contract in contracts)
+            {
+                writer.Byte(contract.Type);
+                writer.I32(contract.Seconds);
+            }
         writer.I32(cera);
         for (int index = 0; index < 20; index++)
         {
@@ -92,7 +98,12 @@ internal static class LobbyPackets
     // Inter_LoadEtc::SendResult immediately follows CMD4 with the native
     // AvatarCoin sync command (class 1, command 658): state byte plus the
     // embedded four-byte counter. Fresh local characters have zero coins.
-    internal static byte[] AvatarCoinResult() => [1, 0, 0, 0, 0];
+    internal static byte[] AvatarCoinResult(uint coins)
+    {
+        using var writer = new PacketWriter();
+        writer.Byte(1); writer.U32(coins);
+        return writer.ToArray();
+    }
 
     internal static uint EquipmentSeed(DateTimeOffset utcNow)
     {
@@ -156,20 +167,30 @@ internal static class LobbyPackets
             writer.U16((ushort)index); writer.Dstr(c.Name);
             writer.Byte(c.NameRestricted || names.HasInvalidByte(c.Name) ? (byte)1 : (byte)0);
             writer.Byte(c.Job); writer.Byte(c.GrowType); writer.Byte(c.Level);
-            writer.Byte(0); writer.Byte(0);
+            writer.Byte(0); writer.Byte(c.RenamePending ? (byte)8 : (byte)0);
             InventoryPackets.CompactEquipment(writer, c.EquipmentView, false, suppressUpgrades);
             writer.I32(0); writer.Byte(0); writer.Byte(0); writer.I32(0);
             writer.Byte((byte)(NativeGameOptionPackets.CharacterBaseVisible |
                 (c.RosterGrowAvatarVisible ? NativeGameOptionPackets.GrowAvatarVisibleFlag : 0)));
-            writer.Byte(0); writer.I32(0);
+            int adjacent = index ^ 1;
+            bool paired = adjacent < characters.Count && characters[adjacent].Id == c.LinkedCharacter &&
+                characters[adjacent].LinkedCharacter == c.Id;
+            writer.Byte(0); writer.I32(paired ? 2 + index % 2 : 0);
             writer.Zeros(3); writer.I32(0);
         }
         return writer.ToArray();
     }
-    internal static byte[] Mercenary(CharacterManageInfo manage)
+    internal static byte[] Mercenary(CharacterManageInfo manage,IReadOnlyList<MercenaryRow>? roster=null,long now=0)
     {
         using var writer = new PacketWriter();
-        writer.Byte(1); writer.Byte(manage.Level); writer.I32(manage.Points); writer.Byte(0);
+        writer.Byte(1); writer.Byte(manage.Level); writer.I32(manage.Points); writer.Byte(checked((byte)(roster?.Count??0)));
+        foreach (var role in roster ?? [])
+        {
+            writer.I32(role.Character); writer.Dstr(role.Name);
+            writer.Byte(role.End>now ? (byte)1 : role.Area<0 ? (byte)0 : (byte)2);
+            writer.I32(unchecked((int)(role.End-now))); writer.Byte(unchecked((byte)role.Area));
+            writer.Byte(unchecked((byte)role.Period)); writer.Byte(role.Avatar);
+        }
         return writer.ToArray();
     }
     internal static byte[] Blacklist(IReadOnlyList<NativeBlacklistEntry> rows)

@@ -113,6 +113,16 @@ internal sealed class NativeChatEmoticonCatalog
         return (updated, !configuration.AsSpan().SequenceEqual(updated));
     }
 
+    internal void RewriteMessage(byte[] text, byte level)
+    {
+        for (int i = 2; i < text.Length; i++)
+        {
+            if (text[i - 2] != 0x1e || text[i - 1] != 0x20) continue;
+            if (text[i] > sbyte.MaxValue || !_byId.TryGetValue(text[i], out var icon)
+                || !icon.IsCommon || level < icon.Value) text[i] = 0xff;
+        }
+    }
+
     private static void Place(NativeChatEmoticonSlot[] rows, NativeChatEmoticonDefinition definition,
         NativeChatEmoticonSlot value)
     {

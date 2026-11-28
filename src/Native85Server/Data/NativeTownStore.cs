@@ -3,19 +3,57 @@ using Native85Server.Protocol;
 namespace Native85Server.Data;
 
 internal sealed record TownAreaMoveResult(LoadedCharacter Loaded, byte Error, byte ErrorArea, bool Changed);
+internal sealed record TownTeleportResult(StackableUseResult Use, int ItemId, bool AreaChanged);
 
 internal sealed partial class LocalStore
 {
+    internal TownTeleportResult? TeleportWithPotion(int accountId, int characterId, CharacterTemplate template,
+        NativePvfResources resources, NativeTeleportRequest request, int usablePlace, DateTimeOffset now,
+        IReadOnlyList<WorldCoolTimeItem> sessionCooldowns)
+    {
+        lock (_gate)
+        {
+            using var db = Open();
+            using var transaction = db.BeginTransaction();
+            var owner = LoadCharacter(db, transaction, accountId, characterId, template, resources.Archive);
+            if (request.ItemSpace != 0 || request.Village == 0) return null;
+            var item = owner.State.Items.SingleOrDefault(entry => entry.Location == "main" && entry.Slot == request.Slot);
+            // CMD237's 85A dispatcher recognizes this item and the target EXE sends its ID in the token.
+            if (item == null || item.ItemId != NativeStackableUseCatalog.TeleportPotionId || request.RequestItemToken != item.ItemId) return null;
+            var definition = NativeItemCatalog.For(resources.Archive).Get(item.ItemId);
+            if (!item.Stackable || definition.StackableType != "[teleport potion]" || owner.Character.Level < definition.MinimumLevel
+                || !(definition.UsableJobs.Contains(NativeJobIds.AllTag) || definition.UsableJobs.Contains(owner.Character.Job))) return null;
+            var useData = NativeStackableUseCatalog.For(resources.Archive).Get(item.ItemId);
+            if (!useData.TeleportVillages.Contains(request.Village)
+                || !resources.Towns.Towns.TryGetValue(request.Village, out var town)
+                || town.CheckMove(owner, false) != 0
+                || !resources.TownTravel.TryGetArea(town.Id, town.GateArea, out var entryArea)) return null;
+            var (x, y) = entryArea.GateCenter();
+            if (x is < 0 or > ushort.MaxValue || y is < 0 or > ushort.MaxValue)
+                throw new InvalidDataException($"城镇传送坐标超出客户端字段范围：{entryArea.ServerMap.Resource}");
+            var use = PlanStackableUse(owner, resources.Archive, request.StackableUse, 3, usablePlace, false, now, sessionCooldowns);
+            if (use.Error != 0) return new(use, item.ItemId, false);
+            var state = use.Loaded.State with { Village = town.Id, Area = town.GateArea, X = x, Y = y, Direction = 0 };
+            ValidateWorldState(owner.Character, state);
+            SaveWorldAndItems(db, transaction, characterId, state);
+            transaction.Commit();
+            return new(use with { Loaded = owner with { State = state } }, item.ItemId,
+                owner.State.Village != state.Village || owner.State.Area != state.Area);
+        }
+    }
+
     internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
-        NativeBlacklistRules blacklist, long now)
+        NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false)
     {
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             RefreshBlacklistPoints(db, transaction, characterId, blacklist, now);
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
-            var state = loaded.State.AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+            var state = loaded.State.LeaveDeathTower().AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+            var grants = NativeCharacterSkillGrants.For(archive);
+            state = pvpSkillTree ? grants.ReconcileAwakening(loaded.Character, state) : grants.ReconcileOwnedSkills(loaded.Character, state, refunds);
             if (!towns.Towns.TryGetValue(state.Village, out var town))
                 throw new InvalidDataException($"角色所在城镇 {state.Village} 不在当前 PVF 中。");
             if (town.Areas.TryGetValue(town.GateArea, out var gate))
@@ -31,7 +69,8 @@ internal sealed partial class LocalStore
             if (state != loaded.State)
             {
                 ValidateWorldState(loaded.Character, state);
-                SaveWorldDocument(db, transaction, characterId, state);
+                if (loaded.State.InDeathTower) SaveWorldAndItems(db, transaction, characterId, state);
+                else SaveWorldDocument(db, transaction, characterId, state);
                 loaded = loaded with { State = state };
             }
             transaction.Commit();

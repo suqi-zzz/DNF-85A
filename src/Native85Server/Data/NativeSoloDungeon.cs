@@ -8,25 +8,50 @@ internal static class NativeSoloDungeon
     // An unimplemented game mode must keep its own admission rules.
     private static readonly HashSet<string> SupportedSections = new(StringComparer.Ordinal)
     {
-        "[background pos]", "[entering title]", "[cutscene image]", "[minimap image]", "[worldmap pattern info]",
+        "[background pos]", "[entering title]", "[cutscene image]", "[minimap image]", "[worldmap pattern info]", "[worldmap info]",
         "[name]", "[explain]", "[minimum required level]", "[basis level]", "[experience increasing point]",
         "[champion]", "[pathgate object]", "[maze info]", "[size]", "[greed]", "[start map]", "[boss map]",
         "[map specification]", "[boss map specification]", "[designate dungeon difficulty]", "[difficulty]",
         "[special passive object item]", "[event monster random map]", "[no fatigue]", "[limit party count]",
-        "[move map even enemy]", "[item]", "[dungeon drop]", "[object drop]", "[quest connection]", "[required item]"
+        "[move map even enemy]", "[item]", "[dungeon drop]", "[object drop]", "[quest connection]", "[required item]",
+        "[clear condition]", "[coin limit]", "[party member coin limit]", "[coin info]", "[event monster]",
+        "[boss room entrance condition]", "[escape hell]", "[dungeon object drop]", "[recommended level]", "[prohibit practice]",
+        "[quest npc dungeon]"
+    };
+
+    // SelectDungeon only rolls random Hell Party for multiple members. In ordinary
+    // solo play get_candidator_map therefore never selects the seal-door room.
+    private static readonly HashSet<string> OrdinarySections = new(SupportedSections, StringComparer.Ordinal)
+    {
+        "[hell dungeon]", "[hit count]", "[seal door appear rate]", "[seal door map index]", "[seal door pos]"
+    };
+    private static readonly HashSet<string> DimensionSections = new(SupportedSections,StringComparer.Ordinal)
+    {
+        "[dimension dungeon]", "[necessary party]", "[evil]", "[evil high level]", "[evil rate]",
+        "[monster difficulty bonus]", "[monsterapc diff table]"
     };
 
     internal static byte CheckEntry(NativePvfArchive archive, LoadedCharacter owner, NativeDungeonDefinition dungeon,
-        byte difficulty)
+        byte difficulty, int members=1)
     {
         var map = NativeWorldMapCatalog.For(archive).AtArea(NativeTownCatalog.For(archive), owner.State.Village, owner.State.Area);
         if (map == null || !map.HasDungeon(dungeon.Id)) return 8;
         if (!dungeon.NoFatigue && owner.State.Fatigue >= owner.State.MaximumFatigue) return 22;
-        if (owner.Character.Level < dungeon.MinimumRequiredLevel) return 14;
-        if (dungeon.FixedDifficulty is int fixedDifficulty && difficulty != fixedDifficulty
-            || dungeon.FixedDifficulty == null && difficulty != 0) return 19;
-        if (difficulty != 0 || dungeon.Champions[difficulty] != 0 || dungeon.EventMonsterRandomMap
-            || !dungeon.DeclaredTags.IsSubsetOf(SupportedSections))
+        bool dimension=dungeon.DeclaredTags.Contains("[dimension dungeon]");
+        if (dimension && members<dungeon.MinimumDimensionMembers) return 171;
+        if (owner.Character.Level < dungeon.MinimumRequiredLevel) return dimension ? (byte)172 : (byte)14;
+        if (dimension && NativeDungeonEntryCounts.For(archive).Remaining(owner.State,dungeon.Id)==0) return 173;
+        if (difficulty > 3 || (dungeon.FixedDifficulty is int fixedDifficulty
+            ? difficulty != fixedDifficulty : difficulty > (owner.State.DungeonPermissions?.GetValueOrDefault(dungeon.Id) ?? 0))) return 19;
+        if (dungeon.GoldenCommerce)
+        {
+            if (!NativeGoldenCommerce.For(archive).Routes.TryGetValue(dungeon.Id,out var route) || dungeon.EscortCart == null)
+                throw new InvalidDataException($"护送副本 {dungeon.Id} 缺少路线或护送车。");
+            if (owner.Character.Level < route.Minimum || owner.Character.Level > route.Maximum) return 14;
+            if (NativeDungeonEntryCounts.For(archive).Remaining(owner.State,dungeon.Id)==0) return 245;
+        }
+        else if (dungeon.EventMonsterRandomMap ||
+            !dungeon.DeclaredTags.IsSubsetOf(dimension ? DimensionSections : OrdinarySections))
             throw new InvalidDataException($"普通地下城 {dungeon.Id} 使用尚未接通的模式或场景配置。");
         if (dungeon.RequiredItem is { Consume: true } ticket && FindTicket(owner.State, archive, ticket.Id, ticket.Count) == null)
             return 17;
@@ -48,17 +73,46 @@ internal static class NativeSoloDungeon
         return null;
     }
 
-    internal static TutorialScene Load(NativePvfResources resources, LoadedCharacter owner, NativeDungeonDefinition dungeon)
+    internal static TutorialScene Load(NativePvfResources resources, LoadedCharacter owner, NativeDungeonDefinition dungeon,
+        byte difficulty, bool eventMonstersEnabled = false, IReadOnlyList<LoadedCharacter>? members = null,bool hell=false,bool randomHell=false)
     {
-        var candidates = dungeon.SoloMazeCandidates(owner, 0);
+        var candidates = dungeon.MazeCandidates(members ?? [owner], difficulty, resources.Quests,hell || randomHell);
         if (candidates.Count == 0) throw new InvalidDataException($"地下城 {dungeon.Id} 没有可选单人迷宫。");
         var random = NativeLibcRandom.Shared;
         var maze = candidates.Count == 1 ? candidates[0] : candidates[random.NextInt31() % candidates.Count];
         maze.RequireCoordinateLayout();
         int startDraw = random.NextInt31();
         int bossDraw = random.NextInt31();
+        int? dimensionLevel=dungeon.DeclaredTags.Contains("[dimension dungeon]") ?
+            members==null ? owner.Character.Level : members.Sum(m=>(int)m.Character.Level)/members.Count : null;
         return NativeDungeonSceneLoader.Load(resources.Archive, owner.Character.Job, dungeon, maze,
             maze.Starts[startDraw % maze.Starts.Count], maze.Bosses[bossDraw % maze.Bosses.Count],
-            resources.Maps) with { OrdinaryDungeon = true };
+            resources.Maps, eventMonstersEnabled,dimensionLevel,members?.Count??1,hell || randomHell ? resources.HellParty : null,randomHell) with { OrdinaryDungeon = true, Difficulty = difficulty };
+    }
+
+    internal static IReadOnlyDictionary<(int, int), NativeDungeonEventMonster> AssignEventMonsters(
+        NativeDungeonDefinition dungeon, NativeDungeonMaze maze, NativeLibcRandom random)
+    {
+        var result = new Dictionary<(int, int), NativeDungeonEventMonster>();
+        if (dungeon.EventMonsterAttempts == 0) return result;
+        var cells = maze.Grids.Where(cell => cell.Value != 0).Select(cell => cell.Key)
+            .OrderBy(cell => cell.Y).ThenBy(cell => cell.X).ToArray();
+        int totalWeight = dungeon.EventMonsters.Sum(row => row.Weight);
+        for (int attempt = 0; attempt < dungeon.EventMonsterAttempts; attempt++)
+        {
+            if (random.GetRandInt(10000) > dungeon.EventMonsterChance) continue;
+            int draw = random.GetRandInt(totalWeight);
+            foreach (var row in dungeon.EventMonsters)
+            {
+                if (draw < row.Weight)
+                {
+                    int position = random.GetRandInt(cells.Length);
+                    if (position < cells.Length) result.TryAdd(cells[position], row);
+                    break;
+                }
+                draw -= row.Weight;
+            }
+        }
+        return result;
     }
 }

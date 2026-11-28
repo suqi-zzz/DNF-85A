@@ -11,6 +11,20 @@ internal sealed record NativeCeraBuyRequest(ushort BuyType, byte Gift, byte[] Re
 
 internal static class NativeCeraPackets
 {
+    internal static NativeCeraBuyRequest ReadLimitedPurchase(byte[] body)
+    {
+        var r=new PacketReader(body);
+        uint goods=r.U32(); byte select=r.Byte(); int count=r.Byte();
+        if(count>35) throw new InvalidDataException("限量商城选项数量无效。");
+        var options=new NativeCeraOption[count];
+        for(int i=0;i<count;i++) options[i]=new(r.U32(),r.Byte());
+        count=r.Byte(); if(count>35) throw new InvalidDataException("限量商城附加物品数量无效。");
+        var extras=new NativeCeraAdditional[count];
+        for(int i=0;i<count;i++) extras[i]=new(r.U32(),r.U16(),r.U16());
+        if(extras.Select(e=>(e.ItemId,e.FirstOption)).Distinct().Count()!=count) throw new InvalidDataException("限量商品附加选项重复。");
+        r.EndWithCipherTail();
+        return new(0,0,[],[new(select,0,goods,options,extras)]);
+    }
     // DisPatcher_BuyCeraShopItem::dispatch_sig: select_type precedes avatar_select.
     internal static NativeCeraBuyRequest ReadPurchase(byte[] body)
     {

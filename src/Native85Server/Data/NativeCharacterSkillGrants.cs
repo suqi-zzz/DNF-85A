@@ -2,6 +2,9 @@ using System.Runtime.CompilerServices;
 
 namespace Native85Server.Data;
 
+internal readonly record struct NativeSkillReturn(byte Skill, int Levels, int Sp, int Sfp);
+internal sealed record NativeTreeRefund(byte Tree, List<NativeSkillReturn> Rows);
+
 internal sealed class NativeCharacterSkillGrants
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeCharacterSkillGrants> Catalogs = new();
@@ -107,5 +110,167 @@ internal sealed class NativeCharacterSkillGrants
             result[id] = Math.Max(level, result.GetValueOrDefault(id));
         }
         return result;
+    }
+
+    internal WorldState ReconcileAwakening(LocalCharacter character, WorldState state)
+    {
+        int awake = character.SecondGrowType;
+        if (awake == 0) return state;
+        int grow = character.FirstGrowType;
+        if (!GetGroups(character.Job).TryGetValue((grow + 1, 1), out var grants)) return state;
+        var other = state.InactiveSkillTree ?? state.ActiveSkillTree();
+        var activeSkills = ApplyGrants(character, state.Skills, grants, fixedAwakeningOnly: true);
+        var inactiveSkills = ApplyGrants(character, other.Skills, grants, fixedAwakeningOnly: true);
+        if (ReferenceEquals(activeSkills, state.Skills) && ReferenceEquals(inactiveSkills, other.Skills)) return state;
+        return state with { Skills = activeSkills, InactiveSkillTree = other with { Skills = inactiveSkills } };
+    }
+
+    internal WorldState ReconcileOwnedSkills(LocalCharacter character, WorldState state, List<NativeTreeRefund>? refunds)
+    {
+        var catalog = NativeSkillCatalog.For(_archive);
+        var profession = NativeExpertJobCatalog.For(_archive);
+        int expertLevel = profession.Level(character.Level, state.ExpertJobType, state.ExpertJobExperience);
+        var minimums = Mandatory(new(character, state));
+        var initial = GetGroups(character.Job)[(0, 0)];
+        int first = character.FirstGrowType, second = character.SecondGrowType;
+        WorldSkillTree Reconcile(byte index)
+        {
+            var tree = state.GetSkillTree(index);
+            var slots = tree.Skills.ToDictionary(s => (int)s.Slot);
+            var rows = new List<NativeSkillReturn>();
+            int sp = tree.Sp, sfp = tree.Sfp;
+            foreach (var owned in tree.Skills.OrderBy(s => s.Slot))
+            {
+                var skill = catalog.Find(character.Job, owned.Id);
+                // Native checkOverLevelSkill ends this tree at an unknown definition.
+                if (skill == null) break;
+                var rules = skill.Learning;
+                int cap = rules.OwnedMaximum(character.Level, first, second);
+                if (cap == -1) { slots.Remove(owned.Slot); continue; }
+                if (!profession.IsGivenSkill(state.ExpertJobType, owned.Id)
+                    && rules.Prerequisites.Any(p => catalog.Get(character.Job, p.Skill)
+                        .IsMastered(slots, p.Level, checkExtensionBeforeGroup: true) == false))
+                    cap = 0;
+                cap = Math.Max(cap, minimums.GetValueOrDefault(owned.Id));
+                if (owned.Level <= cap) continue;
+                int returned = 0;
+                for (int rank = cap + 1; rank <= owned.Level; rank++)
+                {
+                    int cost = rules.Cost(rank - 1, rank, first, second);
+                    if (cost < 0) break;
+                    returned = checked(returned + cost);
+                }
+                var row = new NativeSkillReturn(owned.Id, owned.Level - cap, rules.Special ? 0 : returned, rules.Special ? returned : 0);
+                rows.Add(row);
+                sp = checked(sp + row.Sp); sfp = checked(sfp + row.Sfp);
+                if (cap == 0) slots.Remove(owned.Slot);
+                else slots[owned.Slot] = owned with { Level = checked((byte)cap) };
+            }
+            var skills = slots.Values.OrderBy(s => s.Slot).ToArray();
+            skills = ApplyGrants(character, skills, initial.Where(g => !slots.Values.Any(s => s.Id == g.Id)));
+            skills = ApplyGrants(character, skills, profession.GivenSkills(state.ExpertJobType).Select(id => (id, expertLevel)));
+            if (sp > tree.Sp || sfp > tree.Sfp) refunds?.Add(new(index, rows));
+            return sp == tree.Sp && sfp == tree.Sfp && tree.Skills.SequenceEqual(skills) ? tree : new(skills, sp, sfp);
+        }
+        var zero = Reconcile(0); var one = Reconcile(1);
+        var active = state.SkillTreeIndex == 1 ? one : zero;
+        var other = state.SkillTreeIndex == 1 ? zero : one;
+        if (!ReferenceEquals(active.Skills, state.Skills) || state.InactiveSkillTree != other)
+            state = state with { Skills = active.Skills, Sp = active.Sp, Sfp = active.Sfp, InactiveSkillTree = other };
+        return ReconcileAwakening(character, state);
+    }
+
+    internal WorldState ActivateSkillStyle(LoadedCharacter owner, CharacterTemplate template)
+    {
+        var first = owner.State.GetSkillTree(0);
+        return owner.State with { SkillTreeIndex = 0, Sp = first.Sp, Sfp = first.Sfp, Skills = first.Skills,
+            InactiveSkillTree = InitialDungeonTree(owner,template) };
+    }
+
+    internal WorldSkillTree InitialDungeonTree(LoadedCharacter owner, CharacterTemplate template)
+    {
+        var character = owner.Character;
+        var groups = GetGroups(character.Job);
+        var skills = LocalStore.StartingSkillSlots(template);
+        int group = character.FirstGrowType + 1;
+        for (int stage = 0; stage <= character.SecondGrowType; stage++)
+            if (groups.TryGetValue((group, stage), out var entries))
+                skills = ApplyGrants(character, skills, entries);
+        if (character.SecondGrowType > 0 && groups.TryGetValue((group, 1), out var awakening))
+            skills = ApplyGrants(character, skills, awakening, fixedAwakeningOnly: true);
+        var profession = NativeExpertJobCatalog.For(_archive);
+        int professionLevel = profession.Level(character.Level, owner.State.ExpertJobType, owner.State.ExpertJobExperience);
+        var expertGrants = profession.GivenSkills(owner.State.ExpertJobType).Select(id => (id, professionLevel));
+        skills = ApplyGrants(character, skills, expertGrants);
+        int sp = Enumerable.Range(1, character.Level).Sum(level => NativeCharacterInitialData.SpAtLevelUp(_archive, level));
+        return new(skills,sp,Math.Max(0,character.Level-49));
+    }
+
+    internal WorldState SetProfession(LocalCharacter character, WorldState state, int type)
+    {
+        var expert = NativeExpertJobCatalog.For(_archive);
+        WorldSkillTree Change(int index)
+        {
+            var tree = state.GetSkillTree(index);
+            var skills = tree.Skills.Where(s => !expert.IsGivenSkill(state.ExpertJobType,s.Id)).ToArray();
+            if (type != 0) skills = ApplyGrants(character,skills,expert.Grants(type));
+            return tree with { Skills = skills };
+        }
+        var zero = Change(0); var one = Change(1);
+        return state with { ExpertJobType = type, ExpertJobExperience = 0, LearnedRecipeSlots = [], DisjointGrade = 0, DisjointEndurance = expert.MachineEndurance(type),
+            Skills = (state.SkillTreeIndex == 1 ? one : zero).Skills, InactiveSkillTree = state.SkillTreeIndex == 1 ? zero : one };
+    }
+
+    internal WorldState ChangeGrowth(LocalCharacter character, CharacterTemplate template, WorldState state)
+    {
+        int stage = character.SecondGrowType;
+        var grants = GetGroups(character.Job).GetValueOrDefault((character.FirstGrowType+1,stage),[]);
+        WorldSkillTree Change(int index)
+        {
+            var tree = state.GetSkillTree(index);
+            if (stage == 0)
+            {
+                int sp = Enumerable.Range(1,character.Level).Sum(level => NativeCharacterInitialData.SpAtLevelUp(_archive,level));
+                tree = new(LocalStore.StartingSkillSlots(template),sp,Math.Max(0,character.Level-49));
+            }
+            var skills = ApplyGrants(character,tree.Skills,grants);
+            return tree with { Skills = skills };
+        }
+        var zero = Change(0);
+        var one = Change(1);
+        var active = state.SkillTreeIndex == 1 ? one : zero;
+        var updated = state with { Skills = active.Skills, Sp = active.Sp, Sfp = active.Sfp,
+            InactiveSkillTree = state.SkillTreeIndex == 1 ? zero : one };
+        if (stage == 0)
+        {
+            updated = NativeQuestCatalog.Load(_archive).ResetQuestPoints(updated) with
+                { Stats = NativeCharacterInitialData.CharacterStatBytes(template,character.Level,character.FirstGrowType,0) };
+        }
+        return ReconcileAwakening(character,updated);
+    }
+
+    internal WorldSkill[] ApplyGrants(LocalCharacter character, WorldSkill[] original,
+        IEnumerable<(byte Id, int Level)> grants, bool fixedAwakeningOnly = false)
+    {
+        var skills = original;
+        var catalog = NativeSkillCatalog.For(_archive);
+        foreach (var (id, minimum) in grants)
+        {
+            var definition = catalog.Find(character.Job, id);
+            if (definition == null || (fixedAwakeningOnly && (!definition.Active || definition.Learning.FixedLevel == null))) continue;
+            byte target = checked((byte)(fixedAwakeningOnly ? definition.Learning.FixedGiveLevel(character.Level,
+                character.FirstGrowType, character.SecondGrowType, minimum) : minimum));
+            var owned = skills.Where(skill => skill.Id == id).MinBy(skill => skill.Slot);
+            if ((owned?.Level ?? 0) == target) continue;
+            if (owned != null)
+            {
+                skills = target == 0 ? skills.Where(s => s != owned).ToArray()
+                    : skills.Select(s => s == owned ? s with { Level = target } : s).ToArray();
+                continue;
+            }
+            int slot = definition.FindFreeSlot(character.Job, skills.Select(s => (int)s.Slot).ToHashSet());
+            if (slot >= 0) skills = [..skills, new WorldSkill((byte)slot, id, target)];
+        }
+        return ReferenceEquals(skills, original) ? original : skills.OrderBy(s => s.Slot).ToArray();
     }
 }

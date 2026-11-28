@@ -1,0 +1,70 @@
+using System.Globalization;
+using Native85Server.Protocol;
+
+namespace Native85Server.Data;
+
+internal readonly record struct NativeScheduleKey(int Kind, int Id)
+{
+    internal byte[] Packet(int state, int seconds)
+    {
+        using var w = new PacketWriter();
+        w.I32(Kind); w.I32(state); w.I32(Id); w.I32(seconds);
+        return w.ToArray();
+    }
+}
+
+internal sealed class NativeDailySchedules
+{
+    private sealed record Window(NativeScheduleKey Key, int Event, DateTime Start, DateTime End, int Weekday, TimeOnly From, TimeOnly Until);
+    private readonly List<Window> _windows = [];
+
+    internal NativeDailySchedules(NativePvfArchive archive)
+    {
+        const string path = "etc/chn_servercheckschedule.etc";
+        var tokens = archive.Tokens(path);
+        int i = 0;
+        string Str() => i < tokens.Count && tokens[i++] is { Type: 7, Text: { } value } ? value : throw new InvalidDataException(path);
+        DateTime Date() => DateTime.TryParseExact(Str(),"yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+            DateTimeStyles.None,out var value) ? value : throw new InvalidDataException(path);
+        TimeOnly Time() => TimeOnly.TryParseExact(Str(),"HH:mm:ss",CultureInfo.InvariantCulture,DateTimeStyles.None,
+            out var value) ? value : throw new InvalidDataException(path);
+        while (i < tokens.Count)
+        {
+            if (tokens[i++].Text != "[schedule]") continue;
+            while (i < tokens.Count && tokens[i].Type != 5)
+            {
+                if (tokens.Count - i < 8) throw new InvalidDataException(path);
+                int repeat = tokens[i++].ScanInt(path), kind = tokens[i++].ScanInt(path), id = tokens[i++].ScanInt(path);
+                var start = Date(); var end = Date();
+                int weekday = Str() switch { "SUN" => 0, "MON" => 1, "TUE" => 2, "WED" => 3, "THU" => 4,
+                    "FRI" => 5, "SAT" => 6, "ALL" => 7, _ => throw new InvalidDataException(path) };
+                _windows.Add(new(new(kind,id),repeat,start,end,weekday,Time(),Time()));
+            }
+        }
+    }
+
+    internal Dictionary<NativeScheduleKey,int> Active(DateTimeOffset now, Func<int,bool> eventActive)
+    {
+        DateTime local = DateTimeOffset.FromUnixTimeSeconds(now.ToUnixTimeSeconds()).ToOffset(TimeSpan.FromHours(8)).DateTime;
+        var time = TimeOnly.FromDateTime(local);
+        var active = new Dictionary<NativeScheduleKey,int>();
+        foreach (var row in _windows)
+        {
+            if (local < row.Start || local > row.End || row.Weekday != 7 && row.Weekday != (int)local.DayOfWeek ||
+                time < row.From || time > row.Until || row.Event != 0 && !eventActive(row.Event)) continue;
+            int remaining = (int)(row.Until.ToTimeSpan() - time.ToTimeSpan()).TotalSeconds;
+            active[row.Key] = Math.Max(remaining,active.GetValueOrDefault(row.Key));
+        }
+        return active;
+    }
+}
+
+internal sealed partial class LocalStore
+{
+    internal bool IsScheduleEventActive(int eventId, long now)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred:true);
+        return LoadEventParameter(db,tx,eventId,now).HasValue;
+    }
+}

@@ -13,7 +13,7 @@ internal static class NativeIndependentDropSelfTest
             && drops.Lists[1].TotalWeight > 1,
             "independentdrop.lst file keys stay sparse and resolve their separate weighted files");
         Check(drops.Entries.Count == 2619 && drops.Entries.Count(entry => entry.DungeonId == 0) == 2468
-            && drops.Entries.All(entry => entry.MemberRates.Length == 5 && entry.AttemptsByPartyCount.Length == 4
+            && drops.Entries.All(entry => entry.DifficultyRates.Length == 5 && entry.AttemptsByPartyCount.Length == 4
                 && entry.MaximumAccepted >= 0 && entry.ListFlag is >= 0 and <= 2)
             && drops.RateControls.Count != 0,
             "independent_drop.etc parses native 17-integer records, four party attempt counts, flags and rate controls");

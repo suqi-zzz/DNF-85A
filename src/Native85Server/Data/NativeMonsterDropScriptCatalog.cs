@@ -161,21 +161,13 @@ internal sealed class NativeMonsterDropScriptCatalog
     private static int ReadScanInt(IReadOnlyList<ScriptToken> tokens, int at, string resource, string section)
     {
         if (at >= tokens.Count) throw new InvalidDataException($"怪物记录截断：{resource} {section}");
-        var token = tokens[at];
-        if (token.Type == 2) return token.Integer;
-        if (token.Type is not (3 or 4) || !float.IsFinite(token.Float)
-            || token.Float < int.MinValue || token.Float > int.MaxValue)
-            throw new InvalidDataException($"怪物记录整数无效：{resource} {section}");
-        return (int)token.Float;
+        return tokens[at].ScanInt(section);
     }
 
     private static float ReadScanFloat(IReadOnlyList<ScriptToken> tokens, int at, string resource, string section)
     {
         if (at >= tokens.Count) throw new InvalidDataException($"怪物记录截断：{resource} {section}");
-        var token = tokens[at];
-        float value = token.Type == 2 ? token.Integer : token.Type is 3 or 4 ? token.Float : float.NaN;
-        if (!float.IsFinite(value)) throw new InvalidDataException($"怪物记录浮点数无效：{resource} {section}");
-        return value;
+        return tokens[at].ScanFloat(section);
     }
 
     private static float[] ReadFloatRow(IReadOnlyList<ScriptToken> tokens, ref int at,

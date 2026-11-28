@@ -167,7 +167,8 @@ internal sealed partial class LocalStore
             definition.Stackable && ((long)request.Price * request.Count > int.MaxValue || (long)request.InstantPrice * request.Count > int.MaxValue))
             return new(loaded,152);
         cmd.CommandText = "SELECT COUNT(*) FROM native_gold_auction_listings WHERE seller_id=$seller";
-        if ((long)cmd.ExecuteScalar()! >= NativeAuctionCatalog.OrdinaryListingLimit) return new(loaded,151);
+        bool auctionContract = ActiveContracts(db, tx, account, now).Any(row => row.Type == 29);
+        if ((long)cmd.ExecuteScalar()! >= (auctionContract ? 30 : NativeAuctionCatalog.OrdinaryListingLimit)) return new(loaded,151);
         if (state.Money < NativeAuctionCatalog.RegistrationDeposit) return new(loaded,144);
         if (request.Space is not (0 or 7) || request.ItemId == 4332) return new(loaded,145);
         bool feed = request.Space == 7;
@@ -182,7 +183,7 @@ internal sealed partial class LocalStore
         else if (definition.InventoryCategory is not (1 or 2 or 3 or 4 or 9 or 10) || request.Slot < 3 ||
             request.Slot > 8 && !definition.StorageSlots(state.InventoryCapacity).Contains(request.Slot)) return new(loaded,145);
         if (request.Count <= 0 || request.Count > owned.Count || !owned.Stackable && request.Count != 1) return new(loaded,146);
-        if (definition.CashPrice != 0 && !definition.AuctionFree) return new(loaded,149);
+        if (!auctionContract && definition.CashPrice != 0 && !definition.AuctionFree) return new(loaded,149);
         if (owned.Stackable != definition.Stackable || !definition.Packagable || definition.AttachType is "[account]" or "[trade]" or "[trade delete]" ||
             definition.AttachType == "[sealing]" && owned.SealState != 1 || definition.RandomOption ||
             definition.PeriodDays != 0 || definition.ExpirationDate != 0 || definition.InventoryCategory is 5 or 6 or 8 ||

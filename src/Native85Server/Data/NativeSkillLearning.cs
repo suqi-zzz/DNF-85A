@@ -82,19 +82,31 @@ internal sealed class NativeSkillLearning
     }
     internal bool IsStealable(int first, int second) => Stealable && !GrowTypes.Contains(first)
         && !(second > 0 && SecondGrowTypes.Take(2).Contains(second));
+    private int GrowthMaximum(int first, int second)
+    {
+        int maximum = second > 0 ? SecondMaximum[first * 2 + second - 1] : 0;
+        return maximum > 0 ? maximum : FirstMaximum[first];
+    }
+    internal int OwnedMaximum(int characterLevel, int first, int second)
+    {
+        int maximum = GrowthMaximum(first, second);
+        if (maximum == 0) return -1;
+        long effective = (long)characterLevel - (IsStealable(first, second) ? StealLevelPenalty : 0);
+        long direct = Math.Min(maximum, effective - RequiredLevel + 1);
+        long interval = LevelInterval == 0 ? direct : (effective - RequiredLevel) / LevelInterval + 1;
+        return (int)Math.Max(0, Math.Min(direct, interval));
+    }
     internal bool CanLearn(int characterLevel, int first, int second, int target)
     {
         if (first is < 0 or > 5 || second is < 0 or > 2 || target is <= 0 or > sbyte.MaxValue) return false;
-        int maximum = second > 0 ? SecondMaximum[first * 2 + second - 1] : 0;
-        if (maximum <= 0) maximum = FirstMaximum[first];
+        int maximum = GrowthMaximum(first, second);
         return target <= maximum && target <= characterLevel - RequiredLevel + 1
             && (long)RequiredLevel + (target - 1L) * LevelInterval <= characterLevel;
     }
     internal int FixedGiveLevel(int characterLevel, int first, int second, int minimum)
     {
         if (FixedLevel is not { } policy || minimum <= 0 || first is < 0 or > 5 || second is < 0 or > 2) return minimum;
-        int maximum = second > 0 ? SecondMaximum[first * 2 + second - 1] : 0;
-        if (maximum <= 0) maximum = FirstMaximum[first];
+        int maximum = GrowthMaximum(first, second);
         if (maximum <= minimum || characterLevel < RequiredLevel) return minimum;
         long calculated = minimum + (characterLevel - RequiredLevel) / policy.Interval * (long)policy.Add;
         return checked((int)Math.Min(maximum, calculated));

@@ -105,8 +105,18 @@ class NativePvf:
             yield kind, raw, value
             pos += 5
 
-    def tokens(self, path):
+    def resolve_server_script(self, path):
         path = path.replace('\\', '/')
+        if path.lower() in self.files:
+            return path
+        directory, slash, leaf = path.rpartition('/')
+        server_path = directory + '/(r)' + leaf
+        if slash and server_path.lower() in self.files:
+            return server_path
+        raise KeyError(path)
+
+    def tokens(self, path):
+        path = self.resolve_server_script(path)
         ancestors = {path.lower()}
         streams = [(path, self._compiled_tokens(path, included=False))]
         out = []
@@ -120,6 +130,7 @@ class NativePvf:
                 child = token[2].replace('\\', '/')
                 if not child.strip():
                     raise ValueError(f'Empty PVF script include path: {current}')
+                child = self.resolve_server_script(child)
                 identity = child.lower()
                 if identity in ancestors:
                     raise ValueError(f'Circular PVF script include: {child}')
@@ -138,9 +149,15 @@ def main():
     a=parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
     pvf=NativePvf(a.archive)
-    if a.path not in pvf.files:
+    path = a.path.replace('\\', '/')
+    if a.tokens:
+        try:
+            path = pvf.resolve_server_script(path)
+        except KeyError:
+            pass
+    if path.lower() not in pvf.files:
         print(json.dumps([p for p in pvf.files if a.path.lower() in p],ensure_ascii=False));return
-    data=pvf.read(a.path)
+    data=pvf.read(path)
     if a.out:Path(a.out).write_bytes(data)
     if a.tokens:print(json.dumps(pvf.tokens(a.path),ensure_ascii=False,indent=2))
     else:print(json.dumps({'guid':pvf.guid,'version':pvf.version,'files':len(pvf.files),'path':a.path,'bytes':len(data),'head_hex':data[:100].hex(),'head_text':data[:400].decode('utf-8',errors='replace')},ensure_ascii=False))

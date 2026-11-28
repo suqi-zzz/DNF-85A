@@ -69,4 +69,20 @@ internal sealed class NativePvpArenaMaps
             mode = mode switch { 1 => 4, 2 => 5, _ => mode };
         return (index, mode);
     }
+
+    internal (bool Deathmatch,bool Individual) Properties(ushort requested)
+    {
+        var map=_maps.Find(m=>m.Index==requested);
+        return (map.Deathmatch,map.AllowsIndividual);
+    }
+
+    internal (byte Map, byte BattleMode)? ManualMap(ushort requested, byte mode)
+    {
+        if (requested == 0 || requested > _mapCount)
+        {
+            var selected = Draw(0, Random.Shared);
+            return selected == null ? null : (selected.Value.Map, mode == 2 ? selected.Value.BattleMode : mode);
+        }
+        return (checked((byte)requested), mode == 2 && _maps.Any(m => m.Index == requested && m.Deathmatch) ? (byte)5 : mode);
+    }
 }

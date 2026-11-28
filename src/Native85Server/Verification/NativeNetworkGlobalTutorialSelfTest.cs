@@ -47,7 +47,7 @@ internal static class NativeNetworkGlobalTutorialSelfTest
                     Check(scene.Monsters.TryGetValue(mapId, out var rows), $"job {job}: actual map {mapId} belongs to its native scene");
                     int count = room.Body[16];
                     Check(count == rows!.Length, $"job {job}: START_MAP contains the actual PVF monster rows");
-                    await Finish(client);
+                    await Finish(client, step == 0);
                     var enemies = new List<(ushort Uid, TutorialMonster Monster)>();
                     for (int index = 0; index < count; index++)
                     {
@@ -205,17 +205,21 @@ internal static class NativeNetworkGlobalTutorialSelfTest
         using var select = new PacketWriter(); select.U16(checked((ushort)dungeon)); select.Byte(0); select.Byte(0); select.Byte(0);
         await client.Send(16, select.ToArray());
     }
-    private static async Task Finish(NativeNetworkRecoverySelfTest.Client client)
+    private static async Task Finish(NativeNetworkRecoverySelfTest.Client client, bool firstRoom)
     {
+        int before = client.Seen.Count;
         await client.Send(37, Tail([0, 0, 0, 0, 0, 0, 0, 0], 7));
-        Check((await client.ReadUntil(1, 37)).Body[0] == 1, "actual GlobalTutorial room loading is acknowledged");
         await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
+        Check(client.Seen.Skip(before).Count(p => p.Class == 1 && p.Id == 37 && p.Body[0] == 1) == (firstRoom ? 1 : 0),
+            "GlobalTutorial acknowledges the start hook once and publishes each room load");
     }
-    internal static byte[] DieMonster(ushort uid)
+    internal static byte[] DieMonster(ushort uid, bool passiveObject = false, bool suppressDrops = false)
     {
         using var fields = new PacketWriter();
         fields.U16(uid); fields.U16(1); fields.Zeros(8); fields.U32(1); fields.U32(1); fields.Byte(0);
-        fields.U16(455); fields.U16(237); fields.Zeros(4); fields.U16(0); fields.Byte(0); fields.Zeros(8); fields.Zeros(14);
+        fields.U16(455); fields.U16(237); fields.Byte(suppressDrops ? (byte)1 : (byte)0); fields.Byte(0);
+        fields.Byte(passiveObject ? (byte)1 : (byte)0);
+        fields.Byte(0); fields.U16(0); fields.Byte(0); fields.Zeros(8); fields.Zeros(14);
         return Tail(fields.ToArray(), 5);
     }
     internal static byte[] Move(int x, int y)
@@ -271,7 +275,8 @@ internal static class NativeNetworkGlobalTutorialSelfTest
         }
         for (int tree = 0; tree < 2; tree++)
         {
-            Check(U16() == state.Sp, $"job {job}, tree {tree}: restore the owned SP balance");
+            var saved = state.GetSkillTree(tree);
+            Check(U16() == saved.Sp, $"job {job}, tree {tree}: restore the owned SP balance");
             int count = U8();
             var restored = new List<WorldSkill>();
             for (int index = 0; index < count; index++)
@@ -282,11 +287,11 @@ internal static class NativeNetworkGlobalTutorialSelfTest
                 Check(command == expected.Length, "restored command length matches the skill");
                 foreach (byte key in expected) Check(U8() == (key == 7 ? 8 : key), "restored command key");
             }
-            Check(restored.OrderBy(skill => skill.Slot).SequenceEqual(state.Skills.OrderBy(skill => skill.Slot))
-                && restored.Any(skill => skill.Slot is >= 198 and <= 203),
+            Check(restored.OrderBy(skill => skill.Slot).SequenceEqual(saved.Skills.OrderBy(skill => skill.Slot))
+                && (tree != 0 || restored.Any(skill => skill.Slot is >= 198 and <= 203)),
                 $"job {job}, tree {tree}: exact persisted IDs, levels and customized slots replace preview skills");
         }
-        Check(U16() == state.Sfp && U16() == state.Sfp,
+        Check(U16() == state.GetSkillTree(0).Sfp && U16() == state.GetSkillTree(1).Sfp,
             $"job {job}: both native special-skill point fields restore from the real character");
         Check(bytes.Length - cursor is >= 4 and < 20, "restored skill payload ends before only its hash and cipher tail");
     }

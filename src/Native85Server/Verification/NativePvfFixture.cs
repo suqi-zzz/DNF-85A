@@ -239,6 +239,11 @@ internal static class NativePvfFixture
         {
             replacements[path] = ChangeAfter(source, path, tag, 1, unchecked((uint)value), bytes); return;
         }
+        replacements[path] = AppendIntegerSection(bytes, EnsureString(source, replacements, tag), value);
+    }
+
+    internal static uint EnsureString(NativePvfArchive source, Dictionary<string, byte[]> replacements, string tag)
+    {
         // A setting absent from this archive can also be absent from its
         // string table. Extend that real table without renumbering any old
         // token, rather than replacing an unrelated existing tag.
@@ -266,13 +271,7 @@ internal static class NativePvfFixture
             strings.AsSpan(oldHeader, logicalEnd - oldHeader).CopyTo(expanded.AsSpan(oldHeader + 4));
             text.CopyTo(expanded, logicalEnd + 4); replacements["stringtable.bin"] = expanded;
         }
-        byte[] record = new byte[10]; record[0] = 5; record[5] = 2;
-        BinaryPrimitives.WriteUInt32LittleEndian(record.AsSpan(1), index);
-        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(6), value);
-        var lastToken = source.Tokens(path).Last(token => string.Equals(token.SourcePath, path, StringComparison.OrdinalIgnoreCase));
-        bool eof = bytes.Length == lastToken.SourceOffset + 6 && bytes[^1] == 0;
-        replacements[path] = eof ? bytes.Take(bytes.Length - 1).Concat(record).Append((byte)0).ToArray()
-            : bytes.Concat(record).ToArray();
+        return index;
     }
 
     internal static byte[] PrependIntegerList(NativePvfArchive source, string path, string tag, int[] values, byte[]? original = null)

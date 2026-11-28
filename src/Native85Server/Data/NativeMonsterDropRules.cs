@@ -147,20 +147,16 @@ internal sealed class NativeMonsterDropRules
             rarity[1..], ItemReferenceRanges(Integers(sections, "[item drop ref table]", 600, resource), resource));
     }
 
-    private static int ReadServerDropCap(NativePvfArchive archive)
+    internal static int ReadServerDropCap(NativePvfArchive archive)
     {
         var tokens = archive.Tokens("etc/serverparameter.etc");
-        var matches = tokens.Select((token, at) => (token, at))
-            .Where(pair => pair.token.Type == 5 && pair.token.Text == "[max monster drop per map]")
-            .Select(pair => pair.at).ToArray();
-        if (matches.Length == 0) return 0; // ServerParameterScript::clear native default.
-        if (matches.Length != 1 || matches[0] + 1 >= tokens.Count)
-            throw new InvalidDataException("PVF [max monster drop per map] is duplicated or malformed.");
-        var token = tokens[matches[0] + 1];
-        int cap = token.Type == 2 ? token.Integer
-            : token.Type is 3 or 4 && float.IsFinite(token.Float) && token.Float is >= int.MinValue and <= int.MaxValue
-                ? (int)token.Float : throw new InvalidDataException("PVF [max monster drop per map] is not native ScanInt input.");
-        if (cap < 0) throw new InvalidDataException("PVF [max monster drop per map] cannot be negative.");
+        int cap = 0;
+        for (int at = 0; at < tokens.Count; at++)
+        {
+            if (tokens[at] is not { Type: 5, Text: "[max monster drop per map]" }) continue;
+            if (++at >= tokens.Count) throw new InvalidDataException("PVF [max monster drop per map] is truncated.");
+            cap = tokens[at].ScanInt("[max monster drop per map]");
+        }
         return cap;
     }
 
@@ -168,16 +164,20 @@ internal sealed class NativeMonsterDropRules
     {
         const string resource = "etc/serverparameter.etc";
         var tokens = archive.Tokens(resource);
-        int tag = NativePvfSections.FindUnique(tokens, resource, "[drop routin by party]", required: false);
-        if (tag < 0) return [0, 0, 0, 0]; // ServerParameterScript::clear.
-        byte[] result = new byte[4]; int count = 0;
-        for (int at = tag + 1; at < tokens.Count && tokens[at].Type != 5; at++)
+        byte[] result = new byte[4];
+        for (int at = 0; at < tokens.Count; at++)
         {
-            if (count >= result.Length || tokens[at].Type != 2 || tokens[at].Integer is < 0 or > byte.MaxValue)
-                throw new InvalidDataException("原生 [drop routin by party] 必须是四个无符号字节。");
-            result[count++] = checked((byte)tokens[at].Integer);
+            if (tokens[at] is not { Type: 5, Text: "[drop routin by party]" }) continue;
+            for (int index = 0; index < result.Length; index++)
+            {
+                if (at + 1 >= tokens.Count || tokens[at + 1].Type is not (2 or 3 or 4))
+                {
+                    result[index] = 0; // ScanInt writes zero before the importer breaks.
+                    break;
+                }
+                result[index] = unchecked((byte)tokens[++at].ScanInt(resource));
+            }
         }
-        if (count != result.Length) throw new InvalidDataException("原生 [drop routin by party] 缺少队伍人数行。");
         return result;
     }
 
@@ -228,30 +228,33 @@ internal sealed class NativeMonsterDropRules
             if (token.Text != "[world drop]")
                 throw new InvalidDataException($"WorldDrop PVF 存在未知标签：{resource} {token.Text}");
             sectionFound = true;
-            while (at < tokens.Count && tokens[at].Type == 2)
+            while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
             {
-                int index = tokens[at++].Integer;
-                if (at >= tokens.Count || tokens[at++].Type != 2)
+                int index = tokens[at++].ScanInt(resource);
+                if (at >= tokens.Count)
                     throw new InvalidDataException($"WorldDrop 记录头截断：{resource}");
-                int declaredRate = tokens[at - 1].Integer, totalWeight = 0;
+                int declaredRate = tokens[at++].ScanInt(resource), totalWeight = 0;
                 var items = new List<NativeWorldDropItem>();
                 bool terminated = false;
-                while (at < tokens.Count && tokens[at].Type == 2)
+                while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
                 {
-                    int itemId = tokens[at++].Integer;
+                    int itemId = tokens[at++].ScanInt(resource);
                     if (itemId == -1) { terminated = true; break; }
-                    if (itemId < 0 || items.Count >= 256 || at >= tokens.Count || tokens[at].Type != 2)
+                    if (itemId < 0 || items.Count >= 256 || at >= tokens.Count)
                         throw new InvalidDataException($"WorldDrop 物品行无效：{resource} index={index}");
-                    int weight = tokens[at++].Integer;
+                    int weight = tokens[at++].ScanInt(resource);
                     if (weight < 0) throw new InvalidDataException($"WorldDrop 权重为负数：{resource} index={index}");
                     if (weight > int.MaxValue - totalWeight)
                         throw new InvalidDataException($"WorldDrop 权重总和超出范围：{resource} index={index}");
                     totalWeight += weight;
                     items.Add(new(itemId, weight));
                 }
-                if (!terminated || index is < 0 or > 200 || !result.TryAdd(index,
-                    new NativeWorldDropEntry(declaredRate, totalWeight, items.ToArray())))
-                    throw new InvalidDataException($"WorldDrop 索引重复、越界或终止符缺失：{resource} index={index}");
+                if (!terminated || index is < 0 or > 200)
+                    throw new InvalidDataException($"WorldDrop 索引越界或终止符缺失：{resource} index={index}");
+                // ImportWorldDrop resets the weight for this row and appends its chunks.
+                if (result.TryGetValue(index, out var previous))
+                    items.InsertRange(0, previous.Items);
+                result[index] = new(declaredRate, totalWeight, items.ToArray());
             }
         }
         if (!sectionFound) throw new InvalidDataException($"PVF 缺少 WorldDrop 区段：{resource}");

@@ -5,21 +5,38 @@ namespace Native85Server.Data;
 internal sealed record NativeCeraGoods(uint GoodsNo, int Group, int ItemId, int Count,
     int Gold, int WinPoint, int Cera, int Mileage, int Expiry, byte Sticker, int Featured,
     string Source, bool GiftDisallowed = false, bool PointDisallowed = false,
-    bool CartDisallowed = false, bool GiftOnly = false, bool StackBuy = true);
+    bool CartDisallowed = false, bool GiftOnly = false, bool StackBuy = true, int MileageSubgroup = 0)
+{
+    // CCeraShop::IsSpecialItem maps item 821 to the skill-style response.
+    internal bool UnlocksSkillStyle => ItemId == 821 && Group is 2 or 7 or 9;
+}
+internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days, bool Restricted, int FixedExpiry, bool LocalRealm);
 internal sealed record NativeCeraBuyLimit(bool AccountScope, uint GoodsNo, int Limit, int IntervalDays,
     DateTime Begin, DateTime End);
 internal sealed record NativeCeraBonusRow(int ItemId, ushort Count, int CumulativeRate);
 internal sealed record NativeCeraBonusRange(int Minimum, int Maximum, NativeCeraBonusRow[] Rows);
+internal sealed record NativeCeraCountReward(byte Threshold, int ItemId, ushort Value);
 
 /// <summary>Archive-owned native cash goods. No A21 price tables or manufactured prices.</summary>
 internal sealed class NativeCeraCatalog
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeCeraCatalog> Catalogs = new();
     internal IReadOnlyDictionary<uint, NativeCeraGoods> Goods { get; }
+    internal IReadOnlyDictionary<int,int> RestrictCodes { get; private init; } = new Dictionary<int,int>();
+    internal IReadOnlySet<int> RestrictedItems { get; private init; } = new HashSet<int>();
     private IReadOnlyList<NativeCeraBonusRange> BonusRanges { get; }
     internal IReadOnlyDictionary<uint, NativeCeraBuyLimit> BuyLimits { get; private init; } =
         new Dictionary<uint, NativeCeraBuyLimit>();
     internal IReadOnlySet<int> PremiumItems { get; private init; } = new HashSet<int>();
+    internal IReadOnlyDictionary<int, NativePremiumProduct> Contracts { get; private init; } = new Dictionary<int, NativePremiumProduct>();
+    internal const string AvatarRoulettePath = "etc/avatar_roulette_jar.etc";
+    internal int AvatarCoinItem { get; private init; }
+    private NativeCeraMileage? Mileage { get; init; }
+    internal const string PurchaseRewardsPath = "cashshop/purcahsebonusitem.shp";
+    internal IReadOnlyDictionary<uint, NativeCeraCountReward[]> PurchaseRewards { get; private init; } =
+        new Dictionary<uint, NativeCeraCountReward[]>();
+    internal int EarnedMileage(NativeCeraGoods goods) => goods.Group == 11 ? 0
+        : (Mileage ?? throw new InvalidOperationException("商城里程表尚未加载。")).Earned(goods.GoodsNo, goods.Cera);
     private NativeCeraCatalog(IReadOnlyDictionary<uint, NativeCeraGoods> goods,
         IReadOnlyList<NativeCeraBonusRange> bonusRanges)
     { Goods = goods; BonusRanges = bonusRanges; }
@@ -42,40 +59,115 @@ internal sealed class NativeCeraCatalog
     {
         var parsed = Parse(new[] { "etc/newcashshop.etc", "cashshop/sudden_shop_1.shp", "cashshop/sudden_shop_2.shp", "cashshop/sudden_shop_3.shp" }
             .Select(path => (path, value.Tokens(path))));
+        var contracts = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc"));
         return new(parsed.Goods, parsed.BonusRanges)
         { BuyLimits = ParseLimits(value.Tokens("etc/newcashshop_restrict.etc")),
-          PremiumItems = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc")) };
+          RestrictCodes = parsed.RestrictCodes, RestrictedItems = parsed.RestrictedItems, AvatarCoinItem = ReadAvatarCoinItem(value.Tokens(AvatarRoulettePath)),
+          Mileage = new NativeCeraMileage(value.Read(NativeCeraMileage.Resource)),
+          PurchaseRewards = ReadPurchaseRewards(value.Tokens(PurchaseRewardsPath)),
+          Contracts = contracts, PremiumItems = contracts.Keys.ToHashSet() };
     });
 
-    private static IReadOnlySet<int> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens)
+    private static int ReadAvatarCoinItem(IReadOnlyList<ScriptToken> tokens)
+    {
+        int item = 0;
+        for (int at = 0; at < tokens.Count; at++)
+            if (tokens[at] is { Type: 5, Text: "[avatar coin info]" })
+            {
+                if (++at >= tokens.Count) throw new InvalidDataException($"时装币配置截断：{AvatarRoulettePath}");
+                item = tokens[at].ScanInt(AvatarRoulettePath);
+            }
+        return item;
+    }
+
+    private static Dictionary<uint, NativeCeraCountReward[]> ReadPurchaseRewards(IReadOnlyList<ScriptToken> tokens)
+    {
+        var result = new Dictionary<uint, NativeCeraCountReward[]>();
+        int at = 0;
+        int Number()
+        {
+            if (at >= tokens.Count) throw new InvalidDataException($"{PurchaseRewardsPath} 的奖励记录截断。");
+            return tokens[at++].ScanInt(PurchaseRewardsPath);
+        }
+        while (at < tokens.Count)
+        {
+            if (tokens[at++] is not { Type: 5, Text: "[bonus]" }) continue;
+            uint goodsNo = unchecked((uint)Number());
+            var rows = new List<NativeCeraCountReward>();
+            var thresholds = new HashSet<byte>();
+            while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
+            {
+                byte threshold = unchecked((byte)Number());
+                if (!thresholds.Add(threshold))
+                    throw new InvalidDataException($"{PurchaseRewardsPath} 商品 {goodsNo} 的次数 {threshold} 重复。");
+                rows.Add(new(threshold, Number(), unchecked((ushort)Number())));
+            }
+            if (!result.TryAdd(goodsNo, rows.ToArray()))
+                throw new InvalidDataException($"{PurchaseRewardsPath} 商品 {goodsNo} 重复。");
+        }
+        return result;
+    }
+
+    private sealed class PremiumSection
+    {
+        internal int Target, Days, Expiry;
+        internal bool Local;
+        internal readonly List<(int Item, byte Days, bool Restricted)> Items = [];
+    }
+
+    private static Dictionary<int, NativePremiumProduct> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens)
     {
         const string path = "etc/premiumlist_new.etc";
-        var targets = new Dictionary<int, int>();
-        var items = new Dictionary<int, List<int>>();
-        int type = 0;
-        for (int at = 0; at < tokens.Count; at++)
+        var sections = new Dictionary<int, PremiumSection>();
+        int at = 0;
+        var section = sections[0] = new();
+        int Number() => at < tokens.Count ? tokens[at++].ScanInt(path) : throw new InvalidDataException(path);
+        while (at < tokens.Count)
         {
-            if (tokens[at] is not { Type: 5, Text: "[type]" or "[target item]" or "[item]" }) continue;
-            string tag = tokens[at].Text!;
-            if (++at == tokens.Count) throw new InvalidDataException($"{path} 缺少 {tag} 数值。");
-            int number = tokens[at].ScanInt(path);
-            switch (tag)
+            var tag = tokens[at++];
+            if (tag.Type != 5) continue;
+            switch (tag.Text)
             {
-                case "[type]": type = number; break;
-                case "[target item]": targets[type] = number; break;
+                case "[type]":
+                    int type = Number();
+                    if (!sections.TryGetValue(type, out section!)) section = sections[type] = new();
+                    break;
+                case "[target item]": section.Target = Number(); break;
+                case "[term]": section.Days = Number(); break;
+                case "[expire time]": section.Expiry = Number(); break;
+                case "[apply target server]":
+                    section.Local = at < tokens.Count ? tokens[at++].Text switch {
+                        "self" => true, "all" => false, _ => throw new InvalidDataException(path)
+                    } : throw new InvalidDataException(path);
+                    break;
                 case "[item]":
-                    if (!items.TryGetValue(type, out var entries)) items[type] = entries = [];
-                    entries.Add(number);
-                    while (++at < tokens.Count && tokens[at] is not { Type: 5, Text: "[/item]" }) { }
+                    int item = Number();
+                    byte days = 0, restriction = 0;
+                    while (at < tokens.Count && tokens[at] is not { Type: 5, Text: "[/item]" })
+                    {
+                        var field = tokens[at++];
+                        if (field is not { Type: 5, Text: "[term]" or "[restrict]" }) continue;
+                        while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
+                        {
+                            byte value = unchecked((byte)Number());
+                            if (field.Text == "[term]") days = value;
+                            else restriction = value;
+                        }
+                    }
                     if (at == tokens.Count) throw new InvalidDataException($"{path} 缺少 [/item]。");
+                    at++;
+                    section.Items.Add((item, days, restriction != 0));
                     break;
             }
         }
-        // CUserPremium::load registers the target only when this type has no explicit item rows.
-        var result = new HashSet<int>();
-        foreach (int id in items.Values.SelectMany(entries => entries)
-            .Concat(targets.Where(pair => !items.ContainsKey(pair.Key)).Select(pair => pair.Value)))
-            if (id != 0 && !result.Add(id)) throw new InvalidDataException($"{path} 重复注册会员物品 {id}。");
+        var result = new Dictionary<int, NativePremiumProduct>();
+        foreach (var (type, row) in sections)
+        {
+            if (row.Items.Count == 0) row.Items.Add((row.Target, unchecked((byte)row.Days), false));
+            foreach (var (item, days, restrict) in row.Items)
+                if (item != 0 && !result.TryAdd(item, new(type, row.Target, days, restrict, row.Expiry, row.Local)))
+                    throw new InvalidDataException($"{path} 重复注册会员物品 {item}。");
+        }
         return result;
     }
 
@@ -85,6 +177,7 @@ internal sealed class NativeCeraCatalog
     {
         var all = new Dictionary<uint, NativeCeraGoods>();
         var giftOnly = new HashSet<uint>();
+        var restrictCodes = new Dictionary<int,int>();
         var bonusRanges = new List<NativeCeraBonusRange>();
         foreach (var (path, tokens) in files)
         {
@@ -135,6 +228,7 @@ internal sealed class NativeCeraCatalog
                     while (at < end)
                     {
                         int goods = Int(), item = 0, count = 1, gold = 0, wp = 0, cera = 0, mileage = 0, expiry = 0, sticker = 0, featured = 0;
+                        int mileageSubgroup = 0;
                         if (avatar)
                         {
                             item = Int(); expiry = Int(); sticker = Int(); featured = Int(); _ = Int();
@@ -143,14 +237,14 @@ internal sealed class NativeCeraCatalog
                         else if (package)
                         { item = Int(); gold = Int(); wp = Int(); cera = Int(); Text(); sticker = Int(); featured = Int(); expiry = Int(); _ = Int(); }
                         else if (group == 11)
-                        { _ = Int(); item = Int(); count = Int(); mileage = Int(); Text(); sticker = Int(); }
+                        { mileageSubgroup = unchecked((sbyte)Int()); item = Int(); count = Int(); mileage = Int(); Text(); sticker = Int(); }
                         else
                         { item = Int(); count = Int(); gold = Int(); wp = Int(); cera = Int(); Text(); sticker = Int(); featured = Int(); }
                         if (goods < 0) continue; // native sentinel products are not real purchasable IDs
                         if (goods == 0 || item <= 0 || count is < 1 or > ushort.MaxValue || gold < 0 || wp < 0 || cera < 0 || mileage < 0 || sticker is < 0 or > 255)
                             throw new InvalidDataException($"Invalid CERA goods {goods} in {path}.");
                         var product = new NativeCeraGoods((uint)goods, group, item, count, gold, wp, cera, mileage,
-                            expiry, (byte)sticker, featured, path);
+                            expiry, (byte)sticker, featured, path, MileageSubgroup: mileageSubgroup);
                         if (tag is "[avagacha coupon]" or "[cargo upgrade kit]" or "[cho service]" or "[creature coupon]") services.Add(product);
                         else rows.Add(product);
                     }
@@ -186,12 +280,15 @@ internal sealed class NativeCeraCatalog
             }
             groups[2].AddRange(services);
             foreach (var row in groups.SelectMany(rows => rows))
+            {
+                if (row.Featured != 0) restrictCodes.TryAdd(row.ItemId, row.Featured);
                 all[row.GoodsNo] = row.Featured == 0 ? row : row with { GiftDisallowed = true };
+            }
         }
         foreach (uint number in giftOnly)
             if (all.TryGetValue(number, out var row)) all[number] = row with { GiftOnly = true };
         if (all.Count == 0) throw new InvalidDataException("Native CERA goods catalog is empty.");
-        return new(all, bonusRanges.AsReadOnly());
+        return new(all, bonusRanges.AsReadOnly()) { RestrictedItems = restrictCodes.Keys.ToHashSet(), RestrictCodes = restrictCodes };
     }
 
     private static void ReadBonusRanges(IReadOnlyList<ScriptToken> tokens, int at, int end, string path,

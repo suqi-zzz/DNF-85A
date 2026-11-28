@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 namespace Native85Server.Data;
 
 internal sealed record NativeTownRequirement(int MinimumLevel, int[] CompletedQuests);
-internal sealed record NativeTownArea(int Id, string MapResource, string Type, int[] Arguments);
+internal sealed record NativeTownArea(int Id, string MapResource, string Type, int[] Arguments, bool PrivateStoreEnabled = true);
 internal sealed record NativeTownDefinition(int Id, string Resource, IReadOnlyDictionary<int, NativeTownArea> Areas,
     NativeTownRequirement Permission, IReadOnlyDictionary<int, NativeTownRequirement> JobPermissions)
 {
@@ -15,6 +15,12 @@ internal sealed record NativeTownDefinition(int Id, string Resource, IReadOnlyDi
         var rule = JobPermissions.GetValueOrDefault(character.Character.Job) ?? Permission;
         if (character.Character.Level < rule.MinimumLevel) return 8;
         return rule.CompletedQuests.All(id => character.State.ClearedQuests[id] == 1) ? (byte)0 : (byte)7;
+    }
+
+    internal byte CheckMove(LoadedCharacter character, bool pvpChannel)
+    {
+        if (pvpChannel || Id <= 10 && (0x580 & (1 << Id)) != 0) return 0;
+        return CheckEntry(character);
     }
 }
 
@@ -94,7 +100,8 @@ internal sealed class NativeTownCatalog
                             throw new InvalidDataException($"城镇小地图矩形无效：{resource}");
                         kind = Text(ref at, 7);
                     }
-                    if (kind == "[use private store]") { _ = Int(ref at); kind = Text(ref at, 7); }
+                    bool privateStore = true;
+                    if (kind == "[use private store]") { privateStore = Int(ref at) != 0; kind = Text(ref at, 7); }
                     if (kind is not ("[normal]" or "[gate]" or "[fishing place]" or "[pub]" or "[dungeon gate]"
                         or "[safe zone against a]" or "[safe zone against b]"))
                         throw new InvalidDataException($"城镇区域类型未知：{resource} {kind}");
@@ -102,7 +109,7 @@ internal sealed class NativeTownCatalog
                     while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4) args.Add(Int(ref at));
                     if (areaId is < 0 or > 254 || Text(ref at, 5) != "[/area]")
                         throw new InvalidDataException($"城镇区域记录无效：{resource}");
-                    areas[areaId] = new(areaId, "map/" + map, kind, args.ToArray());
+                    areas[areaId] = new(areaId, "map/" + map, kind, args.ToArray(), privateStore);
                 }
                 else if (tag == "[permission]")
                 {

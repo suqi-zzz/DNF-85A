@@ -7,5 +7,5 @@ internal interface INativeDungeonRun
     Guid InstanceId { get; }
     TutorialScene Scene { get; }
     NativeDungeonClock Clock { get; }
-    bool ClearNotificationSent { get; }
+    bool CanReportResult { get; }
 }

@@ -27,13 +27,25 @@ internal static class Program
             Console.WriteLine("--selftest-town [原生PVF路径]：只验证城镇 NPC 商店、出售与装备修理事务。");
             Console.WriteLine("--selftest-town-skills [原生PVF路径]：只验证技能拖动和技能学习事务。");
             Console.WriteLine("--selftest-object-drops [原生PVF路径]：验证特殊被动对象掉落、PVF分配与START_MAP字段。");
+            Console.WriteLine("--selftest-disassembly [原生PVF路径]：验证装备分解。");
+            Console.WriteLine("--selftest-pet-equipment [原生PVF路径]：验证宠物穿戴与重登。");
+            Console.WriteLine("--selftest-craft [原生PVF路径]：验证图纸制作。");
+            Console.WriteLine("--selftest-player-trade [原生PVF路径]：验证玩家面对面交易。");
+            Console.WriteLine("--selftest-recruitment [原生PVF路径]：验证城镇队伍招募。");
+            Console.WriteLine("--selftest-party-dungeon [原生PVF路径]：验证多人进图、击杀、拾取和换房。");
+            Console.WriteLine("--selftest-world-chat [原生PVF路径]：验证区域、队伍聊天与密语。");
+            Console.WriteLine("--selftest-private-store [原生PVF路径]：验证人偶商店交易与返邮。");
+            Console.WriteLine("--selftest-guild [原生PVF路径]：验证建会、邀请与公会聊天。");
+            Console.WriteLine("--selftest-friends [原生PVF路径]：验证普通好友关系与在线名单。");
+            Console.WriteLine("--selftest-account-cargo [原生PVF路径]：验证账号仓库。");
+            Console.WriteLine("--selftest-cargo-transport [原生PVF路径]：验证装备跨界石的资格、事务、重放与跨角色取出。");
             Console.WriteLine("--selftest-inventory [原生PVF路径]：只验证隔离角色的库存/消耗品事务。");
             Console.WriteLine("--serve [原生PVF路径]：启动本地服务端。要指定周期限购的当地重置小时，请使用 --serve <原生PVF路径> --checkout-reset-hour <0..23>。");
             Console.WriteLine("--recover-tutorial-reward 原生PVF路径 账号ID 角色ID 标志：补发已确认漏发的原生教程奖励。");
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
         }
-        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-stamina" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
+        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-stamina" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-account-cargo" or "--selftest-cargo-transport" or "--selftest-friends" or "--selftest-party-routing" or "--selftest-player-drop" or "--selftest-party-seats" or "--selftest-recruitment" or "--selftest-quick-party" or "--selftest-tower-settlement" or "--selftest-death-tower" or "--selftest-member-relations" or "--selftest-dungeon-metadata" or "--selftest-map-apc" or "--selftest-despair-tower" or "--selftest-tower-apc" or "--selftest-acceleration" or "--selftest-mercenary" or "--selftest-quest-shop" or "--selftest-machine" or "--selftest-achievement" or "--selftest-growth-quest" or "--selftest-profession" or "--selftest-town-disguise" or "--selftest-clone-title" or "--selftest-title-book" or "--selftest-guild" or "--selftest-private-store" or "--selftest-party-teleport" or "--selftest-item-links" or "--selftest-world-chat" or "--selftest-party-revival" or "--selftest-party-dungeon" or "--selftest-player-trade" or "--selftest-craft" or "--selftest-creature-feed" or "--selftest-creature-name" or "--selftest-pet-equipment" or "--selftest-collection-box" or "--selftest-striker" or "--selftest-pet-compound" or "--selftest-disjoint-avatar" or "--selftest-emblem-compound" or "--selftest-avatar-emblems" or "--selftest-avatar-sockets" or "--selftest-avatar-mail" or "--selftest-avatar" or "--selftest-dungeon-mission" or "--selftest-extraction" or "--selftest-secret-shop" or "--selftest-marble-finish" or "--selftest-war-rooms" or "--selftest-war-finish" or "--selftest-war-points" or "--selftest-war-battle" or "--selftest-war-seats" or "--selftest-blood-battle" or "--selftest-blood-entry" or "--selftest-normal-hell-maps" or "--selftest-blood-settlement" or "--selftest-active-hell" or "--selftest-party-hell" or "--selftest-hell-picker" or "--selftest-party-spawns" or "--selftest-otherverse" or "--selftest-blood-route" or "--selftest-blood-waves" or "--selftest-tower-picker" or "--selftest-pvp-quest-actions" or "--selftest-town-quest-actions" or "--selftest-quest-dungeons" or "--selftest-marble-room" or "--selftest-selection-booster" or "--selftest-open-cera-package" or "--selftest-cera-package" or "--selftest-limited-avatar" or "--selftest-limited-shop" or "--selftest-dimension-rental" or "--selftest-crane" or "--selftest-vending" or "--selftest-sealed-drop" or "--selftest-kiri-cargo" or "--selftest-option-give" or "--selftest-tournament-wire" or "--selftest-escort-settlement" or "--selftest-escort-cargo" or "--selftest-escort-rooms" or "--selftest-entry-counts" or "--selftest-tournament-bracket" or "--selftest-chronicle-ticket" or "--selftest-pvp-buddies" or "--selftest-attendance-panel" or "--selftest-attendance" or "--selftest-avatar-compound" or "--selftest-creature-evolution" or "--selftest-premium-contract" or "--selftest-limit-cube" or "--selftest-lottery-pot" or "--selftest-growth-equipment" or "--selftest-expert-modifiers" or "--selftest-commission-enchant" or "--selftest-altar-gauge" or "--selftest-altar-clear" or "--selftest-altar-waves" or "--selftest-altar-room" or "--selftest-altar-entry" or "--selftest-altar-stages" or "--selftest-daily-schedule" or "--selftest-shusia" or "--selftest-booster" or "--selftest-pvp-room-settings" or "--selftest-effect-bonuses" or "--selftest-altar-reward" or "--selftest-altar-slots" or "--selftest-altar-upgrades" or "--selftest-fair-skill-reset" or "--selftest-skill-reset" or "--selftest-combo-skills" or "--selftest-global-effects" or "--selftest-quick-pvp" or "--selftest-manual-pvp" or "--selftest-option-reset" or "--selftest-card-bind" or "--selftest-guild-roles" or "--selftest-guild-departure" or "--selftest-guild-applications" or "--selftest-guild-growth" or "--selftest-guild-messages" or "--selftest-guild-info" or "--selftest-guild-books" or "--selftest-guild-attendance" or "--selftest-guild-community" or "--selftest-guild-roster" or "--selftest-capacity-ticket" or "--selftest-character-link" or "--selftest-npc-gift" or "--selftest-rename" or "--selftest-equipment-set" or "--selftest-item-dictionary" or "--selftest-bead" or "--selftest-disassembly" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
         {
             Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
             return 2;
@@ -174,6 +186,618 @@ internal static class Program
                     Path.Combine(workspace.Root, "equipment-upgrade"), templates);
                 workspace.Complete();
                 Console.WriteLine("NATIVE85_TOWN_SELFTEST：通过。");
+            }
+            if (args[0] is "--selftest-despair-tower" or "--selftest-tower-apc")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDespairTowerSelfTest.Run(archive, workspace.Root, namedFloor: args[0] == "--selftest-tower-apc");
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-death-tower" or "--selftest-tower-settlement")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDeathTowerWireSelfTest.Run(archive, workspace.Root, args[0] == "--selftest-tower-settlement");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-member-relations")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeMemberRelationsSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-dungeon-metadata")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-map-apc")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeMapAiCharacterSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-quick-party")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeRecruitmentSelfTest.Run(archive, workspace.Root, quickPartyTest: true);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-collection-box")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCollectionBoxSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-striker")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeStrikerSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-pet-compound")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCreatureCompoundSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-disjoint-avatar")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarEmblemSelfTest.Disassemble(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-emblem-compound")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarEmblemSelfTest.Combine(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-avatar-emblems")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarEmblemSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-avatar-sockets")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarSocketSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-avatar" or "--selftest-avatar-mail")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarSelfTest.Run(archive, workspace.Root, args[0] == "--selftest-avatar-mail");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-dungeon-mission")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDungeonMissionSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-extraction")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeExtractionSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-secret-shop")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeSecretShopSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-war-rooms" or "--selftest-war-seats" or "--selftest-war-battle" or "--selftest-war-points" or "--selftest-war-finish")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeWarRoomSelfTest.Run(archive, workspace.Root, args[0] != "--selftest-war-rooms", args[0] is "--selftest-war-battle" or "--selftest-war-points" or "--selftest-war-finish",args[0] == "--selftest-war-points",args[0] == "--selftest-war-finish");
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-normal-hell-maps" or "--selftest-blood-entry" or "--selftest-blood-battle" or "--selftest-active-hell")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeOrdinaryHellMapSelfTest.Run(archive, workspace.Root,args[0] is "--selftest-blood-entry" or "--selftest-blood-battle",args[0] == "--selftest-blood-battle",args[0] == "--selftest-active-hell");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-party-hell")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.PartyHell(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-hell-picker")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.HellQuestPicker(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-party-spawns")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.PartySpawns(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-otherverse")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.Dimensions(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-blood-route" or "--selftest-blood-settlement")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.BloodRooms(archive,workspace.Root,args[0] == "--selftest-blood-settlement");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-blood-waves")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.BloodWaves(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-tower-picker")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDungeonMetadataSelfTest.TowerPicker(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-town-quest-actions" or "--selftest-pvp-quest-actions")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeQuestDungeonSelfTest.TownActions(archive,workspace.Root,args[0] == "--selftest-pvp-quest-actions");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-quest-dungeons")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeQuestDungeonSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-marble-room" or "--selftest-marble-finish")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeMarbleSelfTest.Run(archive,workspace.Root,args[0]=="--selftest-marble-finish");
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-open-cera-package" or "--selftest-selection-booster")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeLimitedShopSelfTest.OpenBox(archive,workspace.Root,args[0] == "--selftest-selection-booster");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-cera-package")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeLimitedShopSelfTest.Packages(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-limited-avatar")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeLimitedShopSelfTest.Avatars(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-limited-shop")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeLimitedShopSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-dimension-rental")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeRentalSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-crane")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeVendingSelfTest.Crane(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-vending")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeVendingSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-sealed-drop")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeMonsterGroundPickupSelfTest.SealedDrop(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-kiri-cargo")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDailyScheduleSelfTest.KiriCargo(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-option-give")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeOptionResetSelfTest.FirstRoll(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-tournament-wire")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeTournamentSelfTest.Wire(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-escort-cargo" or "--selftest-escort-settlement")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeTournamentSelfTest.EscortCargo(archive,workspace.Root,args[0]=="--selftest-escort-settlement");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-escort-rooms")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeTournamentSelfTest.EscortRooms(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-entry-counts")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeTournamentSelfTest.EntryCounts(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-tournament-bracket")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeTournamentSelfTest.Brackets(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-chronicle-ticket")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeGrowthEquipmentSelfTest.Ticket(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-pvp-buddies")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeManualPvpSelfTest.Buddies(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-attendance-panel")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDailyScheduleSelfTest.AttendancePanel(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-attendance")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeDailyScheduleSelfTest.Attendance(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-avatar-compound")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAvatarSelfTest.Compound(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-creature-evolution")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeCreatureNameSelfTest.VerifyEvolution(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-premium-contract")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeCeraSelfTest.VerifyContracts(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-limit-cube")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeLimitCubeSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-lottery-pot")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeLotteryPotSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-growth-equipment")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeGrowthEquipmentSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-commission-enchant" or "--selftest-expert-modifiers")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCommissionEnchantSelfTest.Run(archive, workspace.Root, args[0] == "--selftest-expert-modifiers");
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-altar-gauge" or "--selftest-altar-clear" or "--selftest-altar-waves" or "--selftest-altar-room" or "--selftest-altar-entry")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAltarEntrySelfTest.Run(archive, workspace.Root, args[0] == "--selftest-altar-room", args[0] == "--selftest-altar-waves", args[0] == "--selftest-altar-clear", args[0] == "--selftest-altar-gauge");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-altar-stages")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeAltarStageSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-daily-schedule")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDailyScheduleSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-shusia")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeShusiaSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-booster")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeBoosterSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-pvp-room-settings")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeManualPvpSelfTest.ChangeSettings(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-effect-bonuses")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                Verification.NativeVendingSelfTest.EffectBonuses(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-altar-reward")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAltarEntrySelfTest.Reward(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-altar-slots")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAltarEntrySelfTest.Slots(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-altar-upgrades")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAltarEntrySelfTest.Upgrades(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-fair-skill-reset")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeComboSkillSelfTest.Fair(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-skill-reset")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeComboSkillSelfTest.Reset(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-combo-skills")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeComboSkillSelfTest.Run(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-global-effects")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeVendingSelfTest.GlobalEffects(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-quick-pvp")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeManualPvpSelfTest.QuickRooms(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-manual-pvp")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeManualPvpSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-option-reset")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeOptionResetSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-card-bind")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCardBindSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-guild-roles" or "--selftest-guild-departure" or "--selftest-guild-applications" or "--selftest-guild-growth" or "--selftest-guild-messages" or "--selftest-guild-info" or "--selftest-guild-books" or "--selftest-guild-attendance" or "--selftest-guild-community" or "--selftest-guild-roster")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeGuildCommunitySelfTest.Run(archive, workspace.Root, args[0] == "--selftest-guild-roster", args[0] == "--selftest-guild-growth", args[0] == "--selftest-guild-applications", args[0] == "--selftest-guild-departure", args[0] == "--selftest-guild-roles", args[0] == "--selftest-guild-attendance", args[0] == "--selftest-guild-books", args[0] == "--selftest-guild-info", args[0] == "--selftest-guild-messages");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-capacity-ticket")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCapacityTicketSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-character-link")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCharacterLinkSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-npc-gift")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeNpcGiftSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-rename")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCharacterRenameSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-equipment-set")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeEquipmentSetSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-item-dictionary")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeItemDictionarySelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-bead")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeBeadSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-disassembly")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDisassemblySelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-creature-name" or "--selftest-creature-feed")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCreatureNameSelfTest.Run(archive, workspace.Root, args[0] == "--selftest-creature-feed");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-pet-equipment")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativePetEquipmentSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-craft")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCraftSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-player-trade")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativePlayerTradeSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-acceleration")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAccelerationSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-mercenary")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeMercenarySelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-quest-shop")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeQuestShopSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-machine")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeMachineSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-achievement")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAchievementSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-growth-quest")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeGrowthQuestSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-profession")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeProfessionSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-town-disguise")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeTitleBookSelfTest.Disguise(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-clone-title")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeTitleBookSelfTest.Clone(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-title-book")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeTitleBookSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-guild")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeGuildSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-private-store")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativePrivateStoreSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] is "--selftest-party-routing" or "--selftest-player-drop" or "--selftest-party-seats" or "--selftest-recruitment" or "--selftest-party-revival" or "--selftest-party-dungeon" or "--selftest-party-teleport" or "--selftest-item-links" or "--selftest-world-chat")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeRecruitmentSelfTest.Run(archive, workspace.Root, args[0] == "--selftest-party-dungeon", args[0] == "--selftest-world-chat", seatTest: args[0] == "--selftest-party-seats", playerDropTest: args[0] == "--selftest-player-drop", routingTest: args[0] == "--selftest-party-routing", linkTest: args[0] == "--selftest-item-links", teleportTest: args[0] == "--selftest-party-teleport", revivalTest: args[0] == "--selftest-party-revival");
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-friends")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeFriendsSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-account-cargo")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeAccountCargoSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-cargo-transport")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeCargoTransportSelfTest.Run(archive, workspace.Root);
+                workspace.Complete();
             }
             if (args[0] == "--selftest-services")
             {
@@ -647,7 +1271,7 @@ internal static class Program
         var boundarySelect = LobbyPackets.SelectResult(boundaryTutorial, account.CreatedUtc, worldUid, 0);
         Require(boundarySelect.Length == 171 && boundarySelect[164] == 1 && boundarySelect[165] == 127,
             "CMD4 教程列表遵守原生全局 ID 127 上限，不发送保留存储中的 ID 128");
-        Require(LobbyPackets.AvatarCoinResult().SequenceEqual(new byte[] { 1, 0, 0, 0, 0 }),
+        Require(LobbyPackets.AvatarCoinResult(0x12345678).SequenceEqual(new byte[] { 1, 0x78, 0x56, 0x34, 0x12 }),
             "选角完成后按原生顺序发送 AvatarCoin 同步命令");
         byte[] minimum = WorldPackets.Minimum(loadedWorld, worldUid, worldChannel, account);
         // Independent field offsets from sub_736A10 and its child readers.
@@ -895,10 +1519,10 @@ internal static class Program
             (byte)(NativeGameOptionPackets.CharacterBaseVisible | NativeGameOptionPackets.GrowAvatarVisibleFlag));
         Require(visibleDetail.AsSpan(^3).SequenceEqual(new byte[] { 0, 1, 0 }),
             "native USERINFO detail reflects the current grow-avatar visibility setting");
-        byte[] BuildPlayResult(byte memberCount)
+        byte[] BuildPlayResult(byte memberCount, ushort shots = 0)
         {
             using var writer = new PacketWriter();
-            writer.Byte(1); writer.U16(1); writer.Byte(memberCount);
+            writer.Byte(0); writer.U16(shots); writer.Byte(memberCount);
             for (int i = 0; i < memberCount; i++)
             { writer.U16(checked((ushort)i)); writer.U32(checked((uint)(95 + i))); writer.Byte(0); }
             writer.Byte(95); writer.I32(0); writer.I32(0);
@@ -906,9 +1530,9 @@ internal static class Program
             writer.Byte(0);
             return writer.ToArray();
         }
-        byte[] validPlayResult = BuildPlayResult(1);
+        byte[] validPlayResult = BuildPlayResult(1, 321);
         var parsedPlayResult = SessionReports.PlayResult(validPlayResult);
-        Require(parsedPlayResult.ReportKind == 1 && parsedPlayResult.ShotCount == 1
+        Require(parsedPlayResult.ReportKind == 0 && parsedPlayResult.ShotCount == 321
             && parsedPlayResult.Members.Length == 1 && parsedPlayResult.RankPoint == 95,
             "CMD46 原生报告头及单成员记录");
         Require(SessionReports.PlayResult(BuildPlayResult(0)).Members.Length == 0
@@ -947,17 +1571,13 @@ internal static class Program
             && HotkeyRequestRejected([1, 5, 0, 0, 0])
             && HotkeyRequestRejected([0, 0, 0, 0, .. Enumerable.Repeat((byte)0xA5, 16)]),
             "CMD198 拒绝截断文本、超容量声明和过长密文尾部");
-        foreach (var invalidHeader in new (int Offset, byte[] Bytes)[]
+        foreach (byte[] malformedPlayResult in new[] { BuildPlayResult(5), validPlayResult[..2],
+            validPlayResult[..9], validPlayResult[..^1] })
         {
-            (0, [2]), (1, [2, 0]), (3, [5])
-        })
-        {
-            byte[] malformedPlayResult = (byte[])validPlayResult.Clone();
-            invalidHeader.Bytes.CopyTo(malformedPlayResult, invalidHeader.Offset);
             bool malformedRejected = false;
             try { _ = SessionReports.PlayResult(malformedPlayResult); }
             catch (InvalidDataException) { malformedRejected = true; }
-            Require(malformedRejected, $"CMD46 拒绝非法原生报告头字段 {invalidHeader.Offset}");
+            Require(malformedRejected, "CMD46 拒绝成员超限和字段截断的结算报告");
         }
         foreach (byte[] boundedCipherTail in new[]
         {
@@ -989,9 +1609,9 @@ internal static class Program
         }
         var skillRequest = TutorialRequests.ReadSkill(new byte[]
         {
-            1, 0, 38, 0, 1, 0, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9
+            0, 46, 0x6c, 0x07, 1, 0, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9
         });
-        Require(skillRequest.Kind == 1 && skillRequest.Slot == 0 && skillRequest.SkillId == 38 && skillRequest.Value == 1,
+        Require(skillRequest.Kind == 0 && skillRequest.SkillId == 46 && skillRequest.SkillValue == 1900 && skillRequest.Roll == 1,
             "实际 CMD38 reader 消费六字节技能字段并忽略十字节非零加密尾部");
         _ = TutorialRequests.ReadLevelUp([]);
         var fixedTutorialReaders = new (ushort Command, Func<byte[], object> Read, byte[] Fields)[]

@@ -1,4 +1,5 @@
 using Native85Server.Runtime;
+using Microsoft.Data.Sqlite;
 
 namespace Native85Server.Data;
 
@@ -6,6 +7,35 @@ internal sealed record NativeDungeonBestTimeResult(LoadedCharacter Loaded, int B
 
 internal sealed partial class LocalStore
 {
+    private static WorldState RestoreDungeonPermissions(SqliteConnection db, SqliteTransaction transaction,
+        LocalCharacter character, WorldState state)
+    {
+        // Prior releases committed only normal-mode solo clears through this path.
+        // The seat's quest plan identifies its dungeon even for a quest maze with no best time.
+        using var command = db.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT DISTINCT r.dungeon_id
+            FROM native_dungeon_round_members m JOIN native_dungeon_rounds r USING(run_id)
+            JOIN json_each(CASE WHEN json_valid(r.document) THEN r.document ELSE '{}' END,'$.Members') j ON j.key=m.seat
+            WHERE m.character_id=$id AND m.account_id=$account AND r.format=$format
+              AND r.dungeon_id BETWEEN 1 AND 65535 AND j.type='object'
+              AND j.value->>'$.CharacterId'=m.character_id AND j.value->>'$.AccountId'=m.account_id
+              AND j.value->>'$.QuestClear.CharacterId'=m.character_id AND j.value->>'$.QuestClear.DungeonId'=r.dungeon_id
+              AND j.value->>'$.QuestClear.ArchiveHash'=r.pvf_hash AND j.value->>'$.QuestClear.Difficulty'=0
+              AND r.document->>'$.Result.Difficulty'=0 AND r.document->>'$.Result.DungeonId'=r.dungeon_id
+            """;
+        command.Parameters.AddWithValue("$id", character.Id);
+        command.Parameters.AddWithValue("$account", character.AccountId);
+        command.Parameters.AddWithValue("$format", DungeonRoundFormat);
+        var permissions = new Dictionary<int, byte>();
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) permissions.Add(rows.GetInt32(0), 1);
+        var updated = state with { DungeonPermissions = permissions };
+        SaveWorldDocument(db, transaction, character.Id, updated);
+        return updated;
+    }
+
     internal NativeDungeonBestTimeResult RecordDungeonBestTime(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeDungeonResult result)
     {

@@ -252,20 +252,18 @@ internal sealed class NativeItemDropCatalog
         return items;
     }
 
-    private static NativeItemDropDefinition ReadDefinition(int id, string resource, bool stackable, IReadOnlyList<ScriptToken> tokens)
+    internal static string TypeAt(IReadOnlyList<ScriptToken> tokens, int tag, string resource)
     {
-        // STItemScript::Clear: grade1, creation_rate0, rarity0. These are
-        // parser defaults, not a substitute item or an invented drop entry.
-        int grade = 1, rate = 0, rarity = 0; bool random = false, special = false, rateDeclared = false;
-        byte specialDifficultyMask = 0, specialDungeonTypeMask = 0; string type = "";
+        if (tag + 1 >= tokens.Count || tokens[tag + 1].Type != 7 || tokens[tag + 1].Text is not { } type)
+            throw new InvalidDataException($"物品类型截断：{resource}");
+        return type;
+    }
+
+    internal static IEnumerable<int> RootTags(IReadOnlyList<ScriptToken> tokens)
+    {
         var closedTags = tokens.Where(token => token.Type == 5 && token.Text?.StartsWith("[/", StringComparison.Ordinal) == true)
             .Select(token => "[" + token.Text![2..]).ToHashSet(StringComparer.Ordinal);
         var blocks = new Stack<string>();
-        int Int(int at)
-        {
-            if (at >= tokens.Count || tokens[at].Type != 2) throw new InvalidDataException($"掉落物品整数记录截断：{resource}");
-            return tokens[at].Integer;
-        }
         for (int at = 0; at < tokens.Count; at++)
         {
             var tag = tokens[at]; if (tag.Type != 5 || tag.Text == null) continue;
@@ -275,41 +273,50 @@ internal sealed class NativeItemDropCatalog
                 if (blocks.Count != 0 && blocks.Peek() == opening) blocks.Pop();
                 continue;
             }
-            if (blocks.Count == 0)
-            {
-                switch (tag.Text)
-                {
-                    case "[grade]": grade = Int(at + 1); break;
-                    case "[creation rate]": rate = Int(at + 1); rateDeclared = true; break;
-                    case "[rarity]": rarity = Int(at + 1); break;
-                    case "[random option]": random = !stackable; break;
-                    case "[special monster drop]": special = Int(at + 1) != 0; break;
-                    case "[difficulty for extra drop]":
-                        specialDifficultyMask = ReadFlags(at, "[/difficulty for extra drop]",
-                            new Dictionary<string, byte>(StringComparer.Ordinal)
-                            {
-                                ["[easy]"] = 1 << 0, ["[medium]"] = 1 << 1, ["[hard]"] = 1 << 2,
-                                ["[ultimate]"] = 1 << 3, ["[hero]"] = 1 << 4, ["[all]"] = 0x1f
-                            });
-                        break;
-                    case "[dungeon type for extra drop]":
-                        specialDungeonTypeMask = ReadFlags(at, "[/dungeon type for extra drop]",
-                            new Dictionary<string, byte>(StringComparer.Ordinal)
-                            {
-                                ["[normal]"] = 1 << 0, ["[ancient]"] = 1 << 1, ["[dimension]"] = 1 << 2,
-                                ["[all]"] = 0x07
-                            });
-                        break;
-                    case "[equipment type]" when !stackable:
-                    case "[stackable type]" when stackable:
-                        if (at + 1 >= tokens.Count || tokens[at + 1].Type != 7)
-                            throw new InvalidDataException($"掉落物品类型截断：{resource}");
-                        type = tokens[at + 1].Text!; break;
-                }
-            }
+            if (blocks.Count == 0) yield return at;
             if (closedTags.Contains(tag.Text) && tag.Text is not ("[grade]" or "[creation rate]" or "[rarity]"
                 or "[random option]" or "[special monster drop]" or "[equipment type]" or "[stackable type]"))
                 blocks.Push(tag.Text);
+        }
+    }
+
+    private static NativeItemDropDefinition ReadDefinition(int id, string resource, bool stackable, IReadOnlyList<ScriptToken> tokens)
+    {
+        // STItemScript::Clear: grade1, creation_rate0, rarity0. These are
+        // parser defaults, not a substitute item or an invented drop entry.
+        int grade = 1, rate = 0, rarity = 0; bool random = false, special = false, rateDeclared = false;
+        byte specialDifficultyMask = 0, specialDungeonTypeMask = 0; string type = "";
+        int Int(int at) => at < tokens.Count ? tokens[at].ScanInt(resource)
+            : throw new InvalidDataException($"掉落物品整数记录截断：{resource}");
+        foreach (int at in RootTags(tokens))
+        {
+            switch (tokens[at].Text)
+            {
+                case "[grade]": grade = Int(at + 1); break;
+                case "[creation rate]": rate = Int(at + 1); rateDeclared = true; break;
+                case "[rarity]": rarity = Int(at + 1); break;
+                case "[random option]": random = !stackable; break;
+                case "[special monster drop]": special = Int(at + 1) != 0; break;
+                case "[difficulty for extra drop]":
+                    specialDifficultyMask = ReadFlags(at, "[/difficulty for extra drop]",
+                        new Dictionary<string, byte>(StringComparer.Ordinal)
+                        {
+                            ["[easy]"] = 1 << 0, ["[medium]"] = 1 << 1, ["[hard]"] = 1 << 2,
+                            ["[ultimate]"] = 1 << 3, ["[hero]"] = 1 << 4, ["[all]"] = 0x1f
+                        });
+                    break;
+                case "[dungeon type for extra drop]":
+                    specialDungeonTypeMask = ReadFlags(at, "[/dungeon type for extra drop]",
+                        new Dictionary<string, byte>(StringComparer.Ordinal)
+                        {
+                            ["[normal]"] = 1 << 0, ["[ancient]"] = 1 << 1, ["[dimension]"] = 1 << 2,
+                            ["[all]"] = 0x07
+                        });
+                    break;
+                case "[equipment type]" when !stackable:
+                case "[stackable type]" when stackable:
+                    type = TypeAt(tokens, at, resource); break;
+            }
         }
         if (rate != 0 && string.IsNullOrEmpty(type)) throw new InvalidDataException($"有生成权重的物品缺少类型：{resource}");
 

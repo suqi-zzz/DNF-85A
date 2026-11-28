@@ -28,7 +28,7 @@ internal sealed class NativeClearRewardGenerator(NativeClearRewardRules rules, N
         var item = GenerateItem(dungeon, normal with { ProbabilityKind = "event",
             ItemProbabilityScale = freeCard ? normal.ItemProbabilityScale : rules.GoldCardCreateRate });
         if (item != null || !blankItemEvent || rules.GoldCardBlankItems.Count == 0) return item;
-        int draw = blankRandom.GetRandInt(rules.GoldCardBlankItems.Sum(row => row.Weight));
+        int draw = blankRandom.GetRandInt(rules.GoldCardBlankDrawWeight);
         // The native loop continues through -1 rows even after the draw is exhausted.
         foreach (var row in rules.GoldCardBlankItems)
         {
@@ -59,7 +59,7 @@ internal sealed class NativeClearRewardGenerator(NativeClearRewardRules rules, N
                     throw new InvalidDataException($"原生地下城指定了不存在的翻牌物品 {specified}。");
                 return new(specified, 1, 0, prototype.Rarity, true);
             }
-            var probability = probabilities.FirstOrDefault(row => row.FirstLevel <= context.Level && row.LastLevel >= context.Level);
+            var probability = probabilities.ForLevel(context.Level);
             if (probability == null) return null;
             int active = Truncate(MathF.Round(probability.Probability * _dropRatio, MidpointRounding.AwayFromZero));
             int scaled = Truncate((double)active * context.ItemProbabilityScale);

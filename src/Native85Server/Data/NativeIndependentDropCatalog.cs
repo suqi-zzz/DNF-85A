@@ -6,10 +6,10 @@ internal sealed record NativeIndependentDropItem(int ItemId, int Weight);
 internal sealed record NativeIndependentDropList(int FileIndex, int TotalWeight,
     IReadOnlyList<NativeIndependentDropItem> Items);
 internal sealed record NativeIndependentDropEntry(int DungeonId, int MonsterScriptIndex,
-    int RateGate, int[] MemberRates, int[] AttemptsByPartyCount, int MaximumAccepted,
-    int MinimumMonsterKind, int MaximumMonsterKind, int Rate, int ListFlag,
+    int ItemId, int[] DifficultyRates, int[] AttemptsByPartyCount, int MaximumAccepted,
+    int MinimumMonsterLevel, int MaximumMonsterLevel, int Rate, int ListFlag,
     int TotalItemWeight, IReadOnlyList<NativeIndependentDropItem> Items);
-internal sealed record NativeIndependentDropRateControl(int DungeonId, int MinimumGap, int RateScale);
+internal sealed record NativeIndependentDropRateControl(int ItemId, int MinimumGap, int RateScale);
 
 /// <summary>PVF etc/independentdrop.lst and etc/independent_drop.etc owners.</summary>
 internal sealed class NativeIndependentDropCatalog
@@ -78,7 +78,7 @@ internal sealed class NativeIndependentDropCatalog
             if (tag.Text == "[independent drop]")
             {
                 entrySection = true;
-                while (at < tokens.Count && tokens[at].Type == 2)
+                while (at < tokens.Count && IsScanInt(tokens[at]))
                 {
                     if (tokens.Count - at < 17 || tokens.Skip(at).Take(17).Any(token => token.Type is not (2 or 3 or 4)))
                         throw new InvalidDataException("Independent drop 参数记录必须包含17个原生整数。");
@@ -142,14 +142,7 @@ internal sealed class NativeIndependentDropCatalog
         return (entries.ToArray(), controls.ToArray());
     }
 
-    private static int ScanInt(ScriptToken token)
-    {
-        if (token.Type == 2) return token.Integer;
-        if (token.Type is not (3 or 4) || !float.IsFinite(token.Float)
-            || token.Float < int.MinValue || token.Float > int.MaxValue)
-            throw new InvalidDataException("原生 ScanInt 值不是有效的32位整数。");
-        return (int)token.Float;
-    }
+    private static int ScanInt(ScriptToken token) => token.ScanInt("independent drop");
 
     private static bool IsScanInt(ScriptToken token) => token.Type is 2 or 3 or 4;
 }

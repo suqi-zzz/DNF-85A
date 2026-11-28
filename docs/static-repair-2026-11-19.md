@@ -21,7 +21,7 @@
 | 拍卖行不能用 | `NativeAuctionStore`、`NativeAuctionBidStore`、`NativeAuctionPriceStore` | 普通客户端已验证消耗品拖入、数量确认、询价、上架、分类搜索、整单直购、双方领取邮件。押金、货款和手续费与数据库一致。撤单和邮件退件另已实测。分件购买及非一口价竞价已有隔离回归。 |
 | 扩展技能栏点击无反应 | 额外六槽的账号设置 | 11 月 23 日实测系统设置的复选框能关闭扩展栏，重登保持关闭，重新开启并保存后六个快捷键重新出现。 |
 | 普通装备强化无法使用 | CMD80、204、205、267～269，强化、增幅及分解 PVF | 已验证普通强化、净化、赋予、扭转、随机书、增幅和固定等级券。城镇修理按装备实例选择费用表。普通装备锁已接入。活动、会员增益、专用库存、公告统计及实际界面仍有缺口。 |
-| Z 键及流心姿态限制 | 二阶段教程技能操作 | 未修正。 |
+| Z 键及流心姿态 | 二阶段教程技能操作 | 目标 PVF 明确允许刺、跃、升单独释放并降低攻击力，狂要求流心姿态。目标 EXE 普通状态与流心状态存在不同分支。二阶段 Z 指令、伤害差异及狂的实际释放仍待正式客户端验证。 |
 
 ## 参考边界
 
@@ -1198,3 +1198,1038 @@
 - 原生 85A 的 cerashop_transactions_runtime.cpp 在商城组 2、7、9 中把自购物品交给 CCeraShop::_processItem。cerashop_vending_preconditions_runtime.cpp 中该函数在背包插入失败时使用字符串表 4 的 game_server_msg_104 将购买物品邮寄给本角色。组 4 有单独的插入失败返回 4 分支。当前 NativeCeraStore.BuyCeraItems 的普通商品自购入包失败统一 CompleteLine(4)。本轮仅完成定位。续做时先核实当前客户端实际商品组及结算入口，覆盖合法商品的原子扣款、满包邮件、重放和腾出空间领取；现有赠品及饲料的邮件测试不能覆盖普通购买。
 - 最近一次已通过的 12 职业提前退出教程与首任务协议回归见 _tmp/lorien-20261121/events-wire.log，标识 e8abe71fbd2f4bf0a8cb933bb4db83fc。剑魂二阶段 Z 与流心动作的实机验证仍待进行。本轮没有构建或部署。
 - 22:26 再次确认客户端旧转储清理任务已启用，每日 04:00 运行。手动执行 tools/clear-client-dumps.ps1 返回 Eligible=0、Removed=0。目标客户端目录仅有一份 11 月 23 日的 16 字节转储。
+
+### 11 月 25 日　正式客户端普通洛兰击杀后缺少结算
+
+- 手测旧版在 22:41:33 确认地下城 1、首领房地图 15 已清场，BOSS 校验成功。7 毫秒后收到 45 字节 CMD46，解析器因报告头不等于常量 1 拒绝，评分和奖励通知均未发送。客户端随后手动回城。旧日志保存在 _tmp/lorien-result-20261125-224536/before-server.log。
+- SessionReports.cs 修正了旧记录对 DisPatcher_SetPlayResult 的解读。packet_buf.cpp 的 get_byte/get_short 将实际值写入引用并返回读取状态。目标客户端 sub_AD8A40 在 CMD46 先写零，再写角色统计量。保留四个成员槽上限、逐字段长度检查及服务端已清场的前置条件。通用解析对所有职业生效。
+- Program.cs 和 NativeNetworkDungeonReturnSelfTest.cs 使用零开头与可变统计值，检查截断、人数边界、洛兰评分、经验到账、翻牌费用、选牌、重复报告及后续任务。Release 和 wire 已通过，wire 标识 e58b45ad9e644d758b2e4e6d566a7054。日志和本轮备份在上述同一目录。旧实测报告只记录了长度，没有保存解包后的字段值；回归使用依据客户端写法构造的输入。
+- 完整 foundation 与 wire 均退出 0。确认先前游戏已退出且服务无活动连接，备份包含 1 个账号、1 个角色的现有存档后，于 22:57 更新正式服务。运行 DLL 与 Release 的 SHA-256 相同（7EB4B884ADA981ECAF08BC547FDB58D64414786775F519DF964FE16DA004DE2A）。以原生 SDK、普通客户端启动供手测。修正版实际结算画面待验。
+
+### 11 月 25 日　商城自购满包与里程商品子类
+
+- 85A 的 ItemVendingMachine::ProcessIPG_ResultOutput 与 Arad_IPGProcess::CashShopModeItem 把普通自购交给 CCeraShop::_processItem。它先生成物品，再按整件尝试入包。放不下时，ReqDBSendNewMailCashShop 用原物品、本人收件、无限期标志和当前字符串表 4 的 game_server_msg_104 寄件。Arad_MileageProcess::BuyMileageItem 另按 CCeraShopGoods::SetItem 从 PVF 取得的有符号子类分派复活币、普通物品和宠物物品。
+- NativeCeraCatalog、NativeCeraStore、NativeItemFactory 和 NativeMailStore 已把普通自购接入既有成品入包流程。失败时原件作为同一购物事务的邮件附件保存；领取重新检查当前 PVF 容量。NativeCeraSelfTest 验证全部 12 职业满包自购、仅扣款一次、重登后领取、回执故障回滚。首轮 inventory-mail 通过；加入下调/恢复堆叠上限、里程商品子类用例后的第二轮正在验证。正式服务继续运行洛兰修正版，商城改动在工作区。日志在 _tmp/static-repair-20261119。
+- 最终 inventory-mail 退出 0，Release 零警告零错误。背包 e633fd13c5dd4aedb4cbb36ccb32820a、服务 2c7519bf4a1f48dc84a9f301e16235a9。隔离换版把商品单堆上限调至购买量以下，同一份邮件在低上限拒领，恢复原版后整件入包一次。里程商品子类 1 和 3 分别记入付费复活币与宠物饲料，子类 0 走专用时装路径前拒绝扣款。
+
+### 11 月 25 日　商城消费返里程和技能报告字段
+
+- NativeCeraMileage、NativeCeraCatalog、NativeCeraStore、NativeCeraSelfTest、NativePvfRuntimeSelfTest。85A 的 Arad_DataManager::initAradData 通过 Arad_ScriptLoader 打开 PVF 的 nexon/cerashopmileage.txt。Arad_Mileage_Data::parsing 读取 default 的 percent 和 item 的 ipg_no/percent。GiveMileage 按每千单位向下取整；未匹配、负值和大于 1000 的特例使用表内默认值。当前真实资源默认 20，有 32 个特定商品为 0。原生支付回调对 CERA 和 CERA 点自购走返里程流程，组 11 的里程消费通过独立回调返回。
+- 成功购买在原事务内更新余额、账本、商品行收入及回执。按原生预检，用本车开始时的里程判断本车能支付多少。隔离夹具消费 23 时按 500 千分比返 11；本次返还可在下一次结账使用，重复请求保留原版回执。原有共用赠品流程误让组 11 抽取活动赠品，已按回调返回位置修正。加入快照隔离与非法默认比例拒绝后一轮 resource-checks 正在运行。
+- IDA 复核技能上报。目标 EXE 的 0xA77B00 经 0xA7820F 发 CMD38，第二字节来自查技能对象时的编号；后两个 u16 分别来自 0xB42340 与 0x1440C80 的伪随机返回值。原生 DisPatcher_UseSkill 同样用第二字节查职业技能。TutorialRequests、ServerHost 和 Program 的诊断已纠正。旧日志中的 slot=46、skill=1900 代表技能 46；二阶段本次没有 CMD38，单凭这些日志无法判断 Z 的输入状态。剑魂当前 EXE 在状态 62 根据对应技能是否已学设置动作指令可用标记，相关 PVF 三个技能分别声明普通攻击、跳跃和技能键。尚待验证正常状态与流心状态之间的实际操作。商城和日志修复尚未部署。
+- 最终 resource-checks 退出 0，Release 零警告零错误。服务 e548e3f315ea4db99fd4e0e03b44d42a，技能 c6c0ba2c6a89486dad6de6945574d498，PVF fd099e185de24d348eb82bd600a198ae。测试确认活动快照与新旧租约采用各自的里程比例，默认比例 1001 的候选被拒绝。
+
+### 11 月 25 日　洛兰实机客户端来源更正
+
+- 23:25 至 23:49 的隔离尝试误用了 vm-reference/paired-client。232514 使用配套客户端，233709 在加载测试配置时退出，233826 和 234331 使用了缩短路线的测试 PVF。这几次从正式客户端洛兰验收中撤回。22:41 的原始故障日志和 CMD46 的隔离协议回归各自保留。
+- 两个目录的 DNF.exe 校验值相同，原始 Script.pvf 不同。正式目录 D:/网单/DNF/85A/DNF/Run 的 PVF SHA-256 为 B4EE7EF6D9BB091ACDE8115A09E5BC54FBC1D3A77E13515065F40B4DDF85BC38，与 runtime85/Data/Pvf/Script.pvf 一致。配套副本恢复后的 PVF 摘要为 A9BFCD664DCAE61862112483C3048E2F5FAC34AA027924904D3877DA1F44D71D。隔离进程已结束。
+- 23:53 通过 tools/run-native.ps1 -Client -NoClientCompat 启动正式目录。已从 Windows 进程核对 PID 21116 的映像路径；实际 EXE、PVF、INI 摘要和服务 PID 保存在 _tmp/lorien-result-20261125-224536/target-client-relaunch.json。正式服务已返回频道列表。普通洛兰评分和翻牌画面仍待正式客户端实测。
+- AGENTS.md 已补充正式验收路径。隔离启动器 check-appearance.ps1 默认选择正式目录，使用配套参考副本需显式指定 -ReferenceClient。新隔离会话会记录启动进程路径、双端 PVF 摘要及是否使用测试场景。
+
+### 11 月 26 日　按账号累计商城购买奖励
+
+- 核查 85A VM 的商品奖励表加载器 0x8595F60，数据库查询 0x81EC990、更新 0x81ECAA0、新增 0x81ECB50、回调 0x81ECBF0。参考源码的 cerashop_purchase_bonus_runtime.cpp、db_update_cerashop_purchase_count.cpp、inter_cerashop_purchase_count_return.cpp 与实际 VM 的账号键和 16 位累计数一致。现金或点券成功买入已登记商品时，每一商品行计一次，同账号的角色、商品共用累计数。按 PVF 行序取最后一条次数已达到的奖励。里程消费走独立回调。
+- NativeCeraCatalog、NativeCeraStore 和已有商城自测接入 cashshop/purcahsebonusitem.shp；文件名沿用原始拼写。原版 32 个商品号均配置返里程，四张当前商品表中没有在售匹配项。隔离 PVF 上架商品验证共享计数、付费复活币、里程、实物、满包定期邮件、领取、失败回滚和跨版本回执。购买商品本身满包的邮件与累计奖励的邮件分别使用原生的无限期和普通邮寄期限。
+- 已排除 nexon/aradspecialuseitems.txt 的 purchase_limit_item 段作为普通 CMD64 限购依据。源码调用来自另一购买入口 Dispatcher_BuyAutomatItem，reserved 为零；Windows 移植 dispatch_sig_50.inc 与此一致。原 CMD64 继续读取 newcashshop_restrict.etc。本批 inventory-mail 通过，日志已保存到 _tmp/checkout-count-20261126-001346。加入热更后双租约及重复门槛的拒绝用例，目前串行 resource-checks 正在运行。正式服务仍为已部署的洛兰修正版。
+- 购物车的下一处已在 VM 确认。CMD64 0x859AB50 调用 0x858CE60、0x858BF40。该函数先给符合条件的商品累计价格，再对整车校验余额，整车拒绝使用商品组 -1；旧模拟端会先售出能支付的前几件。原有“部分买成”的测试用了错误预期。需保留接取旧回执、单行预检拒绝及限购的已有事务行为。
+- 累计次数奖励的服务回归 c7fc171f76ba4778a21fd852943f7839、PVF 快照专项 759bdb16607947af81f20f090ac4c54a 通过。原表当前 32 个商品号没有在售交集，实测奖励用例来自隔离 PVF。回放早于这项实现的历史回执沿用原先结账结果。
+
+### 11 月 26 日　商城整车购买前的余额及重复商品校验
+
+- VM 的 0x858BF40 在第一轮取得每件商品的价格后检查整车总额。余额不足发单条 CMD64 失败，商品组 -1、商品号 0、序号和总数均为 1。点券支付中出现禁用点券的商品时，会先返回前面已经发现的逐件错误，再指明该商品并终止。0x8591350 检查同一限制商品重复加入、连续有效条目中的特殊服务类型和礼包。原生商品加载器按物品建立特色商品限制映射。
+- NativeCeraCatalog、NativeCeraStore、ServerHost、NativeCeraSelfTest、NativeTownSlotWireSelfTest。结账先预留限购份额和汇总价格，再在同一事务中交货。购物车预算拒绝、重复加入和点券禁买采用原生回复形状，账本仍保留每一行的原始报价。旧版带独立逐件结果的回执继续原样重放。已修正过去测试中“余额不足先卖前几件”的预期。
+- 用隔离金币余额 4 买总价 5 的商品并带一个无效商品。在同一真实加密连接上收到无效商品错误 21，随后收到整车余额错误 10。重发同一帧得到相同两条应答，核对金币仍为 4，未发布库存、钱包、扩容成功通知；紧接着总价 4 的正常购物成功。另测点券中途禁买、跨商品限购及历史回执。最终 inventory-mail 退出 0，背包 c6a16b7fc3e246bab02ab9adcf4ecff7、服务 db6b0a1dc51a4f569c0c79c0bff6c414，日志存入 _tmp/checkout-count-20261126-001346。正式库与客户端未参与这些回归。
+
+### 11 月 26 日　正式客户端邮箱整份领取
+
+- NativeMailStore 与 NativeMailSelfTest、NativeCeraSelfTest。原生 mailbox_package_runtime.cpp 的 _DoGetPackageItem 对普通附件先调用 tryInsertItemIntoInventory，再调用 insertItemIntoInventory。cinventory_front_runtime.cpp 优先尝试同物品的首个快捷栏或对应背包堆叠；该堆叠超限即返回。现与商城共用已生成物品的整件入包流程，保留装备实例和堆叠属性。回归调整了两项过时预期：装备分页满时尚有六个备用快捷格，仅挪空不匹配的槽也无法把超限附件拆开领取。十二职业已回归容量边界、原件及金币原子领取和重试。
+- 使用正式目录 D:/网单/DNF/85A/DNF/Run/DNF.exe，未加载客户端兼容层。两轮 client-origin.json 均确认服务/客户端 PVF 的摘要为 B4EE7EF6D9BB091ACDE8115A09E5BC54FBC1D3A77E13515065F40B4DDF85BC38。使用独立库事先准备了两封邮件。003929 会话：已有 999 片且另一格有 5 片，尝试收 2 片和 137 金币，游戏提示苎麻花叶不能超过 1000。独立库仍为金币 159，两封均未领取。这次拒绝是客户端本地提示。随后成功收另封 1 片和 7 金币，界面与 SQLite 一致为 1000、166。
+- 005103 会话：从上轮数据库复制，只在测试夹具中将满堆调为 998，保留原邮件 ID。用正式客户端重登领取原先那封，游戏提示获得 137 金币，余额 166→303，快捷栏 998→1000，另一格仍为 5。两封邮件均为 claimed=1。两轮日志在 _tmp/lorien-20261121/roster-ui-isolated，下有对应日期与时间戳的 appearance 目录。本批实机确认了容量提示、成功领取和存档结果，测试夹具中的邮件来源是预置。正式服务仍运行洛兰修正版。
+
+### 11 月 26 日　普通难度精英怪与地图机关怪
+
+- 正式客户端邮箱两轮测试会话均已退出。对应 before.ini 与目标目录的 INI 摘要一致。第二轮邮箱测试后走到了赛丽亚南门前，未进入普通洛兰首领房，结算画面仍待独立复核。邮箱最终 inventory-mail 回归标识见 _tmp/static-repair-20261119/selftest-services.log。
+- VM 的 0x83D6FF0 按地图精英怪基础数量、固定标志、地下城难度的概率和迷宫面积计算额外个数，0x83DA4D0 从候选 UID 中不放回抽取。原生 CMap::set_map 在资源加载时处理特殊物件产生的怪，CBattle_Field::check_grid_clear 排除其物件标记。NativeMapCatalog、NativeDungeonSceneLoader、NativeSoloDungeon、NativeTutorial、TutorialRun 和 WorldPackets 已接入普通难度的生成与入图。原生范围内的具名怪、首领和已有精英保留原分类。地图物件编号和生成角色随对应资源代绑定。
+- NativeDungeonSelfTest 新增从对应世界图入场和 START_MAP 的普通/精英/具名/首领及机关怪检查。NativePvfRuntimeSelfTest 用同一张洛兰正式地图的隔离变体设置两个精英和确定触发的机关怪，比对旧代的原房间。此刻正在验证，尚未部署。高难度解锁规则、精英专属数值及普通洛兰正式画面仍有后续工作。
+- 含幽暗密林入场和 PVF 换版用例的完整 foundation 已通过，标识 d1c6ad55132f42978d7cafbd8bf971cb，Release 零警告零错误。日志位于 _tmp/ordinary-champions-20261126-014730/foundation-retry.log。首次运行在读取教程网络测试日志时与写入并发。NativeNetworkTutorialModeSelfTest 改为同一连接等待后续应答并持锁读日志后，职业 9 和 10 的教程入图用例及完整回归通过。
+- 02:28 最终 resource-checks、services 和 town-skills 退出 0。技能动作静态记录保留为未修正。普通精英/机关地图改动完成 foundation 回归，正式服务未部署。
+
+- 地图怪物记录现在按原生 ScanInt 处理十进制、十六进制和浮点值，保留可选 NPC 编号的字段位置、显式精英/超级精英分类、队伍编号和掉落数量的低字节。隔离资源用例先因原 PVF 没有 [super champion] 字符串而中止，已在测试用字符串表追加该词。最终 resource-checks 通过，服务 7ddf5138f1e245478f2f309dc297beba、技能 b9be4c80b9a54bf0974f92bf339d4b4c、PVF cc3c1b9d10164b72909bcbca9a5f14e1。详见 _tmp/ordinary-champions-20261126-014730/monster-fields-pvf.log。
+
+### 11 月 26 日　流心姿态与单独使用
+
+- 从正式 PVF 的 n_string.lst 索引 12 读取 Skill/Skill.kor.str，逐个解析四份男剑技能脚本的说明和操作指令。刺、跃、升均写明未采取流心姿势可以单独使用且攻击力降低，流心：狂的说明要求先进入姿势。目标 EXE F14BB0 中的 F151B1/F151C8/F151E1 和 F15352 等指令进一步确认普通状态有启用前三个技能的分支。动作 62 明确按已学等级启用各指令，详见 docs/global-tutorial-skill-actions-2026-11-19.md。本批修正了旧分析中的相反说法。二阶段普通 Z、姿态中 Z、伤害变化和狂的实战测试仍待完成。
+
+### 11 月 26 日　台服客户端来源复核
+
+- 初始交接的用户原话指定 `D:\网单\DNF\85A\DNF` 为台服目录。11 月 25 日的四次洛兰隔离尝试使用 VM 配套客户端，其中两次使用改变路线的 PVF。四次均已从洛兰实机验收撤回。11 月 26 日两次邮箱测试的进程凭证则指向台服 `DNF\Run\DNF.exe`。洛兰首领的评分和翻牌画面仍待该客户端复核。
+- 以本机 `D:\网单\DNF\85A\DNF.zip` 为对照，逐项核对包内 3124 个文件的长度和 CRC32，共 3122 个匹配。台服目录的游戏主程序和 PVF 另经 SHA-256 核实，与包内对应文件相同。1885 份 ImagePacks2 包内文件、886 份视频、音乐及音效均匹配，图像目录另有零字节 minidump.dmp。包内 `Run\DNF1.exe` 在安装目录中缺失，父目录 `85A\DNF1.exe` 的 SHA-256 与包内副本相同。
+- 台服运行目录替换过 `dbghelp.dll`，另装有 `DNFServer.dll` 和配套 INI。原始 dbghelp 备份与包内文件 SHA-256 相同。早先记录中的普通启动只表明该次未启用额外进程兼容层，不能证明整份目录与压缩包逐字节相同。VM 配套汉化安装与目标 EXE 的 SHA-256 相同，其 PVF 为 `A9BFCD66…`，台服包和正式服务均为 `B4EE7EF6…`。另一份 `85A\地下城与勇士` 为原交接中明确列出的国服，EXE 版本为 8.0.118.0。
+- `tools/get-client-origin.ps1` 从指定映像目录读取相关摘要，对照本机压缩包和当前服务端 PVF。`tools/run-native.ps1` 在启动时记录实际映像、PID、兼容选项与这些摘要，隔离 UI 入口也使用同一脚本。台服目录和汉化目录均已只读验证。完整台服实测前的磁盘摘要在 `_tmp/lorien-result-20261125-224536/installed-client-origin.json`。这份文件记录磁盘状态，进程来源另见各次启动记录。此轮核对没有改写客户端文件。
+
+### 11 月 26 日　普通副本难度解锁
+
+- 85A 的 `CParty::DungeonPermission` 和 `addDungeonClear` 处理普通难度通关、后续评级和成员条件。评级门槛分别由 `data_manager_full.cpp` 的第 2、0 号表项给出（从零计数），适用地下城由 `importUltimateDungeonList` 读取 `Etc/UltimateDungeonList.etc`。洛兰另受自身 DGN 的固定难度限制。
+- 主要改动在 NativeDungeonRankRules、NativeSoloDungeon、NativeSoloClearPlan、NativeDungeonClearStore、NativeDungeonResultStore、WorldState、ServerHost 和 DungeonResultPackets。通关记录与难度权限同事务提交，增量和重登通知分别发对应权限。旧存档仅从有席位、角色、账号、资源和副本匹配的历史普通通关记录恢复。普通单人分支的复活币操作仍未接通，特殊副本需要各自的通关条件。
+- NativePvfRuntimeSelfTest 和 NativeNetworkDungeonReturnSelfTest 增加真实 PVF 换版、固定难度、一次通关后的增量、重复报告和缺字段存档重登用例。发布前先运行隔离构建及回归，日志前缀为 `_tmp/ordinary-champions-20261126-014730/difficulty-`。正式服务继续运行 11 月 25 日 22:57 部署的洛兰结算修正版，DLL 摘要 `7EB4B884…`。本批未部署或写入实机存档。
+- 完整 foundation 使用本批初次构建通过（5651d1f223494b83af2ab7d4960bbb10）。补入难度与换版断言后，Release 零警告零错误，wire 通过（f115bb90ff7745a4934d567201cc47ae），其中三次洛兰普通通关均验证权限、重登及翻牌。resource-checks 的服务、技能与 PVF 热更新通过（PVF 为 c05eb50886f7452e9fe98d23fb24cf81）。普通客户端的评分、翻牌界面仍单独待验。
+
+### 11 月 26 日　台服压缩包原样启动
+
+- 从 `85A/DNF.zip` 新解压的目录启动 `Run/DNF.exe`，使用包内 dbghelp.dll。启动前核对 EXE、PVF、dbghelp.dll 与压缩包的 SHA-256 一致，服务端 PVF 与客户端相同。未安装 DNFServer.dll、未用进程兼容层。实验日志放在 `_tmp/lorien-result-20261125-224536/archive-review-data`，两次使用同一已隔离的测试存档。机器已有的 `start.dnf.tw` 本地解析为 127.0.0.2。
+- 03:21 在 127.0.0.2:7001 正常启动隔离模拟端，客户端出现 DNF Taiwan 窗口，同一场测试的服务日志没有频道连接。03:26 选择 VM 的频道目录 TCP 端口 7101 再开原包。03:27:06 同一窗口实际发来频道请求 11、9、1 并收到对应回复，随后客户端关闭这条目录连接。日志 `server-7101.log` 记载真实绑定端口和应答。频道目录以后的步骤以客户端界面和游戏会话为准。
+- 依照 85A 的 `df_channel_r/src/daemon_config.cpp`，NativeChannelSchedule 与 ServerHost 现在从 `cfg/channel.cfg` 读取 `this_tcp_port`，缺少配置文件的既有安装沿用 7001。启动脚本读取服务就绪日志里的实际端口。NativeChannelReadinessSelfTest 使用 7101、带引号的值、行末注释和后置其他节，实测监听及目录应答。Release 零警告零错误，服务、技能和 PVF 换版回归全部通过，末轮资源标识 e6b1c2f1b02546248b49b0786f7c2c7c。正式实例未部署。
+- 03:38 再用原包进程 7760 验证这套服务端配置，启动日志确认实际端口为 7101。三个目录请求均收到应答。窗口捕获仅见黑色主画面及灰色子窗，可访问性树仅有两个窗格，服务端没有选角或入图会话。验证凭证在 `_tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-033751`。隔离客户端各轮均已退出，正式存档未参与。本次创建的原包验收副本约 5.69 GiB，文件清单与压缩包共 3124 项。自动审批拒绝了递归清理该目录的命令，仅返回 blocked by policy。后续隔离验收默认复用同一 `archive-client/Run`，手动安装仍走原有入口。
+
+### 11 月 26 日　洛兰评分、奖励重试和翻牌配置
+
+- `packet_dispatcher_set_play_result.cpp` 在确认清场及首次报告时启动 15 秒定时器。单人报告收齐立即调用 `CParty::SetPlayResult`。该函数先保存最快时间，调用 SendResult 发评分，然后进入 clear_reward，最后设置 30 秒的卡牌定时器。原模拟端要等翻牌准备事务成功才发评分，准备失败会连评分也收不到。
+- ServerHost、NativeSoloClearPlan、TutorialRun 现按这项顺序处理普通单人副本。每局保留首次收到的报告。评分发出后，后续报告或该局的一次定时重试继续原来的奖励准备。已生成的卡牌保留，经验、钱包、卡牌和难度权限仍各按原有事务入账。离开本局即丢弃这局的重试安排。
+- NativeNetworkDungeonReturnSelfTest 在隔离库拒绝写入奖励账本时，检查客户端已收到评分、角色保存最快时间、经验和金钱原值保留、无卡牌及难度通知。撤销故障后，普通收费场依靠定时器发奖，免费金牌场重发不同评分的报告仍使用第一次的成绩。随后两场都完成选牌、入账和重复提交验证，门票场正常通过。Release 零警告零错误，wire 标识 `0fa02e8a4bdb48d4a585f910d30c8b4e`。日志在 `_tmp/lorien-result-20261125-224536/score-order-wire.log`。
+- NativeClearRewardRules 按 `CClearReward::loadScript` 和 `CGeneratorCommonData::loadScript` 的 ScanInt 读取结算整数。NativePvfRuntimeSelfTest 在真实 PVF 的隔离副本将翻牌费用改为 77.75，掉落概率改为 3333.75，基础金币改为 39.75，分别核对生效值和旧资源结果。资源专项正在验证。本批未部署，实机角色存档未参与。
+- 上述数字换版的服务、技能、PVF 热更新专项均通过，资源标识 8174beca937840629323ce424a7ada17。进一步按脚本顺序解析重复段。等级区间表写入对应等级，金牌价格和按地图数量的倍率覆盖指定键；每次保底段保留前段条目，但抽取所用总权重由这次的权重重新累加。测试以同一份资源复写 5 级费用，保留 1 级费用，单独更新 pcroom bonus，并在保底池验证行序、抽取上限和实际产物。待本轮整合回归结束补记。
+
+### 11 月 26 日　原包普通频道登录与城镇
+
+- 原包窗口打开后按 Esc 实际显示希洛克选服页。双击第 11 频道后，03:58:29 的 `appearance-20261126-035607/server.log` 显示游戏首包和客户端登录请求均已到达。失败发生在 LocalLoginTicket 将合法本地票据的目录端口固定为 7001，而本次目录与启动参数均为 7101。
+- LocalLoginTicket、ServerHost、NativeNetworkRecoverySelfTest 使用正在监听的目录端口匹配本地票据。原有回环地址、启动格式、账号格式与版本检查继续生效。04:02 使用独立 7101 服务，从台服压缩包原样解出的目录登录。画面确认第一个槽位显示二级男鬼剑士、选角进入赛丽亚房间、模型和任务指引均可见。服务端记录 SELECT_CHARACTER 对应角色 1，村庄 1、区域 1。证据在 `_tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-040054`，client-origin.json 含 EXE、两端 PVF 和 dbghelp 摘要，DNFServer.dll 与配置均不存在。
+- 本局已点击出口指引、尝试方向移动，未观测到换区请求。使用原 PVF 指令 `//move area 1 2` 的逐键输入在外置聊天栏可见，触发 CMD176；此会话没有启用 GM 模式，也未送出换区请求。原包选角和城镇已实测，普通洛兰首领房与翻牌画面仍待单独实测。隔离进程已结束。正式 service PID 25708 及角色存档均未参与本批构建、登录和验证。
+- 票据端口修复后资源专项通过（830a25655cd140dfb200b2b528ba4cff）。包含重复翻牌表的整合版 Release、服务、技能、PVF 换版（53014df039504ef59e1b577957e71b13）、加密通信（60fa4471b555402aaf1b404165bc7b1c）和完整基础回归（c8aa95dc461f48cbb7aa1c541473338d）均通过。日志在 `_tmp/lorien-result-20261125-224536/reward-tables-*`。IDA 复核本版 EXE 的 0x582DA0 按 UID 消费单人成绩、最快时间及新纪录位，评分通知字段布局保持一致。
+
+### 11 月 26 日　普通启动入口支持原包使用的本机地址
+
+- NativeChannelSchedule、ServerHost 读取 85A `df_channel_r/src/daemon_config.cpp` 的 `[server]` 下 `this_ip` 和 `this_tcp_port`。本机服务在配置的 IPv4 回环地址上监听目录和各游戏频道，返回连接抵达的本机地址。既有未配置地址的安装使用 127.0.0.1。NativeChannelReadinessSelfTest 的配置用例包含后置注释、重复端口和独立 bridge 节。
+- `start-client.cmd` 支持将台服 `DNF.exe` 的实际路径作为首个参数。指定路径时 `tools/run-native.ps1` 从当前 READY 记录取得目录地址和端口，直接启动该客户端；无参数仍使用原有安装的启动方式。通过实际进程记录所选映像，供后续防止重复启动、备份部署与验收查验。没有改写已安装客户端或 Windows 网络配置。
+- `appearance-20261126-044527` 用普通 `--serve` 加独立的数据库、原版 PVF 副本和 `cfg/channel.cfg` 完成频道、选角、进入赛丽亚房间。04:53 在该会话的 `launcher` 子目录以 `start-client.cmd <台服原包的 DNF.exe>` 复测，程序与配置为同版，数据库来自独立测试夹具。日志 `launcher/runtime85/logs/server.log` 记录 04:55:39 的选角成功和城镇区域 1/1。客户端凭证 `launcher/_tmp/client-origin-7896.json` 记录双端 PVF 相同、EXE 与压缩包匹配及兼容脚本关闭。窗口显示二级鬼剑士和赛丽亚。
+- 第二轮外层实验脚本在已确认进城后，等待 .cmd 的重定向输出迟迟未返回。按保存的 PID、映像和启动时间关闭这次的客户端与独立服务后，外层取已退出的 PID 导致其状态码为 1。启动脚本本身写入成功的会话和来源记录，两者的结果分别保留。正式服务仍在运行。副本首领的评分和翻牌等待原包实机验证。
+- 正常监听地址版本完成 Release、服务、技能和 PVF 换版专项，最终资源标识 5fd607801bd34d53ac2cce650e0b622e。两次测试的额外服务端 PVF 文件在退出后按本轮路径和 SHA-256 清理，保留同源的原包验收目录、独立数据库和启动记录。
+
+### 11 月 26 日　评级配置与服务端地图版本
+
+- NativeDungeonRankRules 依据 `importRankSystemScript` 按出现顺序读取平均通关时间、时间奖励及评级。平均时间可追加其他副本的记录，同键仍报错。时间奖励按原顺序追加，后写的评级段从第一个 16 位阈值覆盖，未覆盖的后续阈值仍保留。NativePvfRuntimeSelfTest 的改版覆盖增补副本及 40 秒奖励，并用后置短评级段验证 16 位写入和尾部保留。Release、服务、技能及资源专项通过（3658eb07b8a9455ca75a9287b5fda87e）。
+- `rdar_script.cpp` 的 LoadStreamFromPack 优先读请求路径，缺失时调用 findFileWithServerToken 尝试同目录同名的 `(R)` 文件。编译脚本 include 也经 LoadStream。NativePvfArchive 在根脚本和嵌套引用上复用此规则，保留真实来源偏移、版本缓存和物理文件提取。NativeTownTravelCatalog 从选中的服务端地图取得移动区域、任务条件和路径。Python 静态读取工具 tools/native_pvf.py 的令牌模式采用相同顺序。原包共存例子为盗贼的 `nicolasblackareaex.skl` 及其带前缀副本。赛丽亚的 `Elvengard/Gate.map` 只有前缀版本。
+- 后续城镇传送核对：台服 EXE 的 `0xBD34A0` 依据消耗品的 int data 选择目的村庄。原生 `CAlchemist::OnTeleportCharacter` 选择村庄的入口区域，取服务器地图第一块 virtual movable area 的整数中心。该药在当前台服脚本要求 60 级，不能作为二级鬼剑士的洛兰验收途径。地图来源已定位，传送药品的使用、冷却、交易状态和通知流程尚未完成。本批使用隔离资料。
+
+### 11 月 26 日　本机 DNF.zip 副本的普通洛兰结算和回城（项目目标安装目录待验）
+
+- `appearance-20261126-060322/client-origin.json` 记录进程 19540 从台服压缩包验收目录启动。两端 PVF 同为 `B4EE7EF6…`，EXE、dbghelp.dll 均与压缩包匹配。服务端用 `_tmp/lorien-result-20261125-224536/client-verification/prepare.py` 生成隔离版，增加代走城镇入口和相邻房门的测试指令。生产源码、原包客户端与地图路线均未加入该指令。
+- 账号在隔离库 GM 名单内。06:09 原包按 PVF 的 GM 模式命令发出 CMD176，模拟端开启模式。NativeGameMasterCommands 和 NativePvfResources 从当前资源读取启用及清房命令，ServerHost 在启用前检查已选角和名单等级。重复启用保留模式。普通账号拒绝、未启动时拒绝清房、资源换版后的中文命令等用例已通过。GM 对接属于本地模拟端适配。原 VM 的 CMD176 自身还检查已有 GM 模式。IDA 核对 0xBAE923 的 CMD176 writer 和 0x13C6E40 的字符串编码。日志在 `_tmp/lorien-result-20261125-224536/gm-command-*`。
+- 客户端选择普通洛兰，在地图 3、8、14 依次加载。GM 清除各房 4、4、7 个敌人，房间移动由隔离指令触发。06:20:58 清场后客户端自行提交 45 字节的 CMD46，收到评分 NOTI34、奖励 NOTI35，随后发送 CMD69 和 CMD70。倒计时选择普通牌。SQLite 完整性检查通过，一个席位、一份收据、一局 settled=1。评分 50，经验 1171→1467，金币 159→180，最快时间 262736 毫秒，难度权限保存为 1。
+- 原包显示“是否繼續？”菜单，点击“返回城鎮”后实际返回艾尔文防线，同一会话于 06:23:48 记录回城。交互式手动选牌尚缺该原包的实测样本，普通攻击击杀及步行跨门也未在此轮覆盖。隔离进程已退出。本批修复留在源码，正式服务运行先前部署。
+- 服务端地图选择的完整基础回归通过（1383340f02214a0cab91652690c74f2c），包含嵌套引用实际物理来源的换版专项通过（12777e026e3d444785b54543cf67879f）。脚本索引验证覆盖无前缀优先和缺失时的服务端前缀选择。GM 批次在加密协议回归（7fb53811bb5c4442a5455333b8ff542e）及资源回归（4390128cf3a64be7a392cc93e3e73b38）通过。
+- 第二次原包验收使用同一个隔离路线工具、独立数据库和相同的台服原包。证据目录 `_tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-071254` 的 `client-origin.json`、`logs/server.log` 和 `server-data/native85.db` 可交叉核对。普通洛兰地图 15 的首领房清场后，窗口依次显示 Rank、Result 和八张可选卡。倒计时结算的一局获得 414 经验和 26 金币。随后同一角色再次进入普通洛兰，亲自点击上排第二张普通牌、下排第三张金牌。07:35:52 两次 CMD71 分别扣费 0 和 100，翻出的普通牌发放 33 金币，金牌发放装备 14400。余额 185→118，经验 1585→1999，数据库每局各一份收据，quick_check 为 ok。07:38:31 点击结算菜单返回艾尔文防线。主动选牌与超时自动选牌均完成原包验收，清怪与换房仍按本节记录的方式执行。
+- NativeClearRewardRules 的概率向量扩容保留旧前缀，后补行在按等级取第一条时与原生零记录一致。只指定大行数时不预分配整张表，显式写入的行数由实际脚本内容决定。重复调整概率条数的隔离 PVF 回归通过（e1091f4eacb54f41b8ab395a2ff941a6）。
+
+### 11 月 26 日　客户端目录更正与城镇传送回归
+
+- 项目最初指定的台服安装目录在 `docs/handoff/DSH会话摘录-2026-11-05.md` 第 11 行。07:12 隔离会话的实际进程为 `archive-client/Run/DNF.exe`，其来源记录中 `projectImagePathMatches=false`。这轮观察到的评分、翻牌和回城只登记在该 ZIP 副本上。较早四轮使用 VM 配套汉化端的记录已撤回。安装目录与 ZIP 的 EXE、PVF 相同，dbghelp 与本地连接组件存在差异。正式客户端普通洛兰仍待验。
+- 移除隔离脚本 `_tmp/lorien-20261121/roster-ui-isolated/check-appearance.ps1` 根据是否提供测试库自动切换 ZIP 的分支，并在 AGENTS.md 校正验收说明。使用隔离存档时也默认选项目安装目录。当前手工入口是 `start-client.cmd`。更正期间未启动游戏。
+- 城镇传送药使用流程位于 NativeTeleportPackets、NativeTownStore、NativeInventoryStore、NativeStackableUseCatalog、NativeTownTravelCatalog、NativeWorldSessions 和 ServerHost。CMD237 读取道具格、物品标记、空间、目标村庄。85A 的 teleport_dispatcher.cpp、calchemist_stackable_runtime.cpp、game_world_runtime.cpp、stackable_script.cpp 以及 EXE 0xBD34A0 支持该流程。传送药等级、使用地点、冷却、目的地和地图入口中心来自当前 PVF；事务一起保存位置与消耗。按单人城镇实现，组队、交易状态及原版冷却拒绝应答待核对。技能动作与真实道具界面也仍有待实测项。
+- 首轮普通通信测试标识 61e41a1bca5f460e810b896a9afcb036。NativeTownDirectionWireSelfTest 增加 12 职业等级、库存、目标中心、写入失败回滚和重复请求检查。NativePvfRuntimeSelfTest 增加真实资源换版，覆盖药品等级、可选村庄、维护冷却、重复段与入口矩形平移。当前正在串行运行 resource-checks、foundation 和 wire，专项日志保存在 `_tmp/lorien-result-20261125-224536/potion-*`。本批尚未部署。
+- 资源换版回归和服务、城镇技能专项通过，PVF 标识 b8e39136dbd747bd8a14aeba63d8a094，Release 零警告零错误。隔离脚本的三个来源分支均以脚本自身的路径选择表达式离线执行，默认提供存档仍选项目目录，显式指定的 ZIP 和 VM 模式各取对应路径。下一次进程凭证另有 clientSource 和实际映像核对。
+- IDA 复核 VM 彩虹积分查询。0x871FCE0 的分派表指向 0x84D7DB0，0x84D7D40 检查角色、账号和事件脚本管理器，0x84D7C50 从角色事件类型 15 读取阶段及积分。VM 与随源码恢复的启用条件一致，未提供独立的官方活动日期证据。此处仅记录调查，尚未增加活动开关或积分发放。
+- 完整 foundation（af743e9fdc9a40f082c509d751d90042）与本版 wire（b1deb134667348b6af2f8cef28872e5b）均退出 0。普通洛兰、12 职业城镇与传送药均使用隔离库。前述资源换版、foundation、wire 的完整输出已分别保留。
+
+### 11 月 26 日　项目安装目录普通洛兰实机复测
+
+- 两次 Windows 进程均实际加载 `D:/网单/DNF/85A/DNF/Run/DNF.exe`。092614 的隔离脚本首次使用自定义端口时，PowerShell 把尾随问号当作变量名的一部分，导致传入票据缺少端口。改用显式格式化后，092839 会话 PID 16432 经希洛克 11 频道看到二级鬼剑士、选角进城、模型正常。两端 PVF 摘要相同。本机安装目录含原有连接组件。
+- 实际选中洛兰并进入地图。隔离服务使用与先前 ZIP 对照相同的测试构建，角色通过 GM 指令清怪，跨门用测试服代走。地图 4、3、8、10 和首领地图 15 依次清场。09:56:48 首领房 7 个敌人清除，随后服务处理通关报告、发放评分和奖励，客户端显示 Reward。自动结算后游戏提示获得 33 金币，出现“是否繼續？”菜单。09:58:10 点击返回城镇，画面已回到艾尔文防线。
+- 对照测试库复制前后，角色金币 118→151、经验 1999→2493，奖励收据 2→3，两库 quick_check 均为 ok。证据目录为 `_tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-092839/` 的 client-origin.json、server.log、server-data/native85.db。此轮覆盖测试服清场后的自动结算、入账和回城，普通攻击击杀、步行跨门和主动点牌需分别验收。窗口和本轮服务已退出，安装目录的 DNFServer.ini 与本轮独立备份 SHA-256 一致。正式实例 25708 继续运行，本批未部署。
+
+### 11 月 26 日　普通地下城的地图、怪物和物件通关条件
+
+- 重新核对原始故障会话 `_tmp/lorien-result-20261125-224536/before-server.log`。22:41:33 地图 15 的首领先于最后一只哥布林死亡。两条 CMD39 都被接受，最后一只死亡后服务端发 NOTI31，随后的首领校验也成功。接下来收到的 45 字节 CMD46 被旧解析器拒绝。这份历史样本和上批 GM 实测分别覆盖战斗上报及修正版的结算展示。
+- 现用 PVF 的 12 份 DGN 共含 23 条迷宫通关条件，其中 21 条要求摧毁指定物件，2 条要求清指定地图。Dungeon 110 的目标是物件 8500 四次。85A 的 map_runtime.cpp 读取每条目标和次数，清地图强制计一次。battle_field_select_helpers_runtime.cpp 按所选迷宫建立本局计数；battle_field_front_runtime.cpp 逐条累积，遇到已满的同类同目标行停止。cparty_die_mob_runtime.cpp 在有效击杀后先检查房间是否清空和终点坐标，再按怪物原始类别更新猎杀条件。CMD39 的物件分支查当前地图的静态物件，通关后晚到的死亡上报走拒绝应答。
+- 变更位于 NativeDungeonCatalog、NativeDungeonSceneLoader、NativeSoloDungeon、NativeTutorial、TutorialRun、ServerHost、INativeDungeonRun、NativeDungeonResult、NativeDungeonClearStore、NativeDungeonCardRound。通关目标和各地图可摧毁物件随入图快照绑定，结算入口验证配置条件的实际完成情况。NativePvfRuntimeSelfTest 在同一真实洛兰 PVF 的隔离副本加入清地图和摧毁物件两次，验证新代在起始房可完成，旧代继续照原来的路线运行。旧帧、地图外目标和通关后上报均有专项覆盖。NativeDungeonRecoverySelfTest 已同步结算凭据，NativeNetworkDungeonReturnSelfTest 和 NativeNetworkGlobalTutorialSelfTest 增补加密连接上的物件通关用例。
+- `_tmp/static-repair-20261119/verify.ps1 -Stage resource-checks` 通过，热更新标识 03140afce4b34c348e21d1be2a9eae1d。首轮 wire 通过（336bc5aca2a94c8c83926302a4416015），新增的加密物件用例需在重新构建后验证。日志在 `_tmp/lorien-result-20261125-224536/conditions-*`。本批使用隔离存档，未部署。特殊玩法另有各自的入口、演员或物件处理，单条通关判定的通过不能代表整个副本可玩。
+
+- 完整基础回归退出 0（f2fe304e1a5245ef9215d8b1fa3d01a7）。新增的加密用例重新构建后通过（08a6ca1cbe03453c8ba63a1e000c0496）。隔离洛兰在首领与杂兵仍存活时，由第二个有效的物件报告触发通关，随后完成现有整套评分、经验、翻牌和任务检查。重放首个物件报告没有提前触发，通关后报告剩余活怪收到原生的 CMD39 拒绝回执。
+
+### 11 月 26 日　精英怪死亡后的钥匙计数
+
+- 85A 的 CBattle_Field::kill_monster 在角色分类 1 有效死亡后取一次 libc rand，余数 1 至 99 使本局计数加一。CParty::die_mob 先发 NOTI38，再给分类 1 发独立 NOTI50。IDA 在台服 EXE 0x583659 复核死亡通知的单字节读取，0x590C09 复核 NOTI50 对客户端计数的写入。reset_field 仅在重置副本时清零。原模拟端始终写零并缺少 NOTI50。
+- TutorialRun、ServerHost、MonsterDropPackets 已按本局保存计数。GM 批量清房保留每只怪死亡时的值。普通角色类型保留死亡通知的哨兵值。NativeNetworkDungeonReturnSelfTest 将隔离洛兰起始地图的精英数设为 2，逐只验证死亡通知、同步通知和后续房间。Release 零警告零错误，包含物件通关的加密回归退出 0（7db1f92d6ba2476b9b5cd86f9d463b15）。日志在 _tmp/lorien-result-20261125-224536/champion-count-wire.log。本批未部署。
+
+### 11 月 26 日　每图怪物掉落上限和地下城指定掉落
+
+- 85A 的 CBattle_Field::ConsistMap 在生成房间的怪物和物件后调用 MapInfo::SelectDonsterItemDropLimit，按当前房间的 UID 列表打乱顺序。普通静态地图怪的 counted_by_map_info_ 为零。非零地图例外优先于服务端全局配置。挑选发生在入房时，回访沿用本房原选择。击杀奖励计数使用另一项地图例外。CBattle_Field::_MakeDropItems 独立调用 CDungeonDrop::generateSpecificItem，从地下城的 [dungeon drop] 按原顺序权重选取一个类型 1 成品。
+- NativeDungeonKillRules、NativeMapCatalog、NativeMonsterDropRules、TutorialRun 和 NativeTutorialMonsterDropGenerator 已接入普通房间掉落资格与地下城指定掉落。NativePvfFixture、NativePvfRuntimeSelfTest 在隔离 PVF 写入两次地图例外并验证后值、新旧资源代、每房只选两只及受限怪物仍掉地下城指定物品。原来非零上限会导致所有怪物掉落被跳过。改版测试首次因原包词表缺少这些标签中止，改为沿用测试词表并追加索引。另一轮发现把资格放进怪物模板会影响客户端入图的模板一致性校验，现以房间 UID 集合保存。资源专项 09b9d5bcd77b4f48aaf12b5513fdc302、通信专项 9ed6d25c6e9b406b89d90036ef2a7f6d 通过。
+- 同批补充地下城指定装备的怪物死亡通知及拾取。NativeGroundItemRegistry、MonsterDropPackets、NativeInventoryStore、WorldState、ServerHost 与 TutorialRun 使用掉落成品自身的显示增幅字段，保留物品的真实增幅、怪物来源与附加信息。NativePvfRuntimeSelfTest 对未净化装备检查 NOTI38、实际入库和后续净化。末轮使用 room-drop-*、ground-equipment-* 日志串行验证。本批使用隔离数据。世界掉落非空与独立掉落表、部分装备形态的端到端处理仍待推进。
+- 指定装备的末轮资源、协议和完整基础回归均通过，分别为 c39b482868fd4f6f9b94e9b784f35646、264209303df9496aa66966ac7d6c8a40、314a2beffbe3452196b523d858362698。测试核对怪物死亡通知内未净化字段、地面物品身份、入库和后续净化。
+
+### 11 月 26 日　怪物自身的物品表与世界掉落
+
+- 85A 的 CMonsterDrop::_generateMonseterSpecificItem 和 CMonster::drop_item_index 先按脚本指定次数抽普通表，再按非零的怪物类别多抽一次。采用专属总概率表的怪物另用全局随机数来源。CWorldDrop::generateRandomItem 在普通单人场按怪物等级选择表，每次尝试先判概率，再按累计权重严格比较。世界掉落创建普通成品，地下城和怪物专属掉落使用类型 1。ImportWorldDrop 的重复索引沿用前面的候选物品并以本行重算总权重。检查了每张表实际启用的等级和候选行。
+- NativeTutorialMonsterDropGenerator、NativeMonsterDropRules 和 NativePvfRuntimeSelfTest 接入上述路径。带独立掉落记录的哥布林也继续处理已经实现的普通、专属和世界掉落。改版 PVF 与旧代并存时，隔离测试得到物品顺序 1047、1004、1055，对应怪物、地下城和世界三个来源。正常 Release、服务与技能回归、热更新 d1101056347f49c09f461db792e823d8、协议 459ec5c9a8d74fa59cb04e508294837f 已通过。尚未完备的分支包括独立掉落、时装和部分特殊池。专属掉落的物品按普通背包模型覆盖。
+- 继续将 CMonster::generateCatchMonsterItem 接到 CMD39 的完成标志。它在有效捕获时逐行判概率，按配置数量复制生成的成品，随后进入常规掉落。VerifyTeleportUpdate 所属的同一套资源热更回归增加成功和未标记捕获的对照，结果待当前串行回归。证据日志在 _tmp/lorien-result-20261125-224536/specific-world-* 和 capture-*。本批未部署或写实机存档。
+
+- 捕获标志与普通击杀的最终回归通过。隔离配置发两件捕获物品时，通知内包含两条成品记录；同一配置未标记捕获时保留常规掉落。资源、通信、基础回归标识分别为 4738a07bdc9644edb660d1dc5d2ed4e2、466693a2da8c414b8450d7babbd36a3e、305bcabe2f6f4cd3a54470fd688c1df3。
+
+### 11 月 26 日　普通单人怪物的独立掉落
+
+- 原生 monster_runtime.cpp 按基础怪物脚本编号绑定 etc/independent_drop.etc 的分组零行。battle_field_die_mob_runtime.cpp 与 independent_drop_generator_runtime.cpp 共同确定调用参数：使用怪物等级检查区间、地下城难度选概率、队伍人数选尝试次数，按掉落物品匹配等级差修正。文件组和行内组按权重顺序选取。直接物品按本行成功次数和上限生成。
+- NativeIndependentDropCatalog、NativeTutorialMonsterDropGenerator、NativeIndependentDropSelfTest、NativePvfRuntimeSelfTest。修正十六进制输入的读取，普通击杀按本局资源先生成独立掉落，再处理捕获与其他来源。隔离洛兰将哥布林的 3015 配置为三次尝试且最多两件，换版后实际获得两件，随后依次得到怪物专属、地下城和世界物品。原资源仍保持原始概率。Release、服务和城镇技能回归已通过，PVF 标识 8942cbf599cc4322854448441efb9538，通信标识 7d1b6066499a48669d6f8db2da1aa7d8。完整输出在 _tmp/lorien-result-20261125-224536/independent-*。当前覆盖普通单人场，特殊模式加成、时装生成及原版实机画面仍分别待验。本批未部署。
+
+### 11 月 26 日　洛兰实机死亡与普通单人复活
+
+- 隔离测试目录 _tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-154325 记录了台服安装目录 D:/网单/DNF/85A/DNF/Run/DNF.exe 的实际映像和两端 PVF。测试服预选普通洛兰并将起点移至首领房，客户端实际加载地图 15 和七个敌人。普通攻击期间出现耐久上报，角色倒地后显示幽灵状态。16:30:20 客户端发来 8 字节 CMD40，旧服务记录为未支持。这一局没有击杀首领，普通攻击击杀后的自动结算仍待实测。
+- 已按 character_runtime_dispatchers.cpp、cparty_death_runtime.cpp、cparty_giveup_state_leaves.cpp、cparty_dungeon_fail_runtime.cpp、packet_dispatcher_use_coin.cpp 和 inventory_value_state_batch026_runtime.cpp 接入普通单人死亡与复活。TutorialRequests 读取死亡原因、数值及复活目标。TutorialRun、ServerHost 按本局身份处理 NOTI32、10 秒失败计时与复活应答。TutorialProgress 在事务内复读角色余额，先用普通余额，再扣付费币。NativeDungeonCatalog、NativeSoloDungeon 读取地下城及难度的用币限制与免费条件。NativeSoloClearPlan 依据本局实际复活次数校验无复活难度资格。
+- NativeNetworkDungeonReturnSelfTest 在实际加密连接上验证普通与付费币扣减顺序、余额不足、错误目标、写库失败后重试、旧死亡请求与旧复活请求重发、超时回城和复活后正常通关。换用隔离 PVF 后，零余额、零次数上限的免费难度仍可复活，通知带免费标志，数据库余额为零。Release 零警告零错误，最终通信回归标识 6fcc0f25573b4388803da04c03efcdda，日志为 _tmp/lorien-result-20261125-224536/free-revival-wire.log。本轮修改在工作区，正式服务尚未部署。
+- 独立掉落完整基础回归标识 2ad3c5b92661446a892da84c552dfa7c。随后修正怪物与装备数值读取，以及重复队伍人数掉落配置的字节覆盖。资源换版、通信和基础回归标识分别为 9567045293a74f1594cb22913496a2d1、14433f570cda4b61a05738eb6df7720a、2c271149e53b4165b8129f49f0f52f88。日志保存在同一目录的 numeric-drop-*。高级角色失败时的虚弱惩罚是下一处待核对分支。
+
+### 11 月 26 日　客户端组件核对与普通副本倒地、通关竞态
+
+- 复核工作区指定的台服安装。11 月 26 日 09:28、15:43 两次进程都在 D:/网单/DNF/85A/DNF/Run。该目录的 DNF.exe、Script.pvf 和正式服 PVF 对得上本机 DNF.zip，dbghelp.dll 不同，另有 DNFServer.dll、DNFServer.ini。ZIP 对照目录的 dbghelp.dll 与包内一致。tools/get-client-origin.ps1、tools/run-native.ps1 和隔离脚本补记磁盘差异及启动时实际加载的两个连接模块路径，按 PID 核实映像。两份磁盘复核 JSON 在 _tmp/lorien-result-20261125-224536/*-component-review.json。之前的 GM 清场、普通攻击倒地和 VM 对照使用的客户端及各自观察仍见上文。用户指出用错客户端后，本轮先做离线验证，普通攻击击杀仍待验。
+- 85A 的 CParty::ClearDungeon 设置胜利标记。CParty::party_dungeon_fail 在计时器触发时再次检查胜利和成员生死，DisPatcher_DieMob 的普通分支准许最后一击在死亡之后上报。TutorialRun 保留倒地状态，获胜后撤销失败计时。NativeDungeonSelfTest 对多个洛兰起点与首领房组合覆盖倒地和胜利相邻的情况。
+- NativePvfResources 从 etc/serverparameter.etc 的所有 [light server no] 段读取轻量大区。本机原始值为 8，希罗克为 3。ServerHost、TutorialProgress、WorldPackets 给普通单人场的失败回城和提前退出接上 CUser::giveup_panalty。角色等级大于 17 时按原生规则存体力 10，城镇区域通知后、基本资料前发送一次 NOTI33。城镇每分钟恢复体力仍走 NOTI4。IDA 核对客户端 0x5816D0 从包读一个字节并给本地人物写入数值。当前主线没有可激活会员权益类型 12 的入口，特殊玩法仍由普通副本入场校验拦截。
+- NativeNetworkDungeonReturnSelfTest 和 NativePvfRuntimeSelfTest 增补 17／18 级、GM 模式、换版轻量大区、写库失败重试和重选后还原体力的验证。资源回归通过（310082b638ad471c9c7357e637579bd7）。第一轮通信测试发现误用了城镇恢复通知 NOTI4，当时数据库内体力确为 10。修正为失败回城专用 NOTI33 后重新构建。其余输出在 _tmp/lorien-result-20261125-224536/weakness-*。本批未部署，使用隔离存档。
+
+- 客户端校验以本机 D:/网单/DNF/85A/DNF.zip 为对照，逐文件计算 SHA-256。原工作区已有解压副本的 3124/3124 个文件相同，额外文件为零。指定安装树有 3122 个相同，Run/dbghelp.dll 不同、Run/DNF1.exe 缺失，另有 14 个文件。文件级差异在 _tmp/lorien-result-20261125-224536/client-full-sha256-review.json。原包对照启动会同时核对实际进程映像和当时已加载的连接 DLL。
+- 普通结算和倒地修复的 Release 构建零警告零错误。隔离 wire 为 2b5927caffc84b72bae8f93c939fdefe，完整 foundation 为 fe30f8c4e8da49a7b347074e966eff0b。验证轻量服额外入场会正常消耗第一间的疲劳，测试总数已计入这一次。测试日志读取与服务端写入使用同一把锁后，wire 再次通过（8b1d895f7bc04dc49cb78fec8b35a296）。正式服和实机库均未部署或改写。
+- 原包实机只使用独立角色库副本。FighterFixture 在隔离构建内按游戏经验和 PVF 成长规则准备 50 级鬼剑士、装备有效的 50 级太刀 27672。191721 成功登录进城，193704 首领地图 14 的七个敌人实际加载，并收到客户端 CMD37。这份首领地图没有普通起点的 [dungeon start area]，该局没有收到怪物击杀 CMD39 或结算 CMD46。195510 改为从正常地图 3 开始，测试服立即发送地图 8，客户端没有完成第二次加载。200227 取消自动选图后，客户端在打开选择界面约 29 秒后发 CMD132 回城。这些记录位于 _tmp/lorien-20261121/roster-ui-isolated/appearance-20261126-* 的对应时间目录。四次隔离会话均已退出。首领房尚缺玩家普攻击杀及随后自动结算的完整证据。保留已备好的测试角色供正常进门复核。
+
+### 11 月 26 日　首房和后续房间的加载通知
+
+- 原生 cparty_finish_loading_runtime.cpp 的首次 OnStartMapFinishLoading 在门票事务后应答 CMD37，后续各房只发 NOTI30。同房重报直接返回。cparty_accessors_runtime.cpp、cparty_dungeon_start_runtime.cpp 和 dungeon_runtime_constants.cpp 确认单人每次进图等待 120 秒，过期按无虚弱退出。引用的源文件内 IDA 地址与目前挂载的 VM 重编译 ELF 地址不同，本批按函数源码归属核对。
+- TutorialRun、ServerHost 按已发布的房间和请求序号处理确认与超时。NativeNetworkDungeonReturnSelfTest 在普通洛兰实际加密通信中验证门票事务、旧房重报和后续房没有首房应答；NativeNetworkGlobalTutorialSelfTest 验证各职业全局教程。NativeNetworkRecoverySelfTest 用受控时钟验证 119999 毫秒仍等待，120000 毫秒无虚弱回城、迟到报告、重新进入和及时加载后撤销超时。
+- Release 零警告零错误，加密回归 c10868dcc59043359c9e6196b6d7b816、完整基础回归 74cfcbab86ad492f8ae61bfc1906c1d8 均通过。输出在 _tmp/lorien-result-20261125-224536/room-loading-*.log。此次修复未部署。上轮由测试服务代走的房间未收到第二次加载确认，尚未证实与重复应答有关。
+
+### 11 月 26 日　普通地下城击杀经验和周末加成
+
+- CParty::kill_monster、getMonsterTotalExp、sumGainedEachExp、map_monster::isNamedMonster 和 CUser::gain_exp_sp 确认普通副本每只怪物的经验在死亡通知前到账。原模拟端只在通关时发经验。核对当前台服 EXE 的 0x5990C0，从角色等级、当前总经验到最后两个分类共读取 49 字节。服务端对照了 type 87 周末奖励的取整、队伍权重及具名怪物按编号的三倍系数；type 24 的队伍活动按 85A 规则需要多于一人。
+- NativeDungeonEconomyRules、TutorialProgress、NativeTutorial、WorldPackets、ServerHost 已接通普通单人 CMD39 的经验事务。基础经验取现有 monster_reward_ref，角色与怪物等级、房间实际类型、难度和当前副本绑定的 PVF 共同决定数值。升一级时保存角色、成长属性、SP/SFP，并向客户端发送经验和角色详情。关闭后重开保留已获得的经验。有效击杀的掉落禁止标志不取消击杀经验；GM 清房没有经过这条正常击杀发奖入口。特殊副本、尚未激活的会员、持续药效和公会加成仍需要对应业务入口。
+- NativePvfRuntimeSelfTest 在同一份隔离归档追加首领倍率和周末百分比，收入 288→720，持有旧归档仍为 288。NativeNetworkDungeonReturnSelfTest 逐怪核对加密 NOTI37 的经验、周末分类、数据库及后续 NOTI38，另验证 SQLite 中止后同一只怪可重试且重报不重复发奖。首次通信测试的重报读取提前消费了精英钥匙通知，已调整用例按正常顺序收包。
+- Release 零警告零错误，资源换版 14a91fa869554eadab6dba3288e7c449、加密通信 3f4f344290ac4be6929bb854d523008a、完整基础回归 b00fa1ac45da445dbd9ff9d5a70d6a24 均通过。日志在 _tmp/lorien-result-20261125-224536/hunting-exp-* 和 hunting-checked-*。本批未部署。后续命中任务怪时还需处理 PVF 的任务材料。当前 PVF 有 1587 行 [monster reward item]、1510 行 [enemy reward item]，共 363 种物品，逐项均为 [quest] 类型。
+
+### 11 月 26 日　任务怪材料直接入包
+
+- NativeQuestCatalog、NativePvfResources 和 NativeItemCatalog 读取普通与轻量大区的击杀物品表、地图及难度限制、每条记录的尝试次数、背包数量上限和装备的 [quest item drop rate bonus]。相同用途的段以脚本中最后一次定义为准，发布资源时逐项校验生效奖励的物品类型。85A 的 ParseMonsterRewardItems、Quest::CheckKillMonster 和 CUser::CheckQuestMonster 给出字段和判定顺序。对照 dnf-winport 的 CItemList/insert_item.inc，其原版汇编注释确认装备索引是查询键，数值为掉率加成。85A 恢复源码在该索引处把键值写反。
+- NativeQuestMonsterRewards、TutorialProgress、ServerHost、WorldState 和 InventoryPackets 按已接任务槽处理。每次实际死亡按怪物编号、普通敌人或 APC、所在副本和难度匹配。达到任务上限时从其余候选中重抽，命中的材料直接写现有任务物品格或走正常入包，随击杀经验同事务提交。现有任务格追加沿用原版 update_item，只受该任务的数量上限约束。未实现的持续炼金药效、会员 79 与特殊玩法的额外倍率仍需各自所有者。
+- NativeNetworkDungeonReturnSelfTest 在加密洛兰修改任务 102 的普通与轻量表，核对两次击杀把材料累加至三件、数据库与物品变化通知一致。写库故障后重试只入账一次。NativePvfRuntimeSelfTest 用真实资源热换测试装备加成、新旧大区表、数量上限、普通怪与 APC 差异及满格原栈的直接追加。Release 零警告零错误，最终资源 cd6299f7808d4384862ba0b4b38b7260、通信 48a899504fc047d8ade47e284e96e81a、基础 4e8e5f7e96e24e3a91ffd02d2c0706c4 均通过。日志前缀为 _tmp/lorien-result-20261125-224536/quest-monster-full-*。正式端未部署。
+
+### 11 月 26 日　普通副本的活动怪物
+
+- 现行 PVF 有 29 个地下城仅因为声明 [event monster] 被旧的普通入场判断拒绝。已对照 85A 的 dungeon script importer、BuildEventMonsters、CBattle_Field::add_monster_event 和 MapInfo::SelectDonsterItemDropLimit，接入启动时的活动 36、迷宫内选格及实际房间出怪。未开启活动时使用普通房间，开启后按本局资源的尝试次数、权重和位置表生成。怪物类型、等级、掉落次数和原生四字节生成序号随本局保留。
+- NativeDungeonCatalog、NativeDungeonSceneLoader、NativeSoloDungeon、NativeTutorial、LocalStore、TutorialRun、WorldPackets、ServerHost 及对应回归已更新。使用真实原包校验烈焰格拉卡和龙人之塔入场、首房序列化。独立 PVF 换版校验普通/活动怪掉落上限、候选房间及位置轮用。加密洛兰检测编号 10000 的活动怪，实际发出击杀和经验。首次通信测试的隔离库活动行主键重复，已更正该测试数据。
+- Release 零警告零错误，资源 2bf46c02541741f6ad45f5635cb0f9b8，通信 699eb5c8d8f44d66803bdf5551869550，完整基础 dbd061499afc4f60835120505b9b9edf。证据在 _tmp/lorien-result-20261125-224536/event-actors-*。尚未验证这 29 个地下城的逐个通关画面；特殊活动类型另有自己的选图和入场规则。本批未部署。
+
+### 11 月 26 日　首领先于杂兵死亡时的结算
+
+- 85A 的 Dispatcher_BossDieCheck 按已分配首领 UID 消耗本局队列。最后一项触发一秒计时。CParty::OnTimeoutBossDie 先检查胜利标记，对剩余非零队伍单位调用通常的 kill_monster。Windows 移植 CPartyDepsD2/OnTimeoutBossDie.inc 也保留了快照后逐只处理的逻辑。用 IDA 查台服接收分派 0x58F8B0，通知 115 对应 0x5817C0，成功分支读取是否已全部确认与首领 UID。原模拟端只对已经收到 CMD39 的怪物回确认，缺少后续清房。
+- TutorialRun、ServerHost 现以本局实际分配的当前房首领为依据。只消费一次有效确认，计时内先收到普通击杀仍走原入口。房间已经完成、已经切换或先到了失败期限时撤销旧清理。超时清房复用普通死亡事务，保留经验、掉落、任务物品与一次性结算。客户端发来的非首领 UID、旧 UID 和重复确认都不能启动清房。
+- NativeDungeonSelfTest 验证各职业、双首领、加载前和结算后的计时状态。NativeNetworkDungeonReturnSelfTest 在原 PVF 洛兰最终房分别发送 CMD39 后确认和先确认两种顺序，保留其他活怪。每个实际房内敌人恰一次死亡和经验通知，迟到的同 UID 报告被拒绝。之后完成评分、奖励事务、翻牌、回城和任务交付。Release 零警告零错误，加密回归 eca29aa4681641e39454dc7ff5871deb。记录在 _tmp/lorien-result-20261125-224536/boss-resolution-*。正式端未部署。
+
+- 完整基础回归 e7e2a387c827446c9d9f061b6a48c110 通过。随后在独立角色库实机使用与 DNF.zip 全文件相同的解压副本，实际进程 PID 29076 加载包内 dbghelp.dll，两端 PVF 摘要一致。会话 appearance-20261126-232910 由测试服代走普通洛兰，地图 3、8、10、15 均收到实际加载确认。首领房进入时有七只敌人。23:33:39 隔离测试服只处理首领的死亡，23:33:41 服务端发经验和死亡通知，余六只。后续只有耐久等上报，未收到玩家击杀报告、首领确认或通关报告。这个样本验证了加载和仅由服务端杀首领的表现，普通攻击验收仍缺。下一轮 234720 的游戏程序已启动并请求频道目录，computer-use 两次返回 failed to activate captured window；本轮已退出。屏幕键盘为本轮启动，窗口关闭请求后仍在运行，结束其 PID 时 Windows 返回拒绝访问。
+- IDA 核对游戏逻辑中的普通死亡 CMD39 writer，包括 0xA3F289 与 0xA9F8F2。NOTI115 的 0x5817C0 先读成功位、确认耗尽位和 UID。直接向相同的包构造入口传常量 117 的查找没有定位出 CMD117 writer，该发送条件仍待核实。
+
+### 11 月 27 日　通关菜单选择与回城
+
+- 台服原包实机日志 appearance-20261126-071254 在 07:29 和 07:38 两次记录 CMD72 的 request=2、command=2，随后到达正式确认。旧服务端忽略第一包。原生 packet_dispatcher_eplp_command.cpp 在状态 2 先广播选择，只有 request=1 才执行。CParty::SelectEPLPCommand 把状态推进至 3 再安排计时，计时回调才返回城镇。dnf-winport 的 dispatch_sig_26.inc 复核了无效选项的应答顺序。
+- ServerHost 与 NativeNetworkDungeonReturnSelfTest 接入选择更新、确认、重复请求及回城时限。三种隔离洛兰结算走实际 CMD72，验证结算凭据、选择回显、回城及随后交付任务。Release 零警告零错误，加密通信 4defb4f31927401bbfbb4d39f5b1c3ad，完整基础 93ca7daddcc548a980f8831d04f016c4，见 _tmp/lorien-result-20261125-224536/eplp-selection-*。正式端未部署。
+
+- 对照 dungeon_pvp_dispatchers.h、packet_dispatcher_msg_template.tpp 的 state 5 下限，以及 Dispatcher_BossDieCheck::check_error 的无队伍错误 8。ServerHost、NativeMatchingQueue、NativeWorldSessions 现区分普通城镇、决斗频道大厅、已选副本的队伍和实际决斗房。城镇或匹配中迟到的首领报告静默，副本选择中不存在的 UID 收到错误 21，已进入决斗房的角色收到无副本队伍错误 8。NativeNetworkDungeonReturnSelfTest 覆盖 12 职业，NativeTownSlotWireSelfTest 使用两名真实隔离连接分别验证排队和实际房间。Release 零警告零错误，通信 7d08828fe6044aa8a01eb6b58366c234，城镇 4dbc1287b131495ca3b55bcd4bebceb9，服务 75afa7bf6900450aba6366479e8841dd。日志见 _tmp/lorien-result-20261125-224536/stale-boss-*。本批未部署。
+
+### 11 月 27 日　觉醒技能的固定等级
+
+- 85A 的 ReconcileAutomaticGiveSkillLevels 在获得升级点数后检查第一觉醒所赠的主动技能，按该职业 .chr 和 .skl 的固定等级规则添加、提升或下调技能。SkillSlot::growtype_skill 更新原槽；没有该技能时走 insert_skill。NativeCharacterSkillGrants、NativeSkillCatalog、NativeSkillStore、NativeExperience、NativeTownStore 和 ServerHost 把这一规则接到升级、选角和在线换版。技能条变化时发送 NOTI19。
+- NativeSkillBuySelfTest 用隔离女鬼剑验证 54→55 级时 GigaBlade 在扩展快捷格 199 达到 2 级，SP/SFP 只按升级表增加。另验证技能槽已满、旧档技能等级偏高及未觉醒角色。NativeNetworkRecoverySelfTest 把同一 .skl 的成长间隔从 5 改成 1；在线角色保持原槽和点数，新客户端通知和独立读库均为 6 级，重复请求只发布一次。已开始的副本继续绑定入图 PVF。
+- Release 零警告零错误，专项和完整基础均通过。日志在 _tmp/lorien-result-20261125-224536/awakening-*，加密换版标识 c6201eb7db464eb6afc6034c001ac483、基础 7854637c580e4d88a9ba46bced4aa633。本批未部署。检查第二技能树时发现旧存档模型只有一套技能、SP 和 SFP；其独立持久化、切换和商城开通仍需完善。
+
+### 11 月 27 日　技能树风格的购买、独立存储和切换
+
+- 台服实际商品 31200 在 etc/newcashshop.etc 的 [premium] 段，对应物品 821，默认售价 1 金币，禁止赠送。原生 CCeraShop::IsSpecialItem 将它分到特殊类型 10。对照 respond_special_item_skill_tree_style、CPremiumLetheManager::InitSkill 和 SkillInitialize，在购买事务中初始化第二套技能、SP 和 SFP。定价、禁赠和开通时的各职业赠送技能均读取本次 PVF。改版允许赠送后，附件领取事务开通收件人的技能风格。
+- WorldState、NativeExperience、NativeCharacterSkillGrants、NativeSkillStore、NativeSkillTokenRefund、NativeExpertJobCatalog、NativeCeraCatalog、NativeCeraStore、NativeMailStore、ServerHost、WorldPackets 和 SkillPackets。两套技能分别保存学习、退款、拖动和升级后的点数，指令按原版共用。旧库缺少第二套资料时，第一次加载沿用旧版实际展示的两份相同布局，此后独立保存。IDA 在台服 EXE 的 0x57F37D 注册 CMD260 应答，0x564E10 读取切换后的技能树编号，0x59E260 读取双树技能列表。
+- NativeCeraSelfTest、NativeTownSlotWireSelfTest、NativeNetworkRecoverySelfTest、NativeSkillBuySelfTest、NativePvfRuntimeSelfTest 和 NativeNetworkGlobalTutorialSelfTest。12 职业分别购买并核验初始化，另在加密连接对照旧档、购买写库失败重试和重放、两套独立学习与换槽、切回和重登。在隔离 PVF 解除禁赠并改为 7 金币后，发送者从 100 扣到 93，收件人领取并开通，第二次领取失败。二阶段教程恢复分别核验两个布局。首轮回归暴露了旧测试要求两棵树布局相同，现已校正，覆盖原槽和两套真实点数。
+- 本批 Release 零警告零错误。资源 e1454dd2d64b47e7aff56587d52322c8，服务 ff8a8cab46414ac78a23c2a1908996ad，完整基础 a1d91b576c0d4e5eaecba0d2df8d545e。日志在 _tmp/lorien-result-20261125-224536/skill-style-delivery-*.log。工作区尚未部署，正式存档未参与。本批仅验证普通角色的两套技能，独立决斗技能数据和临时会员效果仍需各自的加载入口。
+
+### 11 月 27 日　洛兰验收客户端更正
+
+- 用户明确指定工作区的 `start-client.cmd` 和 `D:\网单\DNF\85A\DNF\Run\DNF.exe`。最后两次实机进程实际从 `archive-client/Run/DNF.exe` 启动。此前记为“原包验收”的 ZIP 副本记录统一降为对照。安装目录的 092839 会话曾以 GM 清场看到奖励，普通攻击击杀首领并自动进入评分仍待在指定入口验收。
+- 包内 `Run/DNF.exe` 与项目主程序 SHA-256 同为 `378C3D66…64077`，Windows 显示未签名。`Run/DNF1.exe` 与 85A 根目录同名文件的 SHA-256 同为 `91DE2EA1…E05AF`，Garena 签名有效。二者文件版本均为 2.130.8.1。IDA 当前台服分析文件为 `artifacts/ida-native85/DNF-unpacked-analysis.exe`，SHA-256 为 `CD5D4B9D…53208`。分析文件、ZIP 条目和实际进程分别记录。
+- `tools/get-client-origin.ps1` 加入实际映像的签名、签名者和命中的 ZIP 条目。项目安装、包内两份 EXE 和本机服务端 PVF 已实际交叉核对。证据在 `_tmp/lorien-result-20261125-224536/client-identity-*.json`。`tools/run-native.ps1` 支持在本次启动的环境内选用工作区 _tmp 下的隔离服务目录，进程记录与日志随测试库保存，客户端仍走原入口。
+- 三次均无参数调用项目 `start-client.cmd`。PID 11940 受安装目录的连接配置影响连到正式频道，选角前结束。独立库的会话 26660 和 23240 临时将安装目录连接配置指向 127.0.0.2，使用原目录的 dbghelp.dll、DNFServer.dll 和生效 PVF。独立测试省略仅支持正式实例的可选 Python 兼容层。26660 完成正常选角、进城，23240 在普通洛兰完成结算。证据在 `_tmp/lorien-result-20261125-224536/project-launch/` 的对应 `client-origin-<PID>.json`、`selection-26660.log`、`logs/server.log` 和独立角色库。
+- 23240 的路线辅助服务基于本轮源码独立构建，由测试服清理和跨过前置地图 4、3、8。首领地图 14 加载了七只敌人。游戏窗口能以鼠标操作；computer-use 的普通攻击按键尝试未产生客户端击杀报告。隔离服务于 12:42:52 触发一次首领死亡，并于 12:42:56 执行首领确认，剩余六只在一秒计时到期时处理。12:42:57.359 指定客户端自行发来 45 字节 CMD46，显示 Rank、Result、Reward，结算显示 17 经验，金币奖励为 23。点击返回城镇后出现艾尔文防线。隔离库金币 159→182、总经验 62557470→62557490，奖励收据从零变为一，quick_check 为 ok。普通攻击实际击杀首领并由客户端发出首领确认的样本仍缺。已退出测试进程，安装目录的 DNFServer.ini 与启动前独立备份摘要一致，正式实例 25708 在线，本轮没有部署。
+
+### 11 月 27 日　两套技能树的 PVF 退点和前置槽位
+
+- 普通技能选角和资源换版重核已接入 NativeCharacterSkillGrants、NativeSkillStore、NativeTownStore、ServerHost 和 SkillPackets。测试将鬼斩上限降为 9，按每级原价 15、折扣 50% 单独取整，两树各退 21 和 7 SP，强化技能各退 2 和 1 SFP。扩展快捷格上的觉醒技能同时依本代资源更新。加密换版 4cd2c8a0c6f044bcb929e5fd5862fcad，服务 a4baf587c9a0465fb924730fe8fbbbeb，完整基础 4067e1090a2143419b799d916a5b32cf 均通过，日志前缀 `_tmp/lorien-result-20261125-224536/skill-cap-checked-`。
+- 此后核对 `CSkill::set_prelearned_skill`、`SkillSlot::check_skill_mastered` 和 `get_skillslot_no` 的两个重载。普通购买对本次暂存布局按 0–5、所属组、198–203 的顺序查找，已保存的树按 0–5、198–203、所属组。组 2 查找到 149。NativeSkillCatalog、NativeSkillStore、NativeCharacterSkillGrants 和 NativeSkillBuySelfTest 现覆盖错组旧档、138–149、扩展栏、两树不同布局、择一退点、重开无重复退点及被移除的技能定义。已学习技能自身在 PVF 重新分组时仍沿用原槽。专项 Release 零警告零错误，技能 e70b046ae6b945cc9ceda8e9b4fbf4ec，加密换版 0b26018bc3d24835b5b320620e092e47 通过。完整回归续见 `_tmp/lorien-result-20261125-224536/skill-prerequisite-selftest.log`。
+- 完整基础回归退出 0，标识 e2d79e0a874541618f866ff021942423。源码和隔离测试保存于工作区。本轮正式服务仍运行 11 月 25 日部署的 CMD46 解析修正版。
+
+### 11 月 27 日　物品类型换版与燃烧疲劳活动
+
+- 原先 NativeItemCatalog 取首条物品类型，NativeItemDropCatalog 取末条。85A 的 equipment_script.cpp、stackable_script.cpp 按文件顺序更新类型。两个目录现共用掉落读取器已有的外层区段规则，并按原生 ScanInt 读取掉落等级、生成权重和稀有度。NativeMailSelfTest 在同一物品脚本末尾追加饲料类型，检查实际寄件、领取和背包归属。NativePvfRuntimeSelfTest 将拳套改为护肩，生成权重改为 41.75，验证新代在掉落池使用 41、装备格为 14，保留的旧代仍是武器。Release 零警告零错误，服务专项 c3a4dd7063d441c1aa242490478df507，资源换版 f899a62ba17a4116adc1224d84682c02 通过。各批日志在 `_tmp/lorien-result-20261125-224536/`，前缀为 `item-reclassification-`、`burning-fatigue-`。
+- 85A 的 server_parameter_script.cpp 按脚本顺序追加每组十列燃烧疲劳数据。CBurningFatigueEvent::getBonusExpRate 取下一门槛前的上一档，末档之后为零。getRefillFatigue 只返回本次消耗跨过的第一档返还值。已核对 cuser_fatigue_runtime.cpp、gainCurCharacFatigue、CParty::set_clear_reward_exp_parameter 及 Windows 移植的两个活动读取器。VM 的字符串交叉引用把活动开始和结束分别定位到 0x84E83F0、0x84E8430。恢复源码标注的 0x810A0EC 在这份 VM 内属于另一函数。
+- NativeFatigueRules、NativeClearExperience、LocalStore、TutorialProgress、ServerHost、NativeSoloClearPlan 接入活动 15。累计消耗决定档位，实际疲劳和幸运点按原有消耗顺序计算；返还与角色存档同事务，并在入场或首次进房成功后下发疲劳通知。普通结算使用本局绑定的 PVF 百分比。原包在 121 点返还 44，活动加成为 100%。本批添加真实资源热换和加密洛兰用例，检查点为 Release、通信、PVF 换版和基础回归排队串行执行。正式端未部署，客户端关闭。
+- 对照时装、宠物和倒地规则。单人成员的时装经验加成 2%，宠物 5%，需来自真实的穿戴记录。现有主线尚缺时装背包和已穿戴宠物的独立存储。单人角色在倒地后禁止移动，最后一击可以晚到。原生金币和经验死亡扣减按席位的未参战房数计算，死亡次数不能直接代替。普通攻击亲手击杀洛兰首领的实机样本仍待取得。
+- 物品换版完整基础回归 f96d34f6d57f4c60852e1f8025ff522f 通过。另核对了活动 1 的 CUnlimitFatigueEvent 和 CUser::use_fatigue 的返回顺序，接上 NativeLuckRules、LocalStore 和 TutorialProgress。使用量继续累计，疲劳账面值保留，幸运点按当前资源的 [event point per fatigue] 更新，先于活动 15 的返还。台服 EXE 的 0x5A672C 注册 NOTI36，0x593BA0 顺序消费四个 16 位字段。加密通信 b79f088410fc415f91d17cb0b3c8977a、资源换版 f637e8d85c2c4235b91ec8a3bd1239c6 均通过。换版后 121 点档改为返还 13、奖励 37%，两个活动同时启用的用例将事件幸运点设为 73，独立读库确认了两次累计值。
+
+### 11 月 27 日　暗精灵墓地、暗影迷宫的封印怪和首领门
+
+- 当前 451 份 DGN 中，35 和 37 仅因为声明 [boss room entrance condition] 遭到普通地下城入口拒绝。PVF 为墓地配置四种封印怪，为暗影迷宫配置一种。85A 地图读取器独立读取 [monster condition]，生成序号取两个列表在原始脚本当前位置的长度之和。BuildBossConditionPositions 排除起点与首领格，仅从显式地图候选均有条件怪的房间中按行取样，允许重复。add_monster_list_bossroom_condition 按本局分配和当次选中的地图生成匹配怪物。VM 的 0x83E1A70 更新击杀计数，0x83E2BA0 在实际首领坐标按目标逐行核验。Windows 移植的 check_boss_map.inc 也返回错误 7。
+- 实现位于 NativeDungeonCatalog、NativeSoloDungeon、NativeDungeonSceneLoader、NativeTutorial、TutorialRun 和 WorldPackets。NativeDungeonSelfTest 在原地图中遍历、击杀、折返并检查门禁。NativePvfRuntimeSelfTest 在独立 PVF 把暗影迷宫的放置数量和开门要求从一只改为两只。目前检查点为等待上批基础回归退出后串行构建。日志前缀为 `_tmp/lorien-result-20261125-224536/boss-room-hunts-`，正式服未部署。
+- 燃烧/无限疲劳完整基础 f6a8bd71b06b47369ec7421f3f11bff0 通过。封印怪的首次构建因 switch 局部变量重名失败，修正后 Release 零警告零错误。原图 35、37 的全部五个迷宫遍历、生成、击杀和进入首领房均通过；含真实加密换版的完整基础 65db1ee5511744f8b7c5044cd1677f4a、通信 cd1bcc0a445c4f2bb3925f1d13fc4010 通过。新加密用例把实际封印怪 50097 的 MAP 段加入隔离洛兰，首次揭示 ServerHost 在进入副本自身校验前用距离拦截 CMD45，返回 21。改用统一的 Move 校验后，封印未破时收到 7，合法击杀后通过首领门并完成结算和回城，最终通信 5cfe676c861d447ca0408f332fc6543d 退出 0，日志 `boss-room-dispatch-selftest-wire.log`。
+- 普通副本 15、141 的任务迷宫因 [escape hell] 也被旧入口拒绝。Windows 移植的 ImportDungeonScript.inc、GetAppropriateMaze.inc 及 85A 的 battle_field_select_helpers_runtime.cpp 显示该位只在深渊派对过滤任务迷宫。NativeDungeonCatalog 现保存各迷宫的标志，NativeSoloDungeon 放行普通入场；实际剧情场景加载、两种选图方式与标志的对应关系由同一最终通信回归覆盖。未开放深渊派对玩法。该批测试使用隔离资源和角色库，未部署。
+- 续做时优先检查商城时装币：选角目前以 LobbyPackets.AvatarCoinResult 固定发送零。85A DB_LoadInventory 按账号 m_id 读 member_avatar_coin，DB_SaveInven 按账号更新。AvatarCoin::BuyProcess 和邮件领取都调用 isAvatarPottery 与生效 PVF 中的 avatar_coin_item_no 比较；CUser::increase_status 第 25 类也会产生余额。当前 `etc/avatar_roulette_jar.etc` 的 [avatar coin info] 为 202，十二个职业的转盘成品列表均为空；`etc/newcashshop.etc` 的 [avatar coin] 段也是空的。核实台服消费入口、账户入账及同账号换角同步，可用隔离资源配置商品验证，成品需要实际 PVF 行。这是下一项已定位的工作。
+
+### 11 月 27 日　商城时装币的账号余额和兑换券
+
+- LocalStore 按 85A 的 member_avatar_coin 建立账号级余额。NativeCeraCatalog 从本代 avatar_roulette_jar.etc 读取时装币物品编号。NativeCeraStore 处理自购、适用的商城赠品和购买次数奖励；NativeMailStore 在领取附件的同一事务内入账。ServerHost、LobbyPackets 处理选角和主动查询 CMD658，并在余额变化后发同步。台服 EXE 在 0x56206D 注册 0x560E70，成功分支读取四字节余额。
+- NativePvfRuntimeSelfTest 将时装币配置从 202 改为 8474，新增金币售价 2、数量 3 的时装币商品。验证自购三枚、同一收据重放、赠礼投递、收件账号领取、重复领取和重新打开数据库。资源换版 addb5162b0a74d20aa843d7bccf12714，服务专项 6b4986843c844c908842994ad3a78ea9 已通过。原 PVF 转盘列表为空，未生成虚构成品。
+- 另行接入真正的兑换券 690000301，见原生 CUser::increase_status 第 25 类。NativeInventoryStore、NativeItemCatalog、ServerHost、NativeNetworkRecoverySelfTest 按 PVF 的 [minimum rank] 校验，并把减一件、给账号加一枚放在同一事务。CMD30 客户端 reader 0x56EF20 在成功分支读取槽号、状态类别、数值及两个等级字段。检查点为账号时装币首版完整基础回归结束后，构建 `avatar-voucher-*` 并验证加密连接上的有效余额、写入失败重试和成功重放。证据路径沿用上批目录，正式服未部署。
+- 首版完整基础 623860b5a56b42029cf2d375058d9af5 通过。兑换券版 Release 零警告零错误，通信 c3e7352f00bc477a8ec83cef3ab4f32b 通过。其完整基础中，双账号、同账号异职业换角、兑换写库失败回滚、重试和重放都已执行到通过的网络恢复用例。完整基础结果以 `avatar-voucher-selftest.log` 的进程退出为准。
+
+### 11 月 27 日　经验书与成长胶囊
+
+- 当前 85A PVF 有 105 个堆叽物品声明 [increase status type]，例如普通经验书 10013004 指定 [expUp]、600。成长胶囊编号 8480 来自 event/growthcapsule.evt，当前物品指定 200000。stackable_script.cpp 的标志取最后一次声明，整数参数按段追加；CUser::increase_status 的普通经验书读取第一个整数，指定成长胶囊还检查角色最低使用等级和 71 级上限。rewardExp 的两个输出实为当前树 SP 的前后值；第一个短整数字段为获得的 SP，第二个为 SFP。前条记录对 CMD30 两个末尾字段的“等级”称呼据此更正。该入口豁免消耗的原生类别为 21，即 [unlimited etc]。
+- NativePvfResources、NativeItemCatalog、NativeInventoryStore 和 ServerHost 按本代归档处理上述分支，沿现有经验事务更新角色、两树点数、技能和任务。NativePvfRuntimeSelfTest 更换胶囊编号、使用等级和实际发放经验。NativeNetworkRecoverySelfTest 用第二职业发送真实 CMD30，核对经验、点数、回执及重放。验证日志前缀 `status-exp-`，排在兑换券整合版之后串行构建，正式未部署。
+- 兑换券整合版完整基础回归 ff4d0ef6b94c41ed9dbb2feff7df3be3 通过。经验书首轮编译因 ServerHost 局部变量 info 重名失败，改为 levelInfo 后 Release 零警告零错误。资源换版 df08e019652a4f27975fbc0c73749326 通过，完整基础运行中已走完经验书的加密回归。
+- 接着核对技能点上限。DB_SaveSkill 分别存两棵树的 32 位余额，CUser::gain_sp 和 gain_sfp 对每棵树分别饱和到 INT_MAX。客户端技能列表与部分回执读取 16 位。原模拟端以 65535 作存档上限，既会拒绝升级，也会让另一棵树少得点数。WorldState、NativeExperience、NativeInventoryStore、NativeSkillStore、WorldPackets 和 SkillPackets 现区分存档余额和发包宽度；CMD30 技能书 1031 和 1038 给两树分别增加 5 和 20 SP，决斗专用树使用时返回错误 19。隔离测试用 65530 及 INT_MAX−5 的两树初值，核对重登后余额与发包低位。验证日志前缀为 `skill-point-books-`，与经验书上批串行。
+- 经验书完整基础 3bfe1c4216614d1ebd74a8ba67d86b26 通过。双树技能书与 32 位余额的换版专项 8cf58e49a4134646b2a9a49e8fafecc1、完整基础 46b8de5f505445d6a36d1c896da194ec 均退出 0。仅用隔离存档。
+
+### 11 月 27 日　任务奖励等级表和本地化难度
+
+- 85A importQuestParameterScript 在每个经验、金币表出现处各追加至多 200 个数，难度以首字节为键、保留首次插入值，灰色和绿色等级惩罚取末次设置。任务定义自己的难度将 ASCII 小写转为大写。NativeQuestRewardRules、NativeQuestCatalog、NativePvfArchive、NativeScriptStrings 和 NativeCeraStore 依据这些规则处理分段表、难度键和 n_string.lst 的文本引用。复用相同的文本表读取商城赠礼邮件及满包通知，保留原始 Big5 字节，并识别原生换行转义。NativeQuestSelfTest、NativePvfRuntimeSelfTest 对照整份原包和改版副本，按第 14 级拆分两张表，设置难度 R 的首次值 125.75、第二次值 15，并给任务使用本地化的小写 r 开头字符串。日志前缀 `quest-reward-localized-`。首次编译局部变量重名已修正，Release 零警告零错误，12 职业任务专项 8bb5892b85214b2bbc387a8993517044 通过，换版及后续服务、基础回归正在串行运行。
+- 换版用例发现无效难度引用的诊断漏了资源路径，已修复。隔离角色接取旧版任务 201、领取交付材料并完成条件，按新版交付时获得 500 经验和 100 金币，实际扣除材料。重开 SQLite 核对完成标志、经验和余额，重复提交返回 22。最终任务 857f0bdf437c47aa94f93a3ae05a51b3、换版 2fe38973efda44a998b0016b94c4e464、服务 360602836e18481793253a76755977ed、完整基础 0dfe0ef957484c3594bf032ba5e70c26 全部通过。日志前缀 `quest-reward-settlement-`。
+- 85A 的 quest_script.cpp 将 [PVP RANK] 写入 value_124，Quest::check_possible 对照 stSelectQuestParam 中角色的实际决斗等级。NativeQuestCatalog 先前把所有正值要求当作不可接受，现比较已读入角色的 NativePvpRecord.Grade。完整扫描当前原包任务索引，要求正决斗等级的任务数为零；这项差异与原包林纳斯后继任务无关。隔离新版给任务 201 设等级 3，测试 NPC 列表、低等级拒绝、读取本地角色的等级 3 后接取和放弃，再重跑原任务结算。Release 零警告零错误，测试日志前缀 `quest-pvp-grade-`。正式服未部署。
+- 决斗等级批次的换版 7c0220587c6641c6ad662b74a5fde6d4、任务 5c2bb614e6954f8a83e5ed7272d54dd3、完整基础 89f33cd2049744fbba2a4396af8a3014 都通过。每日修炼的 VM 复核与本记录“每日训练任务补充实证”一致。调用链从 0x86641E0 进入 0x831F0D0，0x81CD600 始终写入同一个集合，调用方按每级 24 字节读取。当前 123 个训练任务中，入选训练表且等级有效的最低等级是 58。已知入口为 GM resetdaily，尚无该 VM 的自动轮换时序证据。
+
+### 11 月 27 日　任务完成信和升级剧情信
+
+- 扫描当前任务索引得 8 个 [mail time]。4106 的 [hunt enemy] 条件完成后除经验和金币外还要寄剧情信，另有 6 个任务在角色达到规定等级时寄信。5486 的主奖励为 [ridable]，仍须骑乘奖励处理。原版没有 [light reward int data] 的解析分支，原 PVF 中也没有这个标签。原模拟端把该标签和非零邮件时机一起归为复杂奖励，导致 4106 直接拒绝领奖。
+- 原生 QuestList::select_mail_quest 检查职业、等级、决斗等级、前置及排斥任务和完成状态。CUser::_postQuestTriggerItem 的无附件、金币附件与物品附件分别走系统邮件。寄件人是脚本标题，按 29 字节截取，正文按 255 字节截取。CUser::_check_level_up 在等级循环内逐级调用 _onLevelUp，CUser::quest_action 于成功领奖后、标记完成前检查交付信。NativeQuestCatalog、NativeScriptStrings、NativeQuestMail、LocalStore、NativeQuestStore、TutorialProgress、NativeInventoryStore、NativeDungeonClearStore 和 ServerHost 已接入这两种时机。每次进度及其邮件使用同一事务，在线提示在提交成功后发出。
+- NativeQuestSelfTest 用真实任务 4106 验证接取、满足条件、数据库拒绝插信后无金币或经验进账、重试时只投递一封带原生本地化文本的信、重复提交拒绝。Release 零警告零错误，任务专项 82390571216248b9a51998c716ba45e6 通过，`quest-story-mail-*` 余项串行验证。NativePvfRuntimeSelfTest 另以换版任务测试分封金币和物品、独立领取和单次经验书跨多个真实发信等级，日志前缀为 `quest-mail-milestones-`。正式服未部署，客户端关闭。
+- 首轮换版 8f959ce991dc4d70925209d88165eea5、服务 83f467efe4fc44cc89093a5824de02c1 和完整基础 6c5947f23edb4490a2fae45bd3d341ec 均通过。复核 quest_script.cpp 的轻量大区覆盖范围后，NativeQuestCatalog 从同代的 [light server no] 选用 [light exposed by npc]、[light level]、[light int data]。显示条件、接取等级和打怪计数随实际大区及 PVF 变化。换版测试令任务 711 的两组各两只怪改为一组四只，隐藏 NPC 委托并变更等级范围。
+- 最终版本 Release 零警告零错误。换版专项 7599a26e863a4336962804a3e3658626 验证了金币和物品分封、分别从邮箱领取、跨越多个任务等级逐封投递及轻量大区条件；任务专项 3a996582a62243c9879e57e047b3b5a8 通过。完整基础继续记录在 `quest-mail-milestones-selftest.log`。
+
+### 11 月 27 日　辅助装备、魔法石和活动任务 5486
+
+- 85A 的 CUser::quest_reward 和 VM 的 0x8629D30 均按 PVF 奖励类型 22、目标槽 21 或 22 更新角色 add_slot_flag。台服 CMD34 的 0x57C580 在奖励类型 22 读取两个字节。USERINFO mode 1 的 0x735D6D 读取存档的解锁状态，随后 0x735D8D 读取穿戴物品。CMD395 和 NOTI339 属于另一套切换装备栏的功能。
+- NativeQuestCatalog、NativeQuestStore、WorldState、QuestPackets、WorldPackets 和 NativeQuestSelfTest 接入材料、金币、解锁位与完成状态的同事务交付。原始 PVF 的 650（65 级）先于 649（60 级）交付时记录从 2 到 3，材料不足与重复提交都被拒绝。初版 Release 零警告零错误，任务专项 49aa0ff8222344978219bc82ae7081c8 通过。日志前缀在 _tmp/lorien-result-20261125-224536/equipment-slot-quests-。上一批剧情信最终完整基础 e810592d74ac42c792d34e31e8867a7f 通过。
+- 原 PVF 的活动任务 5486 默认隐藏，需要 20 个材料 7913。VM 同一领奖函数对奖励 23 走公共完成出口，台服 CMD34 同样直接结束奖励字段。实际物品由任务的 [mail enclose] 配置为一个礼包 10000877。NativeQuestStore 和 QuestPackets 已接入。NativePvfRuntimeSelfTest、NativeQuestSelfTest 加入隔离换版用例，互换 649、650 的目标槽，并仅在测试 PVF 开放 5486，核对材料扣除、邮件可领取和重复领取。验证待下一次串行构建。
+- 普通洛兰实机继续使用项目无参数 start-client.cmd。沿用隔离测试服和 50 级鬼剑士，在启动前移出了上次的首领确认信号，本轮不通过服务端触发首领死亡。正式端未部署。
+- 槽位首版完整基础退出 0，标识 4e2dfe3676d94dabaabbf6ea8fff47e7。加入换版与 5486 后，Release 零警告零错误，PVF 换版 0150020d7c1e4f83aab79bbb14faacd6 和任务专项 712c364494124e688094d80628f3f1dd 均退出 0。新资源变更的是交付时目标槽，已领取角色重登保留原槽。5486 实际扣去 20 份材料，重开 SQLite 收到一份礼包，通过普通邮箱领取成功，重复提交和领取均被拒绝。原包这组五个骑乘活动任务仍使用各自的曝光条件。
+
+### 11 月 27 日　指定客户端自行击杀普通洛兰首领并结算
+
+- 两局均从项目无参数 start-client.cmd 启动，实际映像为 D:\网单\DNF\85A\DNF\Run\DNF.exe，PID 分别为 30244、5020，安装目录 PVF 与测试服 PVF 摘要一致。第一局地图 15，方向键及 X 的桌面输入尝试未产生客户端击杀。第二局给同一隔离角色穿戴原版 PVF 的受击效果装备 10971、20113、24142。戒指 24142 的效果为受击概率 20% 召出 55 级火精灵。备份和夹具见 project-launch/Data/native85.db.before-reactive 和 client-verification/ReactiveFixture.cs。测试服只代走前置房，没有触发首领伤害或首领确认。正式库未参与。
+- 第二局地图 14，角色旁可见 55 级火精灵，六个普通哥布林和首领各自死亡均由客户端发 CMD39。17:02:35 服务端记录首领种类 3、UID 36520、累计伤害 7086、23 次命中、场内剩余零，发 NOTI31。客户端紧接着发送 32 字节 CMD117，以及经正常封装的 45 字节 CMD46。服务端发送评分 NOTI34 和奖励 NOTI35。实际窗口出现 Result（F，13 经验）、Reward、回城选项，回到艾尔文防线。SQLite 金币 182→204，总经验 62557490→62557506，背包新增物品 12400，通关收据 1→2，quick_check 为 ok。单独的 X 键直接击杀样本仍缺；本次已经覆盖由真实战斗产生的首领死亡、自动结算、奖励入库与回城。
+- 可重查 _tmp/lorien-result-20261125-224536/project-launch/client-origin-5020.json 和 logs/server.log 的会话 dccb031b-6d4a-48ef-a1ab-fb5cde4b23bf。两次游戏和测试服均已退出，安装目录 DNFServer.ini 恢复到启动前 SHA-256 CAFEC711…F69A6C。本批未部署。
+
+### 11 月 27 日　深渊挑战领奖和世界地图数字字段
+
+- 原包有六个 [hell challenge] 任务。85A 的 quest_script.cpp 将奖励映射为 3，VM 的 0x8629D30 走公共领奖出口，台服 CMD34 的 case 3 不再取任何奖励数据。地区资格另由 CParty::CheckClearQuestHellParty 按世界地图的任务清单核验个人完成位。NativeQuestStore、QuestPackets、NativeQuestSelfTest 接入原包 2603 交付与继承资格，验证付清后重登能够接后续 2610。本项仅涉及任务。
+- 85A 的 world_map_script.cpp 使用 ScanInt 和 ScanTypeOrInt，两个入口均接受十进制、十六进制与浮点。NativeWorldMapCatalog 对 [dungeon]、[hell quest]、通行证等改用同一数值约定。[item condition] 每行保留物品编号并消费可选的第二列。NativePvfRuntimeSelfTest 以浮点 3.75 配置入口、十六进制配置条件 2603，核对原版入口仍是洛兰，以及新增成对、独列物品条件的读取。Release 零警告零错误，专项及完整运行日志前缀为 _tmp/lorien-result-20261125-224536/worldmap-hellquest-。
+
+### 11 月 27 日　洛兰两张首领图与普通迷宫人数条件
+
+- 复核项目无参数 start-client.cmd 的会话 5020。独立保存的 project-launch/lorien-reactive-5020.log 与 client-origin-5020.json 对应指定安装。首领房 14 由受击召唤装备参与的实际战斗触发客户端死亡上报、45 字节通关报告、评分与翻牌。SQLite 中该局 03b730ccd2f14c6e8de1caee9e480277 已结算，角色 1 的收据恰好一份。较早备份中没有这局。此前笼统撤回这局证据的口头判断应予更正。
+- 隔离脚本 project-launch/test-session.ps1 现在为每次实机使用独立结束标志，按本轮源码构建自动进图版本。上一轮残留的 finish-combat 会在启动后立即清理游戏及测试服，曾造成服务不监听的误判。重新通过无参数 start-client.cmd 启动的进程 10684 已核对安装路径、两个连接组件和双端 PVF。希洛克 11 频道显示 50 级鬼剑士，选角进入艾尔文防线，本轮沿用隔离库已有角色。测试服代选普通洛兰并代走前置房。本次首领地图 15 的七个敌人中，装备受击效果和召唤物在客户端产生了五条普通怪死亡上报。余两只尚存，结束时未收到首领确认和评分请求。该局未进入结算，不能据此判断击杀后的行为。证据为 _tmp/lorien-result-20261125-224536/project-launch/lorien-combat-10684.log 与 client-origin-10684.json。测试进程均已退出，安装配置恢复至 CAFEC711…F69A6C。正式实例 25708 仍在，正式库未参与。
+- 人数选图曾按 70 版 Windows 移植的 ImportDungeonScript.inc 作试改。复核 85A 参考后已撤回。85A 源码 GetRandMazebyPartyCount 确实读取 MazeScript+0x68 和 +0x6C，未找到给这两个字段赋予 PVF 数值的 85A DGN 解析分支。扫描本机 451 份 DGN 和字符串表也没有 [party num check]。IDA 在 VM 的 ImportDungeonScript 0x8152430 确认 [clear condition] 和 [escape hell] 的分支，VM 只读数据内未检出该人数标签。仅凭另一版本与隔离构造的成功样本不能把该标签纳入主线。
+- 另一项已确认的入场差异来自 [dungeon object drop]。85A 的 map_runtime.cpp 导入每项物品和权重，VM 的 0x8155041 与 0x8155087 引用同一标签。NativeTutorialMonsterDropGenerator.GenerateObjectDrops 已按房间物件动作抽取物品，但 NativeSoloDungeon.CheckEntry 漏列实际标签，导致在选图时就被拦住。已接通普通副本入场。原包 451 份 DGN 目前该标签计数为零。NativePvfRuntimeSelfTest 在真实 PVF 隔离副本配置物品 1055，验证新资源的物品与地图动作数，旧资源仍读到空表。NativeNetworkDungeonReturnSelfTest 在加密洛兰配置相同条目，经正常选图、结算和回城入口验证。验证命令为 _tmp/static-repair-20261119/verify.ps1 的 resource-checks、wire、foundation 三阶段，日志前缀 _tmp/lorien-result-20261125-224536/ordinary-object-。上批 worldmap-hellquest 的任务、资源与完整基础回归均通过。正式端未部署。
+- 物件掉落首版已通过资源换版 d880200539354f9ab80ba4bbb39595bf 和加密洛兰 fb7f9152a8dc4985b383076eccb28c6e。随后沿原 PVF 的 451 个地下城定位到圣者之鸣号的 RollingStone（130）：世界地图 20 的原生入口列有该副本，DGN 写入最低等级 1、推荐等级 1 至 3。VM 0x8157B8B 起读取两次整数，分别写入脚本 +0x450、+0x454；最低等级由独立标签读取。85A 的服务器场景加载没有以该推荐范围拦截入场。NativeDungeonCatalog 和 NativeSoloDungeon 接通推荐等级标签，NativeDungeonSelfTest 以高于推荐上限的角色经过真实入口并加载首房。
+- NativeMapCatalog 依 85A 地图解析器的 ScanTypeOrInt、ScanInt 修复 [dungeon] 和 [dungeon start area] 的数字编码处理。NativePvfRuntimeSelfTest 把洛兰起始地图 3 的起点宽度换为 2.75，归属表换为浮点 1.75 和十六进制 130。检查新代的两个归属及旧代目录，原件保留。当前已排队在前一批完整基础回归结束后串行构建并运行最终 foundation、wire，证据路径前缀为 _tmp/lorien-result-20261125-224536/map-admission-。仅隔离验证。
+- 最终 Release 零警告零错误，完整基础回归 8090206bef4b40df826225cdbcc3329b 与独立加密协议回归 d98d2d2fb1d045a9a325a656ebcd4434 均退出 0。验证包含副本 130 在 17/2 入口通过原版最低等级检查并序列化首房、地图 3 归属随实际 PVF 换版变化、物件掉落、普通洛兰结算及回城。正式端未部署，客户端已关闭。下一项核对世界地图任务副本 501、520、522 的任务条件、NPC 入口和普通选择的差异。
+- 已核实任务副本 501、520、522 在世界图 15、17、19 中各有实际进行中任务行。VM 的 0x8156452 把 [quest npc dungeon] 写到脚本 +0x2AA，0x816EA47 传入运行对象 +0x8FC，0x846EB50 读取，直接调用点 0x845EB3D 位于快速组队池初始化。70 版在 check_allmember_loading 的首领房还有 NOTI254 和 600 秒等待；85A 恢复源码的同名函数中没有这段。后续须核对 VM 完成加载的实际包和三张图的 NPC 任务交互。
+
+### 11 月 27 日　按模块优先推进
+
+用户要求先接通尚未涉及的大系统，再集中查漏补缺。已通过的验收沿用各批工作区证据。新业务和受其影响的入口采用针对性测试。首批选账号仓库，其后是好友、普通组队、玩家交易和生产分解，先查实际负责状态与持久化的代码。之前的三个 NPC 副本保留检查点：VM 0x8519F30 在 0x8519FC6 发完成加载通知 30；其余尾部分支包含地下城 53 的升降机计时。地图 15092、15410、14013 的 [NPC] 表直接提供任务角色，包含 1005、1022/1031/1023、1041。该方向暂不重复跑副本。
+
+- 账号仓库新增 NativeAccountCargo.cs、NativeAccountCargoSelfTest.cs，修改 LocalStore、NativePvfResources、WorldPackets、InventoryPackets、ServerHost、Program。按账号存储容量和金币，角色扣费、材料扣除与仓库变更使用同一事务。入口包括创建、扩容、存款、取款和换角时的仓库清单。读取本代 etc/accountcargo.etc 的等级、消耗物、档位容量、费用和存款限额。85A 参考为 account_cargo_script.cpp、account_cargo_actions.cpp、packet_dispatcher_commerce_auction.cpp 和 caccount_cargo_item_list.cpp。客户端 0x57F493 至 0x57F4CC 注册 302 至 305，开通/升级成功由客户端读取各自本地配置，存取成功读取新的四字节余额并调整当前角色钱包。现有实现覆盖本地希洛克普通账号，原服独立的保护策略尚未接通，实物存取及商城扩容券待接。
+- 隔离 Release 构建零警告零错误。--selftest-account-cargo 使用替换费用、材料数量、所需等级和金币上限的真实加密 PVF，实际跑通鬼剑士开户、超限拒绝、存 30 金币、重放、扣两份材料扩容、女鬼剑士重登看到 16 格并取出金币、重新打开库。证据 _tmp/account-cargo-build.log、_tmp/account-cargo-wire.log，测试标识 224599dd99fc483c8a86697f7bcfde12。正式服务、存档与游戏窗口均未参与。
+- 普通好友已有请求枚举，原来的 Windows 主线没有关系持久化或 CMD60/61 处理。friend_dispatcher、db_check_add_friend、inter_social_return_dispatchers 与 EXE 0x5685B0、0x562B10 已核对。原版 Monitor 拥有好友关系和上线列表。VM 原件只读提取至 _tmp/lorien-20261121/vm-reference/home/neople/monitor/df_monitor_r，SHA-256 A099D2B3…DEA6D7。普通组队 CMD12 至 14、双方交易 CMD24 和普通分解 CMD26 也只有枚举，分别缺少组队生命周期、交换确认事务和站点分解入口。
+- 普通好友已接入 NativeFriends.cs、NativeFriendPackets.cs、NativeWorldSessions、LocalStore 和 ServerHost。VM 的 dbmw_mnt/df_dbmw_r 已以只读方式取到与 monitor 并列的目录，SHA-256 0979EF16…49A967。0x8076778 依据未删除角色数据写入有方向的 charac_friends，0x8076C82 读取角色名、等级、职业、转职、角色号与性别。Monitor 0x809E5E0、0x809E9F2 处理上限 32、重复及删除，0x8071B74 生成 42 字节的在线名单，0x807F88F 和 0x807E753 在角色上线和退出时通知关注者。新版覆盖离线添加、删除、读取重登后的名单、在线频道和上下线通知。两个隔离账号的真实加密连接通过 --selftest-friends，标识 ab9ad61c101a4b9bbecbcc1857436ad5。构建与回归日志为 _tmp/friends-build.log 和 _tmp/friends-wire.log。回归仅针对新增模块。
+- 普通装备分解、便携分解两条入口已接入 NativeDisassembly、NativeDisassemblyPackets、ServerHost、NativeEquipmentUpgradeRules、NativeExpertJobCatalog、NativeItemCatalog。CMD26 保存装备消耗、工具消耗和所得晶块的同一笔事务，分解产物读取 etc/disjoint.etc；便携上限按职业表的工具索引选择。核对 85A packet_dispatcher_disjoint_item.cpp、DisJoint::GetResult 及客户端 0x5764C0 的槽号、背包类型与产物记录。--selftest-disassembly 使用装备 16400、12400、27672 和原版工具 2600468，验证适用等级、拒绝后的库存、两种分解和 SQLite 产物。首次断言误将角色身上同编号裤子计入背包原件，已按原槽核对。最终 Release 零警告零错误，测试标识 88d7948e9ec04ed7aca4cbee2864f449，日志为 _tmp/disassembly-build.log 和 _tmp/disassembly-wire.log。玩家分解商店的交易状态、机器耐久和手续费仍待后续模块。
+- 城镇普通队伍招募已接入 NativePartyRecruitment、NativeWorldSessions、LocalStore、ServerHost、Program 与 NativeRecruitmentSelfTest。CMD12 使用原版标题、人数、地下城和难度，NOTI9 发布创建、修改、移除及后来进频道玩家的列表。支持队长单人建队、编辑、离队、断线释放。客户端 0x118E1DD 和 0x597E20 的发送/接收与 85A SetPartyInfoUI、SendPartyList 对照。双账号 --selftest-recruitment 通过，标识 7187c36b4dcc467a9d22506dc88b6fa6，日志 _tmp/recruitment-build.log、_tmp/recruitment-wire.log。普通队员邀请/接受、多人入图、玩家交易尚未连通，不能据名单同步视为组队完成。
+- 城镇招募随后接入 CMD10/11 的普通组队邀请、接受、来源匹配和四席成员状态，沿用实际 UDP 登记、角色疲劳和体力。队员收到实时成员表和队伍通信资料，频道收到八栏 NOTI9；队长退出后第一位在队成员接任并收到主机变更。个人设置及黑名单参与邀请判断。双连接专项验证收到邀请→加入→观察两席→普通成员修改招募被拒→队长断线移交→末位离队解散，结果 218ab3bcc2b44147b82a0676097ebe48。共用副本实例与玩家当面交易仍是独立待办。
+- 账号仓库现有实物存取链路。NativeInventoryStore 经 CMD19 进入账号共享的 12 号空间，支持与背包或角色金库之间的转移、拆分、合并及仓内换位。仓库物品和角色世界数据在同一 SQLite 事务落库，换角色时 NOTI13 下发原物品。原版依据 cuser_move_item_runtime.cpp 的 MoveToAccountCargo/MoveAccountCargoOut、CAccountCargo::CheckInsertCondition 和 MoveItem。新专项用 5 份材料存入 3 份并换格，剩下 2 份支付扩容，第二职业读取完整记录；故意拒绝角色写入后仓库仍有 3 份，重试仅转移一次。最终 --selftest-account-cargo 为 99036cf100aa4bdc92b07cc3a872cb55。
+- 玩家当面交易已接入 NativeTownTrade、NativePlayerTrade、NativeTradePackets、ServerHost 与 NativeWorldSessions。城镇两名角色经 CMD10/11 建立交易，CMD19 更新主背包普通物品或金币报价，CMD24 完成锁定、双确认或取消。会话绑定同一代 PVF。此模拟端在双方最终确认时检查原件、金额、携带限制和接收容量，把两份角色存档写入同一事务；报价期间原物品保存在原库。针对交易对手变动、断线和故障均以数据库为最终归属。该存储方式与参考端先移入临时交易格不同。专项以两个账号交换三份材料与 14 金币，故意让第二人的存档写入失败，检查两边均回滚、同帧重试仅结算一次、下一场断线仍保留原物。日志 _tmp/player-trade-build.log、_tmp/player-trade-wire.log，标识 b5c7f9305b8c43118327e6d0d7148abf。已打开的交易仅接普通主背包与金币，特殊库存交易和多人副本共用实例待推进。
+- 普通图纸制作 CMD25 已接入 NativeRecipe、NativeCraftPackets、NativeCraftSelfTest、ServerHost、Program。配方、附加材料、技能前置、成功概率与失败产物从请求绑定的 PVF 读取。参考 85A 的 createRecipeInfo、CUser::compound_item、_ProcCompoundCore 和台服 EXE 成品读取器 0x575DE0。专项将原配方 5003 的产量由 30 改为 7，材料不足时拒绝，补齐后用两张图纸扣除 60、18 份材料并产出 14 件，重放后读库无额外产物。Release 零警告零错误，--selftest-craft 为 11c9a4c3d43a4189a628246b2b9ff8bd。证据 _tmp/craft-build.log、_tmp/craft-wire.log。带制作熟练度的装备配方、装备继承、付费与副职业配方、时装制作尚待接入。
+- 宠物装备主流程已接入 NativeInventoryStore、NativeCreatureCatalog、WorldState、WorldPackets、NativeSoloClearPlan 和 ServerHost。7 号宠物背包与装备槽 23 的调换保存原实例、经验、饱食度与有效期，角色外观和详情从实际穿戴记录与本代 PVF 生成。普通结算按 CParty::CalcCreatureBonus 的已穿戴判定计入宠物经验加成。针对新增入口的 --selftest-pet-equipment 经隔离连接验证错误装备槽、穿戴、重登、卸下到另一个背包槽和原物归属；测试标识 532286d186fb4d748f93afd273c248c7，日志 _tmp/pet-equipment-build.log 和 _tmp/pet-equipment-wire.log。本批未部署。宠物养成、喂食和宠物装备另有业务入口。
+- 多人副本的下一个实现入口已定位：普通队伍成员由 NativePartyRecruitment 管理，但 ServerHost 的 CMD15 仍按连接绑定 PVF，CMD16 为每个连接单独创建 TutorialRun 并由 TryEnterDungeon 扣疲劳。85A CParty::game_start 按队伍推进成员，check_allmember_loading 等有效席位报齐后再发 NOTI30。因此城镇双人组队不能计作两人共用副本通过；下一批从队长选图、同一份快照与房间、全队加载屏障及失败回滚开始。
+
+### 11 月 27 日　普通队伍共用首房
+
+- NativePartyDungeon、NativePartyRecruitment、NativeWorldSessions、NativeTownTrade、ServerHost、WorldPackets 接入了按席位选图、同一代 PVF、一次迷宫和房间实例、第一房加载集合，以及取消选图和队员断开。TutorialProgress 在独立 SQLite 事务加载并检查全体角色，完成场景构造才扣所有成员的疲劳。NativeDungeonCatalog、NativeSoloDungeon 按任一队员的进行中或已完成任务挑选迷宫，组队排除禁止放弃任务对应的布局。参考 CParty::game_start、make_blood_dungeon_info_blank、CheckQuestConnection、check_dungeon_start、CBattle_Field::GetAppropriateMaze 以及 cparty_finish_loading_runtime.cpp。NOTI27 第二列表及楼层沿用已核对的台服 reader 0x5AC245、0x5AC070。
+- Program、NativeRecruitmentSelfTest 增加 --selftest-party-dungeon，隔离鬼剑士与女鬼剑士两条加密连接核对取消再选、队员单独选图无效、非法难度、第二席写库出错后双方疲劳回滚、成功重试只收一次、NOTI28/29 字节一致、重复 CMD37 及待加载队员断开后剩余席位启动。曾在两人回城后马上再选图时超时，修正 UpdateLocation 使选角绑定与频道内成员位置在锁内同步更新。Release 零警告零错误，最终专项标识 666ad14e949941dd910be4b65b2098c5，日志 _tmp/party-dungeon-build.log 和 _tmp/party-dungeon-wire.log。本批未部署，未使用实机或正式存档。多人击杀、换房、个人掉落、退场惩罚、通关结算仍待实现，没有把多人会话交给单人结算。
+- 下一个横向模块为游戏内通信。已定位 CMD17 的 DisPatcher_SendMess::dispatch_sig（0x81F3540）、GameWorld::send_chat_msg、make_packet_chat_msg，以及城镇普通发言、队伍发言和同频道密语的不同路由。普通城镇区的发言计数和重复惩罚取自 ServerParameterScript。当前主线仅有快捷聊天和表情配置，尚缺消息发送与分发。
+
+### 11 月 27 日　城镇通信
+
+- CMD17 已从 ServerHost 接入 NativeWorldChat，按真实 UID 和频道投递普通队伍消息、城镇同区域发言、同频道私聊。LocalStore 复用启动时从 slang_list 读取的词库，按最短匹配逐字节遮盖；NativeChatEmoticonCatalog 依本代 PVF 和发言人等级处理内嵌表情。NativeTownChatRules 读取 etc/serverparameter.etc 的等级档位、重复惩罚和计数上限；历史仅保留该角色最近两条计数消息。门口和村庄 8 按参考的特例处理。依据 DisPatcher_SendMess、GameWorld::send_chat_msg、make_packet_chat_msg、CUser::isDuplicationMessage、ServerParameterScript 及 data_manager_emoticon_runtime。IDA MCP 在目标 EXE 查到 NOTI12 注册地址 0x5AF453、读取函数 0x5A9BF0，NOTI65 注册地址 0x5A6823、读取函数 0x59A620，分别消费发送人 UID/组和私聊状态/名字。
+- --selftest-world-chat 以两条加密连接验证频道内队伍发言、私聊仅发给接收者、违禁词和不可用表情、不同区域收不到消息。隔离 PVF 限额 10 时阻止重复消息，在线把同路径资源换为限额 40 后同一重复消息到达同区域角色。首次换包夹具持有源文件，已在 ServerHost 启动独立快照后释放。最终 Release 零警告零错误，测试标识 5b75425c12a14489b733d14ca7dd1c15，日志 _tmp/world-chat-build.log 和 _tmp/world-chat-wire.log。未部署。跨频道 Monitor、付费喇叭、公会频道和超限后的原版人机验证为独立待办。
+
+### 11 月 27 日　个人商店准备阶段
+
+- 原台服 NOTI78、79 的客户端 reader 分别为 0x5A8B00 和 0x5A8BD0，IDA 确认开摊读卖家 UID、村、区、两坐标和人偶标记，收摊读 UID。NativePrivateStore、NativeWorldSessions、ServerHost 接入真实人偶开摊、城镇同区域广播、收摊和会话释放。NativeTownCatalog 保留 [use private store]，NativeTownTravelCatalog 读取地图 [NPC] 坐标，NativeItemCatalog 读取 [shop doll] 索引。对照 game_world_commercial_zone_runtime、world_area_setup_batch027、private_store_lifecycle、private_store_trade_validation 与 private_store_recall_remove。会员权限 8 与背包人偶为不同资格，当前普通本地账号接通人偶入口。
+- --selftest-private-store 使用 2600471，验证入口、NPC 禁摆、无许可或无有效人偶、开摊与收摊协议以及准备阶段原物仍在。最终 Release 零警告零错误，标识 7341c8dd1b7f43d2b408374787ca7f0e。日志 _tmp/private-store-build.log 和 _tmp/private-store-wire.log。个人商店商品上架、购买、托管返还和拍卖服务关联仍待接入。本批未部署。
+- 随后接通人偶商店的普通背包商品上架、进店、验价、购买、收摊返邮。NativePrivateStoreGoods 在 SQLite 同一事务中扣人偶、转移商品托管；购买则一并扣买家金币、更新库存、减少托管数量并寄出卖家扣佣货款。关摊和异常关闭后的选角恢复共用一次性托管返邮。NativeExpertJobCatalog 读 [shop doll info] 的格数，退货文字取 n_string.lst 的表 4 和 game_server_msg_183/186，成交回信用 184/185 和原物名。依据 CompleteDisplay、CheckValidItem、BuyPrivateStoreItem、SellItem、RecallPrivateStoreItemToMail；IDA 对照买家 CMD83、402、82 的 reader 0x569CC0、0x577CC0、0x572A00。两条独立连接实测卖家上架三份、买家购买两份共 50 金币、重复同帧仅结算一次、卖家取得 48 金币邮件、收摊退还余下一份，专项 a3d034c274504d57a2cb183abd1cdf1d。正式端未部署。会员摆摊、特殊库存、离线人偶经营及跨服务拍卖联动仍为独立缺口。
+- 玩家晚到摊位区域时，NativeWorldSessions 现在依 village_object::CVillageObjectMgr::on_move_area 和 CPrivateStorePos::put_object_info 发送 NOTI202，包括摊主 UID、招牌、是否营业、位置和人偶标志。买家从区域对象列表的实际 UID 进入商店；同一专项最终标识 bb672ba9280040a1ad717f079a141a66。明确断开时若返邮写库失败，保留托管表，下一次成功选角时重试。
+
+### 11 月 27 日　普通队伍共享击杀与换房
+
+- NativePartyDungeon、ServerHost、TutorialProgress、NativeDungeonEconomyRules、TutorialRun、NativeTutorialMonsterDropGenerator 改为同一实例处理击杀。一个房间锁验证怪物 UID、准备掉落、一次事务给在场成员发各自的经验与任务物品，接着移除怪物并广播死亡。狩猎经验读本代人数倍率并按在场人数分配；首次进入新房才对全队扣疲劳，返回旧房沿用已创建的房间。每张图重新等待有效席位加载，消耗门票及个人 CMD37 成功应答仅发生在首房。参考 CParty::kill_monster、GetMonsterExpPartyWeight、MemberPenaltyRate、sumGainedEachExp、CParty::move_map 和 OnStartMapFinishLoading。
+- --selftest-party-dungeon 两个职业的加密连接轮流报告同一只怪死亡，收到一次全队死亡广播及一次明确的过期拒绝。普通队员发起换房，双方收到相同目标房并各扣一次疲劳。本次首房死亡夹具设置 suppressDrops，专项验证共享死亡和换房，不涵盖多人掉落领取、首领确认、评分或翻牌。Release 零警告零错误，标识 69fe2d5f77bb40f7affee146f88c57d0。日志 _tmp/party-dungeon-build.log、_tmp/party-dungeon-wire.log，本批未部署。
+- 多人地面物品 NativePartyPickup、NativeInventoryStore、MonsterItemPickupPackets 接入同一房间地面 UID、金币均分和拾取者得余数、普通物品和可自动掷骰的物品；依据 CParty::get_item 和 NOTI39 客户端 0x5A4A20 的八席布局。特殊分配物品 [routing priority] 和稀有度 4 仍需独立的分配界面。新专项给隔离洛兰写入 [dungeon drop]，双账号从实际 NOTI38 取出物品 3055 的 UID，第二人拾取、第一人重试被拒，两份存档合计只多一份。测试 f9099caf858046ac923b5ff41cd64296；金币扣帽与骰子特殊分支尚无单独的本轮双账号样本。
+
+### 11 月 27 日　公会创建
+
+- NativeGuild、LocalStore、WorldState、NativePvfResources、NativeCharacterNames、ServerHost 和 WorldPackets 已接上开窗清除临时状态、名称与地址查重、资格校验、建会扣费和创始成员持久化。公会与成员表、角色金币和公会标识同一事务写入，USERINFO 的公会字段取角色所属。原端 guild_double_check_dispatchers、guild_double_check_inter_receivers、Dispatcher_CallGuildCreateRight 与 Inter_ReplyGuildCreate 确定名称检查通过时同步给地址检查标志，建会结果和公会键由不同消息提供。IDA 确认 CMD156/157/68 对应 0x562E00、0x562E80、0x562F00。Windows 本地库在提交时生成稳定的公会 ID。NativeGuildSelfTest 将隔离 etc/guild.etc 的费用改为 18，实际验证缺名拒绝、扣 18、成员入库和重复创建/重名拒绝。标识 11934afaafbb4b6aa2d9afc4f09dead1，日志 _tmp/guild-build.log、_tmp/guild-wire.log，本批未部署。公会成员邀请、加入、名单和聊天需要各自的业务协议。
+- NativeGuildInvitations 接入会长按角色名邀请、单人模式与拒绝设置、消费邀请并提交成员关系。NOTI147/148 在客户端 0x5AB360 / 0x5AB400，原版 inter_guild_pending_return 和 inter_guild_notification_return 提供包结构，dnf-winport 的 OnReplyGuildInvite 确认值 1 同意。--selftest-guild 两个不同职业的真实加密连接核对邀请内容、同意入会、成员读库、重复回复错误 103；标识 ed8d71d24976419da1c92450c7806f83。
+- 公会发言依据 85A Inter_MonitorNoticeGuildChatMsg（signal 90）生成 NOTI65 子类 6，按真实公会键投递到同大区各频道成员。专项发言人为新加入的女鬼剑，创始人收到角色名与原文，标识 ae31e117a522415893926aee36ada5fb。
+
+### 11 月 27 日　双人普通副本评分翻牌与回城
+
+- NativePartyDungeon、NativeDungeonResult、NativeSoloClearPlan、DungeonResultPackets 与 ServerHost 接上双人普通副本通关后由主机提交 CMD46、按人数计算时间分、NOTI34 全体席位和个人最佳时间、NOTI35 各自奖励、CMD69/70/71 卡牌状态以及 CMD72 正常回城。本局双方沿用同一资源与同一奖励事务凭据。参考 85A set_play_result、makeBestClearTimePacket，客户端 NOTI34 0x582DA0；沿用现有结算入库与超时分发。隔离双账号选择不同卡，数据库得到两个独立角色的到账收据并正常回城，随后双方再次选图。标识 4bb801718fb94e99bf938104d9a91067。当前已验证两人普通洛兰；四人金币倍率读取、特殊分配、队伍死亡复活、首领确认后未报死亡的定时清场仍是缺口。客户端关闭，正式端未部署。
+
+### 11 月 27 日　称号簿
+
+- NativeTitleBook、NativeTitleBookPackets、WorldState、NativePvfResources、NativeWorldSessions 和 ServerHost 接上五个逻辑页签、存入 CMD409、取出 CMD410、选角时 NOTI357 及查看他人的 CMD421。业务读取本代 etc/titlebook.etc 的收藏条件、顺序和锁定区段。存取与背包或穿戴物品同事务，并保留实例。参考 85A CTitleBook::putTitle/getTitle、CAchievement::_getSectionIdx、importTitleBookEtcScript，目标 EXE 的 0x573770、0x573AA0 和 0x5A2CF0。首次专项将活动称号 26710 放入该原包第一段，被 PVF 锁定信息正确拒绝；调整夹具验证同页已开放格、重登列表和背包取回。--selftest-title-book 标识 e92757c4780a4516b02731dbb03242ca，Release 零警告零错误，记录在 _tmp/title-book-build.log 与 _tmp/title-book-wire.log。成就自动授予、收藏奖励、其他玩家查看与穿戴路径的实机表现仍待验收。本批未部署。
+- 宠物孵化 CMD102 已接入 NativeCreatureCatalog、NativeItemCatalog 与 ServerHost，按装备的 [output index] 选孵化结果并保存原实例。--selftest-pet-equipment 将原蛋 63006 的孵化结果改为 63229，验证孵化、饱食度 100、重复孵化拒绝和重登原实例。依据 CEgg::Hatch、CCreatureMgr::Hatch 及 Dispatcher_HatchCreature，标识 e0e9d40d394247e594fc4c5023df0d56。未部署。
+
+### 11 月 27 日　副职业就职与放弃
+
+- NativeQuestStore、QuestPackets 接入奖励类型 20。根据任务 [reward int data] 选择副职业，按职业 .exj 配置为两套技能树授予技能，并初始化职业经验及分解机耐久。角色外观与 NOTI205 反映持久化职业。NativeProfession、NativeExpertJobCatalog 与 ServerHost 处理 CMD239，按放弃次数取 [giveup cost]、核验并重置 [clear quests]、移除两套职业技能并保存新费用档位。对照 CUser::quest_reward、CCharacExpertJob::InitScript/SendExpertJobInfo、CExpertJobMgr::OnGiveup。Windows 既有数据模型用无职业类型 0 与经验 0 表示未就职。
+- --selftest-profession 通过正常接受任务 2708、更新条件与提交入口交付原材料，女鬼剑成为炼金术师并持有技能 193。隔离 PVF 把首次放弃费用改成 33，实扣 33、次数变一、重置任务和技能。Release 零警告零错误，标识 4be65a5a9b474c448a8244dde6e5966a，日志 _tmp/profession-build.log、_tmp/profession-wire.log。制作工具、已学配方、生产熟练度与分解商店仍待接入。正式端未部署。
+- 11 月 28 日已接通普通副职业图纸学习、已学配方列表和批量生产。NativeExpertJobCatalog 读取 [items] 索引及 [compound rate] 等级差档位；世界存档保存已学格号。CMD44 按本职业和等级学习并消耗图纸，CMD238 使用图纸编号、批量扣除材料、逐次判定产物与熟练度；放弃时清除已学格号。依据 CCharacExpertJob::learnRecipe、CExpertJob::IsSuccess、CUser::compound_item、OnUseStackableItem。--selftest-profession 以女鬼剑炼金师学习 2600149、消耗两种材料各四份并制得两份 1110，重复同帧无额外产出，标识 2ded22648bdf48eeb320b86e510f2e42。此项覆盖无专业加成装备的普通配方；装备增产、减材、额外成功率/熟练度尚待实装。正式端未部署。
+
+### 11 月 28 日　转职与觉醒任务
+
+- NativeQuestStore、NativeCharacterSkillGrants、QuestPackets 和 ServerHost 支持任务奖励类型 1、2。按当前 PVF 的 [reward int data] 更新第一转职或觉醒位段；首次转职重建两棵技能树和 SP、SFP，按职业成长表刷新属性，后续觉醒保留已学技能并补当阶段职业技能。更新角色主表和任务、材料存档共用事务。对照 CUser::quest_reward、CUser::set_grow_type、get_give_skill、CSkillChanger::SkillInitialize，以及原版称号/职业通用 CMD34 消费入口。
+- --selftest-growth-quest 枚举原包 34 个转职和 42 个觉醒奖励定义，逐个从对应职业模板生成成长状态；加密连接用同一鬼剑士接受并交付 7803、977、4730，转职、一觉、二觉之间各重登，角色主表读回 1、17、33。为了聚焦奖励接口，隔离角色预置等级、觉醒前置任务完成位与材料，副本任务条件通过客户端事件提交。未将其计作全职业全任务实机通过。Release 零警告零错误，记录 _tmp/growth-quest-build.log、_tmp/growth-quest-wire.log，标识 7926723d875f441ba9f2d4cc51a63011。
+- 称号任务奖励类型 26 已接上 NativeTitleBook.Award。原包有 49 条 [title] 任务，目标槽按当前 titlebook.etc 的 condition_values 匹配，交付与称号册写入同一事务。--selftest-title-book 经普通任务 9 验证原材料扣除并取得 26609，格位与 PVF 对应；标识 24add3cfb08d48888d3bbc03554157d6。手动存入的区段等级限制与原版 putTitleOnly 自动授予入口各自处理。
+
+### 11 月 28 日　称号成就进度
+
+- NativeAchievement、NativeQuestCatalog、NativeTitleBook、WorldState、ServerHost 接入 CMD414 的三段计数、重登 NOTI358、完成 NOTI359、称号和系统邮寄。初值、等级和单项奖励来自任务本代 [check count]、[level]、[send postal]，区段奖励从 titlebook.etc 读取。个人进度、称号和同笔邮件在一个事务写入。按 CAchievement::setTrigger、_verifyTrigger、_getTabComplete、_sendComplete 和 Quest::get_init_achievement_trigger 核对。--selftest-achievement 将独立资源的活动成就 6701 开放等级调为 1、计数改为 3，报告 2、重复同帧、重登剩余 1、再次上报后完成，获得称号 26711 与恰好一封 10 件 690001517 的邮件。构建零警告零错误，标识 22213d6f05c94142b00bfc3a3605a62f，日志 _tmp/achievement-build.log 和 _tmp/achievement-wire.log。正式存档和正式客户端未参与。
+
+### 11 月 28 日　玩家分解商店
+
+- NativeDisjointMachineRules、NativeMachineDisassembly、NativeDisjointStore、NativeProfession、NativeExpertJobCatalog、NativePrivateStore、NativeWorldSessions、ServerHost 等接入玩家分解机开店、区域内显示、进店、收费分解、关店、维修与升级。按本代城镇地图可移动区域及 NPC 位置判定摆放。店主、顾客、机器状态和产物在同一 SQLite 事务结算。费用、耐久、等级与奖励均取自本代 EXJ/ETC。参考 CDisjointer::OnCreateDisjointStore、OnStartMission、get_disjoint_result_、complete_disjoint、OnRepairDisjointMachine 与 OnUpgradeDisjointMachine。--selftest-machine 将最高收费改为 13、二级升级费改为 20，两职业同区付费分解后顾客 50→37、店主 95980→95993，返晶块、扣耐久，重复同帧只结算一次。标识 263e1ff8aca8446f838f641a1912ecbc，日志 _tmp/machine-build.log 和 _tmp/machine-wire.log。特殊装备的经营加成、实时摆放范围的全对象碰撞、满包与断线时序还需专项验证。本批未部署。
+- 家园搜索断点：85A 参考源码及 70 版 Windows 移植有协议枚举；当前 PVF 未检出 housing 名称的数据目录；VM 游戏端符号及目标客户端既有注册表范围尚未定位对应业务。在定位该版本实际启用入口或对应资源前先推进其他系统。
+
+### 11 月 28 日　任务点商店
+
+- NativeQuestShop、NativePvfResources、WorldState、QuestPackets、WorldPackets、NativeQuestCatalog、NativeCharacterSkillGrants 和 ServerHost 接入 CMD396 购买、CMD397 重置、剩余 QP 和角色详情中的已购属性。依 85A CQuestShop::buyStatus/clearUsedQp 读取 etc/questshop.etc 的每级累计上限、属性费用和重置金币，角色按属性保存购买数量。目标客户端成功回复读取器分别为 0x565AC0、0x565BA0。
+- --selftest-quest-shop 使用隔离 PVF 将属性单价改为 7，首次重置费改为 19。15 级角色花 14 点购买两次后余 6 点，验证点数不足、等级上限、重登数量与重置重放。日志 _tmp/quest-shop-build.log 和 _tmp/quest-shop-wire.log，标识 71eb5bde2f4f4646991a2724e8833ca7。本批未部署；没有以此推断战斗中每一种属性的最终数值。
+
+### 11 月 28 日　佣兵派遣与召回
+
+- CMD439 按账号的有效角色及当前 PVF 最低等级生成佣兵名单，CMD440 持久化起止时间、地区、周期并保留此次派遣采用的 PVF，CMD438 用绑定资源计算已经过的周期与报酬，清除派遣状态及寄出对应角色的系统邮件。依据 CHARAC_LOAD_MERCENARY::Competition/Reward、GetCompetitionPeriodTerm、GetRewardGold、GetRewardItem、CUser::SetMercenaryInfoPacket 和 mercenary_system_script。主线改动集中在 NativeMercenaryRules、NativeMercenary、NativePvfResources、LocalStore、ServerHost 与 LobbyPackets。没有绑定摘要的旧数据只能使用当前资源，旧条目原来采用的版本无法从库中反推。
+- --selftest-mercenary 的隔离角色 70 级。派遣周期缩短至 10 秒，立即召回无周期奖励，再次派遣后原位替换 PVF，提高基础报酬。到期名单显示状态 2，召回所得金币仍符合原来的报酬，重复同帧只寄一封。标识 1c550dd3bdd446a2bdb73b23cbf4119f，日志 _tmp/mercenary-build.log 和 _tmp/mercenary-wire.log。专项覆盖金币，随机实物及全套时装倍率仍待核验。本次未部署。
+
+### 11 月 28 日　疲劳加速
+
+- NativeFatigueAcceleration、NativePvfResources、TutorialProgress、NativeDungeonEconomyRules、NativePartyDungeon、ServerHost、WorldPackets 接通 CMD556 与按角色下发的 NOTI487。读取 event/fatigue/eventfatigue.etc、关联的 variousbufflist.etc 和世界地图。开关持久化，普通副本进入与新房加载按本局已消耗量计算，普通狩猎经验按原生 GetHunterExpBonusRate 走独立的加成栏。客户端增删加成由 NOTI484/485 处理。依据 fatigue_acceleration_runtime.cpp、CParty::sumGainedEachExp 及客户端 0x5F07E0。既有回城回归中固定为零的门槛断言已改为读取资源。
+- --selftest-acceleration 把隔离 PVF 上限由 8 改为 3，从城镇开启、进入洛兰、获得个人加成后首房扣 2；以数据库业务入口验证后续房间再扣 1 并封顶。回城收到删除加成通知，开关保留，手动关闭后读库确认。标识 d68cf4a6faa04653aba1afef63a312bb，日志 _tmp/acceleration-build.log 和 _tmp/acceleration-wire.log。稀有物品和首领掉落倍率未接入掉落算法，参考文件只将相关字段写到配置。正式服务未部署。
+
+### 11 月 28 日　装备宝珠附魔
+
+- NativeBeadEnchantment、NativeItemCatalog、WorldState、NativePvfResources 和 ServerHost 接入 CMD271。宝珠对应的怪物卡片、装备部位及物品白名单由当前 PVF 决定。附魔记录与宝珠消耗在同一角色事务保存，背包和装备详情、交易、邮件、称号簿与个人商店读取实例上的附魔。原端对照 Dispatcher_EnchantByBead、CExpertJobMgr::OnEnchantByBead 及 CStackableItem::getUsableItemType。
+- --selftest-bead 以鬼剑士使用 2600294 为武器附魔，误选防具返回 23，成功后 NOTI14 同时更新装备和宝珠格，存档附魔为卡片 3600。重放原请求后宝珠仍剩一颗。Release 零警告零错误，标识 02ff5efc99f14d949e712d912283012b，日志 _tmp/bead-build.log 和 _tmp/bead-wire.log。本批未部署。附魔师之间的委托与双方确认属于另一项业务。
+
+### 11 月 28 日　物品词典的读取与重登
+
+- NativeItemDictionarySelfTest 走登录、选角、打开 CMD437、断开和重登的真实加密入口。旧存档缺少词典字段时下发长度 0；已有 5,000 字节记录时，NOTI394 只发到最后一个非零字节，内部的零位保留。测试标识 3b712ad1858f4efd9b973e0dfab6917a，日志 _tmp/item-dictionary-build.log 与 _tmp/item-dictionary-wire.log。
+- 当前 PVF 的 (r)baseitemdictionarytable.etc 含 8,131 对物品编号与位号。VM 0x8544CC0 调用 0x8544BF0 设置位标志，但前者尚未找到直接调用方。取得、交易与换格是否触发首次登记仍待证据。本批仅在隔离环境验证。
+
+### 11 月 28 日　普通频道装备组切换
+
+- NativeEquipmentSet、NativeInventoryStore、WorldState、WorldPackets 和 ServerHost 接上 CMD394、395、空间 18 以及 NOTI339。普通装备席位 11 至 22 交换时保留当前称号槽 12，锁、附魔和物品实例随原物保存。参考 CExpandEquipslot::EquipslotSwitch、Change_Equip、Send_Expand_Equip_Info 和 CUser::UpdateEquipslotFlag。
+- --selftest-equipment-set 在隔离角色库准备两把可区分的武器，验证选角列表、整套切换、过期切换请求被拒、锁定武器归属、重登与还原。首次超时来自测试端重复等待选角时已收到的 NOTI339，已改为在有序应答后检查收到的列表。最终标识 e68da5a0ae73410796508ef90da7cb5b，日志 _tmp/equipment-set-build.log 与 _tmp/equipment-set-wire.log。本次验证普通频道，特殊频道退出时恢复默认套装、玩家从背包实际配置备用栏及实机界面仍待专项核对。尚未部署。
+
+### 11 月 28 日　装备租赁静态断点
+
+CMD491 类型 1 检查网吧资格，类型 2 检查活动 94。此前查到的客户端 0x5AFC05 注册的是 NOTI707，回调 0x5AE200。原生 etc/tw_rentalweapon.etc 含装备分组与选项。普通租赁 CMD707、708 的发送入口、租赁点价格和期限仍缺证据，留待相关系统有新材料时续查。
+
+### 11 月 28 日　城镇用改名卡与选角改名
+
+- NativeCharacterRename、NativeItemCatalog、NativeCharacterNames、LocalStore、LobbyPackets、ServerHost 接通 CMD507 扣卡和 CMD135 提交新名。85A Dispatcher_UseRenameCard 只读背包槽，用卡时即扣一张、设置待改名状态、发送 CMD7 返回选角。Dispatcher_ChangeCharacName 和 DB_ReqChangeCharacName 按角色号更新，重名返回 20，已删除角色占名返回 24。客户端应答入口分别为 0x57F129 → 0x5641A0 和 0x561DD8 → 0x55BA60。背包卡片动作、禁用字节、允许字区和合服前缀读取当代 PVF，角色列表按 SelectListRestrictionCode 写待改名标记 8。
+- Release 构建零警告零错误。Program 新增 --selftest-rename，NativeCharacterRenameSelfTest 在隔离库验证未用卡拒绝、扣卡回选角、断线重登、重名重试、更名后以相同角色进游戏、旧请求重放，以及好友和邮件收件人按新名查询。专项标识 02e6ee90754b447e84cd066286992e3e，日志 _tmp/rename-build.log、_tmp/rename-wire.log。尚未部署或实机验证 UI。历史邮件保留发送时署名，本批未接入历史合服事件寄奖。
+
+### 11 月 28 日　NPC 好感度调查起点
+
+- 目标客户端 CMD222 注册点 0x57EB31，对应 sub_567600。源物扣除和好感值刷新由成功回包驱动。NOTI194、195 在 0x5AF822 和 0x5AF835 注册 nullsub_6。单发旧通知无法替代送礼应答。
+- 已核对 npc/common.dat、npc/npc.lst、Linus.npc、packet_dispatcher_give_gift_to_npc.cpp、npc_favorable_runtime.cpp 和 npc_script_runtime.cpp。当前 PVF 含开启等级、四级阈值、NPC 名单，以及每个 NPC 的每日次数、心情周期、喜恶与回礼概率。普通送礼、关键道具触发与回礼到账属于后续实现入口。
+
+- NativeNpcFavor、NativeNpcGiftStore、NativeTownTravelCatalog、NativeItemCatalog、NativePrivateStore、NativePvfResources、WorldState、ServerHost、Program 接入 CMD222。当前资源读出 43 位 NPC，地图 NPC 的编号和位置参与距离判断。礼物消耗、好感、当日次数和回礼在同一事务保存。VM 处理入口 0x85A0290，心情倍率在 0x85A2D70。[impossible contents] 的 gift 控制禁止送礼。不喜欢物品组在当前 PVF 实际为三列，源码和 VM 0x819986C、0x819988B 的读法与之有差异。按实际行宽读取，不喜欢组的负分仍待对照。当前频道的心情从该资源世代首次送礼起计时。等级奖励、周期增益及关系活动尚待接入。
+- Release 零警告零错误。--selftest-npc-gift 验证跨房拒绝、靠近林纳斯后用 5 份食物 1002、心情加成、物品扣除、同帧重放、日上限及在线替换 PVF。日上限由 1 改为 2，原有关系从 1236 增至 1272。初测夹具保留旧 PVF 句柄导致 Windows 拒绝替换，释放后通过。最终标识 e7f5256ed93540559e136253f26f6853，日志 _tmp/npc-gift-build.log、_tmp/npc-gift-wire.log。随机回礼未强制覆盖非空分支。正式环境未部署。失败夹具 11230ff8c6ed4e6bafc5ccddef057767 的递归清理被本机执行策略拦下，位于用户临时目录 Native85Server-tests。
+
+### 11 月 28 日　选角界面角色连接
+
+- NativeCharacterLinks、NativePvfResources、LocalStore、LobbyPackets、ServerHost、Program、NativeCharacterLinkSelfTest。接入 CMD309 建立与 CMD310 解除同账号角色连接。ID 成对落库，使用显示顺序核对请求的两名角色，双向约束防止已有搭档被覆盖。在重登列表中，按相邻偶数、奇数席返回原版连接类型 2、3。删除角色解除双方关系。等级区间从当前 etc/characlinksystem.etc 读，独立的 etc/linksystem/characlinksystem.etc 配置的是收益，后者尚未接入本批。依据 packet_dispatcher_link_character、cuser_charac_link_runtime、DB_CharacLink，目标客户端 0x1388340 和 0x1388E30 分别发送四字节及两字节请求。CMD311 类型切换和连接角色经验、金币收益待查。
+- --selftest-character-link 在隔离库使用 58、42、42 级角色，首角色门槛从 60 改 58，转职类型错误返回失败，正确组合建立双向记录，第三角色不能抢占。重登后按相反槽序解除成功。在线恢复原始 PVF 后，同一 58 级角色不再满足条件。最终 6ff499853d644c6ca36c591fc4846a6e，Release 零警告零错误，日志 _tmp/character-link-build.log、_tmp/character-link-wire.log。当前批次仅完成隔离验证，未部署或提交。
+
+### 11 月 28 日　个人金库与背包扩容道具
+
+- NativePersonalCargo、NativeItemCatalog、NativeStackableUseCatalog、ServerHost 接上 CMD405、428，复用商城容量变更对角色状态的写法。CMD405 以当前 PVF 的 [upgrade cargo] 动作和使用场所识别金库工具，CMD428 按原版直接比对两张券。VM 0x8611070、0x8611320 分别检查当前容量并增加 16、8。与客户端 NOTI66 的 0x5974F0、原端 CCargo::isUpgradable 对照。物品消耗和新容量一并落库。客户端先收到槽更新，再收到容量更新。已知源码里 43 的数字和其动作枚举不同，按物品定义和实际操作用途使用具名动作。
+- NativeCapacityTicketSelfTest / --selftest-capacity-ticket 通过误用拒绝、金库 8→24、背包扩容值 0→8→16、同帧重放和满容量保留剩余券等验证。标识 b6b205b2b07a49e88e8861d2805f0e36，日志 _tmp/capacity-ticket-build.log、_tmp/capacity-ticket-wire.log。Release 零警告零错误。仅隔离验证。
+
+### 11 月 28 日　公会捐款和成员留言板
+
+- NativeGuildCommunity、NativeCharacterNames、LocalStore、ServerHost、NativeGuildCommunitySelfTest、Program 接通 CMD343 捐款及 CMD337 至 339 留言板。角色金币和公会资金同事务落库。客户端 0x565830 成功时自行从钱包扣本次金额。留言作者、职业、正文和发帖时间保存快照，按最新编号展示至多 50 条，每包 10 条，支持成员刷新、作者与会长删除，校验公会归属。目标客户端 0x5744E0、0x571BF0 与原生 guild_board_dispatchers、Inter_AddGuildFundResult 对照；页数和排序参照 dnf-winport 的 GuildBoard.cpp、DBManager.cpp。
+- --selftest-guild-community 用两个角色验证捐款后双方账户、同帧重放、发 11 条后的分页、成员读帖和删帖权限。初次建会夹具受 1 级角色持金上限限制，改用隔离 PVF 的建会价格。最终标识 d9a693a89e944f80b7c4cc82a6587328，日志 _tmp/guild-community-build.log、_tmp/guild-community-wire.log。Release 零警告零错误，尚未部署。公会仓库要求已建公会基地，扩容还需公会资金、战争点和材料 3261，etc/guild.etc 的 [guild storage upgrade info] 是五列；已定位 guild_cargo_history_dispatcher 和 packet_dispatcher_upgrade_guild_cargo，后续应从基地建设、等级与战争点所有者接起。
+
+### 11 月 28 日　怪物卡片合成
+
+- NativeCardBinding、NativeExpertJobCatalog、NativeItemCatalog、ServerHost 接入 CMD411。合成器索引取物品的 [monstercard bind]，卡片与禁止合成分类从 [item category] 读取，稀有度升级概率、专属池概率及候选权重来自 character/expertjob.lst 指向的附魔师配置。参考 Dispatcher_MonstercardBind、expert_job_import、CInventory::insert_event_items 和目标 EXE 三槽发送函数 0x1150C40。同堆原料按两份扣除，工具、两张卡与结果同事务保存。
+- NativeCardBindSelfTest / --selftest-card-bind 将隔离配置的普通工具升阶率改为 10000，测试材料稀有度不一致拒绝、同一堆两张卡、升阶结果入库、同帧重放。最终 2dc30b83f0284a9d9ae7a7cbc840e384，日志 _tmp/card-bind-build.log、_tmp/card-bind-wire.log。Release 零警告零错误。当前 PVF 专属池为空；专项验证普通池。未部署或实机验收。
+
+### 11 月 28 日　普通副本加百利商店
+
+- NativeSecretShop、NativeSecretShopStore、NativePvfResources、LocalStore、NativePartyDungeon、TutorialRun、ServerHost 和 NativeSecretShopSelfTest。入图按地下城编号或基准等级抽商人，结算开放时按个人抽售卖清单。当前局绑定资源世代。读取 etc/secretshop.etc 的概率、价格浮动、商品、材料和限购，支持金币和材料购买，扣费和物品写入同一事务。多人共用商人实例，列表、已买数量和开窗状态分别归属角色。来源为 CParty::game_start、die_mob、CSecretShop、SecretShopScript、IBuyRule 和目标客户端 0x581280、0x58E620、0x55B100。
+- --selftest-secret-shop 只为测试新商店修改隔离 PVF，以普通单人连接触发 NOTI276、通关 NOTI277、购买两件扣 30 金币、重放与超限拒绝。最终 fe524bd1643c46b9af4f3b9a6d3a0acb，日志 _tmp/secret-shop-build.log、_tmp/secret-shop-wire.log。Release 零警告零错误。多人独立库存、材料购买及活动 58 的额外商品仍待专项覆盖。原端没有手动选择时的等待时间为开放商店后 PVF 配置的分钟数，自动回城计时尚待接入。普通商店与较晚的 CMD701/702 是不同入口。本批未部署或提交。
+
+### 11 月 28 日　三个副职业的装备提取
+
+- CMD413 通过 NativeExtractionRules、NativeExpertJobCatalog、NativeItemCatalog 和 ServerHost 接入。原版按副职业取工具等级上限、装备限制及不同产物权重表。85A 的 Dispatcher_ExpertExtraction、expert_extraction_runtime、expert_job_import 和 VM 0x85BF050 均指向处理目标装备并保留工具。客户端 0x57F694 注册成功应答入口 0x579B50。对照附魔师的全部装备、炼金的三个装备部位组、控偶师的三个等级组，各自使用 PVF 产物，装备消耗和产物入库同事务保存。
+- --selftest-extraction 在鬼剑士、魔法师、女鬼剑士的隔离角色上分别设置三种副职业，验证独立加密入口、职业不匹配拒绝、复用工具、21 级稀有上衣提取数量及同帧重放。最终 ff1e73b4b6db451b93115caff09eef30，日志 _tmp/extraction-build.log、_tmp/extraction-wire.log，Release 零警告零错误。本批未部署或实机测试。
+
+### 11 月 28 日　副本随机任务
+
+- NativeDungeonMissionRules、DungeonMission、TutorialRun、NativePartyDungeon、WorldPackets、ServerHost、NativePvfResources 接通入图任务描述、换房资源、CMD552 接取、553 更新和 554 领奖。规则来自 etc/dungeonetc/dungeonmission.etc，按队长统计未触发次数、按迷宫分配接触房与目标房，队员在同一个布局各自计时和领奖。核对 dungeon_mission.cpp 的 PrepareState、BuildDungeonMissionCoordinates、WriteDungeonInfoTail、SendStartResponse 以及三项请求处理。客户端 NOTI28、29 消费任务描述及房间资源。当前实现包含隐藏怪、宝箱、密道、限时击杀和首领五类分支。
+- --selftest-dungeon-mission 把首领任务放入隔离洛兰验证从实际连接入图、未清接触房拒绝、清房接取、返回 APC、目标房以外不发奖、首领房清空后领取与重复请求只得一份。首次测试读取 NOTI28 的偏移错两字节，修正为 14，并按实际抽出的 NPC 房寻路。最终 c3ff78d95e3e4f8cabf571facde54492，日志 _tmp/dungeon-mission-build.log、_tmp/dungeon-mission-wire.log，Release 零警告零错误。其余类型和多人的实机表现、NOTI609 隐藏怪计时布局仍未专项验收。正式环境未部署。
+
+### 11 月 28 日　普通商城时装、穿戴与独立背包
+
+- NativeAvatar、NativeItemCatalog、NativeCeraStore、LocalStore、WorldState、NativeInventoryStore、WorldPackets、InventoryPackets 与 ServerHost。普通商城组 0 自购读取装备脚本 [avatar type select] 的期限、金币、胜点和点券价格，校验商品期限编号与用户选择；扣款、时装实例和购物回执同事务保存。时装背包空间 1 有 105 个槽，穿戴部位 0–10 按 PVF 职业与部位检查，选角、城镇外观和详情取持久记录，时装实例包括期限、30 字节徽章孔和 4 字节扩展。依据 FillAvatarPrices、CCeraShop::_CheckBuyingCondition、CInventory::AddAvatarItem、RegistNotAssignedAvatarItem、GetRemainDate、MakeItemList、MakeEquipList 和客户端 0x5A3610。时间到后重读角色会清理过期件。
+- --selftest-avatar 在隔离 PVF 中将实际商品 4800010、神枪手皮肤 604580010 的第三档改为 2 天和 34 点券。真实连接购买、重放、穿戴、重登、卸下及背包内换位通过，钱包从 100 降至 66，同一个实例号保留。标识 414907ad8c1c4aada509b1b27f5f54b1，日志 _tmp/avatar-build.log、_tmp/avatar-wire.log，Release 零警告零错误。时装赠礼、套餐、克隆外观、染色、主动镶嵌和已在线角色的过期通知未在本批验收。未部署。
+
+### 11 月 28 日　支援兵选择与召唤资料
+
+- NativeStriker、NativePvfResources、LocalStore、WorldPackets、ServerHost 与 NativePartyDungeon 接入 CMD482 的候选技能、CMD485 的选择/取消，以及 NOTI414 同步等级、转职、装备、技能树和任务点属性。支援等级门槛读取 etc/linksystem/characlinksystem.etc，候选技能读取 etc/linksystem/striker.etc；持久化的是同账号角色号。每次重登按当前 PVF 验证关联，对应角色被删除时清除。参考 Dispatcher_RequestCharacSkillInfo、SkillSlot::SendSkillInfo、Dispatcher_SelectStriker、ValidateStrikerInfo、CUser::MakeTagCharacInfo、CParty::SendPartyMemberTagChracInfo 及客户端 0x928F40、0x92B010、0x923E70。
+- --selftest-striker 由女鬼剑士查询同账号鬼剑士，实际验证低等级拒绝、未查看技能拒绝、无效技能拒绝、已转职 50 级角色选中技能 9、重登收到 NOTI414、选择自身取消。标识 71772e2dceb345969d58ded883022668，日志 _tmp/striker-build.log、_tmp/striker-wire.log，Release 零警告零错误。普通队伍已接入进图通知，战斗内实际支援技能、冷却与多人显示尚未实机验收。未部署或提交。
+
+### 11 月 28 日　收集箱登记、取回和延长时效
+
+- NativeCollectionBox、WorldState、NativePvfResources、ServerHost 已接 CMD690–693 及 NOTI674。解析 localization/collectbox/collectboxinfo.etc 的箱号、基础与最大期限、续期道具及每个格子的宝珠，核对 collectboxbuffinfo.etc 定义的加成类型。角色背包与箱内珠子、延长期限在同一 SQLite 事务保存。当前原始配置的期限已过，选箱显示剩余 0。有限延期从原截止日累计，永久延期单独保存标志。参考 collect_box_script、collect_box_time_policy、collect_box_dispatcher 和 db_collect_box。
+- --selftest-collection-box 在隔离配置里调整两项绝对时间和续期道具的有效期；验证开箱、登记、重复拒绝、续一天、重登恢复、取回和重复取回拒绝。最终标识 4cdb9d28c2564487b9cbd92b2018dd97，日志 _tmp/collection-box-build.log、_tmp/collection-box-wire.log，Release 零警告零错误。属性在客户端激活和实机期限 UI 尚未验收。未部署。
+
+### 11 月 28 日　普通地下城快速组队
+
+- NativeQuickPartyRules、NativeQuickParty、NativePartyDungeon、NativePartyRecruitment、NativePvfResources 和 ServerHost 接入 CMD441 登记、442 取消、443 提前入场。匹配按频道、地图、难度及已绑定的资源世代分池。地图黑名单和最低人数取 etc/quickparty.etc，组队完成后共享房间与加载状态。对照 quick_party_system_manager_runtime、quick_party_runtime、quick_party_waiting_timer_runtime、dungeon_pvp_dispatchers，使用 NOTI382–384 发布匹配状态。
+- --selftest-quick-party 在两个独立账号上验证登记、单人提前入场返回 245、取消、重新入队、两人直接进入同一首房，以及等待双方加载才完成。专项 3c3b5ff05ec94921a31089165154644d，日志 _tmp/quick-party-build.log、_tmp/quick-party-wire.log。首次构建修正了测试中跨 await 的 span 比较。四人自动开局、20 秒定时入场、快速队伍专属奖励仍待专项覆盖。正式环境未部署。
+
+### 11 月 28 日　固定地图 APC 与绝望之塔首层
+
+- NativeMapAiCharacters、NativeDungeonSceneLoader 已从地图 [ai character]、aicharacter.lst 和对应 .aic 的 [minimum info] 读取固定 APC、阵营、等级、首领类型及掉落次数。楼层配置与 APC 配置分别归属当前 PVF。依据 map_runtime、CAICharacter::getLevel 及 CBattle_Field::add_monster_APC_AI。
+- --selftest-map-apc 在绝望之塔首层地图 15130 验证 APC 20426 的敌对阵营、类型 8、入图记录、实例编号和击杀计数。将隔离 .aic 的等级从 70 改为 77，重新加载后入图记录同步变化。专项 4fd2fbb29f61441e91a51710b45c0593，日志 _tmp/map-apc-build.log、_tmp/map-apc-test.log。该专项通过场景加载器进入第一层；玩家选图入口、每日次数和扣票、楼层进度持久化、专用结算仍待接入。未部署。
+
+### 11 月 28 日　绝望之塔普通楼层结算和死亡通知后断线
+
+- NativeDespairTower、TutorialRun、ServerHost、WorldState、WorldPackets 和 NativePvfResources 接通选图、楼层映射、首房加载计次和专用结算。角色首领击杀与 GM 清房入口都在发送死亡通知前提交楼层和奖励，NOTI347 延后显示。每次进入和通关按副本实例号关联。依据 TowerOfDespairMgr::CheckEnterable、CDungeon_TowerOfDespair::_do_after_dungeon_start、CParty::die_mob 与 _Send_TOD_ClearReward。
+- Release 构建及 --selftest-despair-tower 通过。专项用隔离 PVF 固定首层的五次奖励，每次生成一份材料 3055。角色经游戏协议选择塔入口，验证选层时尚未计次，首房加载计次且免费，首领死亡通知后立即断开，重登后材料增量恰为五份，楼层和本次副本标识一致。同日重入返回 245。标识 86e40791a326432ea2e81da8543b168c，日志 _tmp/despair-tower-build.log、_tmp/despair-tower-wire.log。动态 APC 楼层、隔日次层和实际客户端奖励界面尚待核对。未部署。
+
+- 跨日选角与在线日切共用 WorldState.AtFatigueDay。修正绝望之塔当天进入次数在日切后仍显示前一天数值的问题，保留已通关楼层、上次结算标识和累计周次数。NativeDespairTowerSelfTest 使用隔离时钟推进一天，在同一角色上验证重登次数归零，从同一选图入口进入 PVF 配置的第二层，首次加载免费且计次一次，前一天五份奖励数量一致。Release 构建与 --selftest-despair-tower 通过，标识 ceaa0fc580794bd7a328c1d1e5932e81，日志 _tmp/despair-tower-rollover-build.log、_tmp/despair-tower-rollover-wire.log。未部署；动态 APC 楼层待查。
+
+### 11 月 28 日　绝望之塔动态 APC 名单与楼层资料
+
+- VM 的 DB_TOD_Random_Select_UserAPC 分派函数 0x811A5E0 直接返回 1。DB_TOD_Reset_UserAPC 从 charac_tower_despair_apc 顺序读取至多十行。接收端按索引对应排序后的 PVF [npc layer]，空号保留原位置。当前地图 15139 的敌对首领由 .map 定义为 APC 31505。
+- NativeDespairTower、TowerApcProfile、NativeTutorial、LocalStore 和 ServerHost 已接入已有名单的按位置读取、选图时冻结角色资料、首房加载资格复核及动态层九次抽取和阶段奖励 1252。本地使用 SQLite rowid 保留显式名单位次。当前检查点待构建和独立第十层验收，尚未部署。第零层通知、已命名宠物及自动产生名单的外部数据来源仍待核对。
+
+- Release 构建和独立 --selftest-tower-apc 通过。以隔离库中两名角色验证第 10 层空位拒绝、第 20 层按原位读取、补齐第 10 层后选图下发 NOTI346 及正确武器槽。选图后清空该记录，首房加载仍使用已绑定的资料。击杀后 NOTI347 返回九次抽取及阶段物品 1252，数据库核对九份 3055 和一份 1252。标识 3d8065e3dddb4fc4b987326941df89f0，日志 _tmp/tower-apc-build.log、_tmp/tower-apc-wire.log。测试明确预置了名单，正式运行库是否已有可用名单尚待核对。未部署或实机验收。
+
+### 11 月 28 日　跨界石与账号仓库
+
+- NativeCargoTransport、NativeItemCatalog、NativePvfResources、ServerHost 实现 CMD551，Program 和 NativeCargoTransportSelfTest 加入独立验证入口。85A 的 packet_dispatcher_cargo_transport_item 和 cargo_transport_stone_script 定义两槽请求、装备资格、费用与应答。原包类型 0 对 21 级稀有上衣 10020 收费 1。隔离 PVF 将该档改为 3，背包有 2 份石头时拒绝操作，有 4 份时成功后余 1。两名不同职业的同账号角色经过真实加密连接完成存取，确认附魔、强化属性和实例标识一致。
+- SQLite 测试触发器在写角色存档时中止事务，核对仓库为空、装备和四份石头仍在。解除故障后重试同帧成功，再次重放被拒。Release 构建零警告零错误；构建命令 dotnet build src/Native85Server/Native85Server.csproj -c Release --no-restore，独立专项 --selftest-cargo-transport，标识 2a2e7d0ae379483bbaba40bd4101b7e8。日志 _tmp/cargo-transport-build.log 和 _tmp/cargo-transport-wire.log。现有成长装备仍待接入按 GUID 重置的业务，实例交易限制的优先级仍待核对。尚未提交、部署或实机验收。
+
+### 11 月 28 日　公会基地与共享仓库的前置链
+
+- 当前 NativeGuild 和 NativeGuildCommunity 已提供成员身份、公会会长、捐款与留言。公会基地的 CMD227、228、229、231 以及公会仓库收发未接入 ServerHost。85A 的 GuildParameterScript 从 etc/guild.etc 读取基地最低公会等级和五行四列的基地升级表。原版 Inter_NoticeCreateGuildAgit、Inter_NoticeDeleteGuildAgit、Inter_NoticeLoadGuildAgit 分别下发建基地、拆基地及当前基地资料。Windows 移植版的公会服务会校验会长、基地状态与资金，数据库初建记录的等级为 1，仓库容量为 8；有存货时拒绝拆除。成员进入时的区域分配在原生 world_school_area_manager_runtime 和 world_area_allocators_runtime。
+- 续查 85A VM 中实际游戏分派和目标客户端注册表，核实费用各列、材料、阵营资格及是否启用指令。基地资格、资金和战争点写入须有共同的事务归属。该调查尚未改动正式存档。
+
+### 11 月 28 日　公会在线名单与全员名单
+
+- NativeGuildRoster、LocalStore、NativeWorldSessions 和 ServerHost 接入 CMD67、140。原生 FunctionGuildMember::MakePacketGuildMembersInfo 按完整转职字节、频道和公会职级分别写入成员记录。目标 EXE 的读取函数 0x569030 识别首包的公会名、点数、总人数和续包中的公会编号。Windows 移植版 CGuild::ReplyGuildMembers 与 ReplyGuildAllMembers 均以 96 条分页。名单按成员关系查询，小号删角后不再列入。在线成员取本大区实际频道，全员查询附上离线角色；新记录保存成员离开游戏时间。
+- Program、NativeGuildCommunitySelfTest 的独立 --selftest-guild-roster 验证一人在线时两种名单人数不同、另一人上线后的频道和会长/普通会员职级。Release 零警告零错误，标识 2b1b639e76f84ecf938cf1dd9c5c32a7，日志 _tmp/guild-roster-build.log 与 _tmp/guild-roster-wire.log。两人夹具未覆盖 97 人分页。成员个人备注和公会点数尚显示初始值，交接会长和职级编辑仍待接入。未部署。
+- 基地 CMD227–231 的直接注册在 VM 未找到对应具名 Dispatcher 虚表。目标客户端检索到的同号 0x5A6B78 等属于通知注册区域。通用注册函数同时用于应答和通知，后续须核实其表所属。避免把移植版内部公会服务的请求布局直接交给客户端。
+
+### 11 月 28 日　队伍管理与跨系统入口盘点
+
+- ServerHost、NativePartyRecruitment、NativeRecruitmentSelfTest 和 Program 接上 CMD14、332。队长换位后保留原队长身份，更新全队实时席位与网络端点。移出已入队玩家广播 NOTI10，再使用已有离队逻辑。原端 cparty_walkout_runtime 及 dungeon_pvp_dispatchers 定义了席位、方向、失败码与成功通知。当前实现仅在城镇队伍处理，对非队长与无效席位先拒绝，再决定是否广播，避免误显示。--selftest-party-seats 双职业隔离验证一次换位、同帧重放、成员越权、空位拒绝及踢出后的队伍归属。标识 10c91e3687b74f9d852c93bf14d6dbd9，日志 _tmp/party-seats-build.log 和 _tmp/party-seats-wire.log。未部署。
+- tools/audit_native_protocol.py 修正带 when 条件的分派识别和 C++ 带命名空间的 owner 名，按现有客户端两张注册表重新导出 _tmp/native-protocol-framework-20261128.json。分派覆盖不能换算成功能完成率。源分派和目标客户端应答表都没有公会基地 227、228、229、231 的记录，当前已明确的仅为通知及公会内部服务。死亡之塔 CMD159 有原版处理器，通过通知返回楼层状态，后续应从正常选图处理。徽章系统的 CMD201、206、256 均有原版处理器及 EXE reader，可作为独立方向。
+
+### 11 月 28 日　普通入场元数据和死亡之塔楼层
+
+- NativeDungeonCatalog 按原生 map_runtime 的 ImportDungeonScript、IsCompleteSyntheticTowerMaze 读取死亡之塔的楼层上限与逐层地图号。死亡之塔 11000 实际为 45 层，迷妄之塔 11001 为 15 层，末层地图 31025。NativeSoloDungeon 的普通模式支持显示用 [worldmap info] 与练习限制标志，现有世界地图、等级、难度、门票及其他特殊模式检查仍参与入场。绝望之塔另有独立资料和实例。
+- Program 和 NativeDungeonMetadataSelfTest 接入 --selftest-dungeon-metadata。独立 PVF 将死亡之塔首层地图由 30001 改为 30002，原包和改包的目录各自读出正确地图。另核对两塔末层、真实世界地图坐标记录和禁止练习标志。Release 零警告零错误，标识 c6a27535efe345d98d76d212ba9cdc86，日志 _tmp/dungeon-metadata-build.log、_tmp/dungeon-metadata-wire.log。此前误用了不存在的 --selftest-dungeon 并启动总自测，在读完 451 个地下城公共记录后中止重复验证，_tmp/framework-selftest.log 只计已输出的检查。
+- 目标 EXE 的 NOTI142 在 0x584840，NOTI143 在 0x58C410。原版 handleStartGame 检查进入模式、队员物品与等级，设角色状态 10，发送塔资料和首层怪物。CStage::setState 只接受 0→1→2，CMD159 由队长报告。CStage::moveNextStage 检查敌对怪物与最后楼层。原包死亡之塔 13 个楼层、迷妄之塔 2 个楼层含 [apc random point]。楼层编排、进入及专用结算尚未接入游戏。当前证据不需要实机补充。
+
+### 11 月 28 日　死亡之塔楼层静态编排资料
+
+- NativeDeathTowerStages 从每个当前 PVF 的 [death tower map indexes]、map/{DeadTower,IllusionTower} 与 aicharacter 索引生成静态楼层记录。固定 APC、按 [appearance point] 权重池挑选且逐层去重的随机 APC、普通怪等级、怪物 UID 序列及首个掉落 UID 都绑定本次资源代际。楼层列表和两塔地图归属前置校验先于本次生成。
+- NativePvfResources 持有该资料 reader。NativeDungeonMetadataSelfTest 对原包两座塔逐层构建数据包并反读 60 个楼层，核对 45+15 层地图号、怪物与种子字段；验证 15 层产生随机 APC。首层固定怪 55001 的等级为 50，改动 PVF 后地图仍按新层列表读回。构建和三个专项 Release 回归均零警告零错误，日志 _tmp/framework-final-build.log、_tmp/framework-guild-roster-wire.log、_tmp/framework-party-seats-wire.log 和 _tmp/framework-dungeon-metadata-wire.log。全量 --selftest 停在并行进程持久化阶段，保留其隔离目录和输出，不计作通过。
+- 该阶段仍未将楼层数据接入在线副本。塔运行还需 NPC/玩家死亡状态、专用死亡和掉落协议、CMD159 的楼层完成及换层、回城、PVF 权重经验、塔掉落物、塔结算与超时恢复。参考包括 CDeathTower::handleStartGame/handleFinishLoading/handleDieUser/handleKillMonster/handleStageCommand/handleMoveMap/_onClear、DeathTower packet handler 与 getTowerScript。普通副本结算不能代替塔结算。
+- DeathTowerStages 再按原生 CDeathTower::CStage::consistMap 和 CAICharacterList::getAPCount / getByAP 构造逐层怪物快照。静态单测覆盖 60 个 PVF 楼层，每个楼层生成至少一只原生地图怪或 APC，包里的地图、怪物编号、等级、类型和序号与快照一致；APC 根据 [appearance point] 预算抽取并逐层去重，首个固定楼层保留原三只等级 50 的 55001。源里当前两种塔地图均使用 normal specific AI，当前快照对其他 specific-AI 类型没有实现。该层数据还没有挂入在线游戏状态机。
+
+### 11 月 28 日　单人死亡之塔选图、扣票、装载与手动回城
+
+- NativeDeathTowerRun、NativeDeathTowerStore、ServerHost 通过 CMD16 接上专用塔实例，沿用已选择副本的 PVF 快照。先准备首层记录，再由角色事务复核当前城镇的入口归属、原生入场等级和票数，扣票后发送 NOTI142、143。CMD37 确认首层加载，CMD42 复用城镇恢复入口。核对 CDeathTower::handleStartGame、handleFinishLoading，以及 EXE 0x584840、0x58C410。
+- --selftest-death-tower 使用隔离 70 级女鬼剑士，PVF 门票由一张改为两张。有三张时通过，重复选图后存档仍余一张，加载完成并手动回城，疲劳一致。初测一级夹具被城镇原生等级门槛挡在入口前，正确收到错误 8；调整隔离角色等级后通过。标识 a9c5331cc43d43358857becfe6e9d9a8，日志 _tmp/death-tower-build.log、_tmp/death-tower-wire.log，正式端未部署。
+- 当前线上分派已到首层加载和主动回城。击杀、跨层、角色死亡、专用排行与奖励尚未完成。etc/TowerList.lst 在原包只含 3505，而 data_manager_init 又独立加载 etc/DeathTower.etc；应依据 VM 对两套配置的实际调用核对塔经验归属。迷妄之塔的首层装载尚未走单独的加密连接。本阶段各专项的身份、角色、PVF 与数据库均使用隔离数据。
+
+### 11 月 28 日　师徒申请、关系名单和解除
+
+- CMD76–79 接入 ServerHost、NativeMentorInvitations、NativeMemberRelations、NativeMemberRules、LocalStore 与 NativeWorldSessions。选择角色后的游戏会话管理待确认请求，持久层记录师徒双方、收徒/解除时间和关系经验。建立关系在同一事务中复核双方当前等级、已有关系、名额与登记限制；软删除角色一并清理关系。成员列表从当前角色名和本大区在线频道构建。
+- 导入 85A VM /home/neople/monitor/script/member_cnt_config.tbl 与 member_exp.tbl，两份表与 opednf 同名文件逐字节一致。名额表 SHA-256 为 b21733a1b5f71fe98d40fcbdb56fbebb4fbac15c12c3c2d43a6cea91aa12d3bc，经验表为 c3fb719c59accda8968f5c087450cfdcabe2cf04f1ba2697c9d91017ac93bf33。原端向 Monitor 转发请求，VM 的 OnRequestMemberEnter、OnMemberEnterReply、GetLowerMemberEnterLimit 在 0x8080846、0x8080FB0、0x809AF94。EXE 的申请、确认、名单应答入口为 0x5726E0、0x569740、0x5633A0。Windows 移植的 DNFMemberManager、DNFMemberConfig 和 Scheduler 对照了等级分档和日切。
+- 独立 --selftest-member-relations 用两个账号的鬼剑士和女鬼剑士，预置高等级角色为 25 级，通过正常加密入口申请并确认，重登后读取师傅等级、频道、关系经验与下级人数，解除后对方收到通知，数据库读回无关系。Release 构建通过，专项 aeaf77d161e34682acc451960b987fb5。证据在 _tmp/member-relations-build.log、_tmp/member-relations-wire.log。本批未部署。师徒税收、经验和疲劳收益，以及超过一个日切的实际表现另待接入或验证。
+
+### 11 月 28 日　时装打孔
+
+- CMD206 接入 NativeAvatarSockets、NativeAvatar、NativeItemCatalog 与 ServerHost。按当前 PVF 的打孔器动作、物品等级、适用时装名单和时装可选孔型校验。开孔和扣除一件材料在同一角色事务中提交，先用 NOTI14 更新时装的 30 字节孔位，再应答两个槽号。原端依据 Dispatcher_AddSocketToAvatar、CEquipItem::getAvatarSocket、CAvatarItemMgr::isSocketAvatar。EXE 应答注册在 0x567D60。
+- Program 和 NativeAvatarSocketSelfTest 提供独立 --selftest-avatar-sockets。使用打孔器 10014841 和其名单中的鬼剑上衣 101500533，将隔离 PVF 的第一个 C 孔改成 A 孔，客户端连接收到 A/C 两孔。核对目标编号错误、存档故障全量回滚、同帧重试、重复操作拒绝及材料净扣一件。标识 4f15cd3d3b564ff8a159d69701db00c4，日志 _tmp/avatar-sockets-build.log、_tmp/avatar-sockets-wire.log。本批仅在隔离环境验证。实际徽章镶嵌与合成另有独立指令。
+
+### 11 月 28 日　时装徽章镶嵌
+
+- NativeAvatarEmblems、NativeItemCatalog、NativeAvatar 和 ServerHost 接通 CMD201。按当前资源的 [avatar emblem target type] 读取可用孔型，以已有时装实例的孔位记录校验目标。一次请求覆盖 1 至 5 个孔，按背包槽合计消耗量；扣料和替换孔内物品在同一 SQLite 事务中提交。依次发送材料槽、时装槽的 NOTI14 与含各槽余数的 CMD201。依据 85A Dispatcher_UseJewel::dispatch_sig、getAvatarEmblemType 和目标 EXE 的 CMD201 reader 0x571770。
+- Release 构建与独立 --selftest-avatar-emblems 通过，标识 876f5bcd3ed94fba9bb61acb1630e162。测试预置时装 101500533，按隔离 PVF 把第一个 C 孔改为 A 孔，经加密会话镶入 2050，核对存档孔型、徽章编号、剩余数量、时装通知、同帧重放与重复目标拒绝。记录在 _tmp/avatar-emblems-build.log、_tmp/avatar-emblems-wire.log。未部署。多孔成功、断线重登界面、穿戴后的属性加成与徽章合成不在这次专项覆盖范围。
+
+### 11 月 28 日　单人死亡之塔首层击杀、拾取和换层
+
+- ServerHost、NativeDeathTowerStages、NativeDeathTowerRun、NativeDeathTowerStore、WorldState、NativeTownStore 与 NativeDeathTowerWireSelfTest。CMD39 根据当前楼层的怪物 UID 和阶段状态确认击杀。角色经验、胜点和任务材料随角色事务提交，再发布该层的地面物品和 NOTI38。楼层分派复用已存在的 CMD159、45。场景持有当次 PVF，普通怪按累计权重择一，APC 按每一条 [death tower item] 分别抽取。参考 death_tower_die_mob_runtime、death_tower_stage_runtime、death_tower_pickup_runtime 及 CInventory::RemoveFPItem。楼层内可拾取 FP 道具，回城或再次选角时按已入塔标志清理背包和装备中的 FP 物品。本机采用带入塔标志的存档和离塔清理，原版在生成存档副本时过滤 FP 物品。
+- --selftest-death-tower 使用隔离女鬼剑士，首层三只 55001 分别触发死亡和经验，一只怪对应一次，重放不增加角色经验。隔离 PVF 将首层普通怪掉落改为道具 6500，三次实际拾取后取得三件；确认换到地图 30002 后主动回城，三件道具已清除。最终标识 d0cf7104d31e4875b5becfbe51c9ca3e；日志 _tmp/death-tower-combat-build.log 和 _tmp/death-tower-combat-wire.log。改动未部署。原生 VM 的 GetTowerScript 在缺少 TowerList 对应项时返回靠近内嵌 DeathTower 结构的位置；当前按专用表优先、普通塔用 etc/deathtower.etc 读取击杀经验倍率。持久化故障、重登清理、APC 胜点及组队、死亡与末层结算尚未在本专项覆盖。
+
+### 11 月 28 日　死亡之塔怪物击杀、任务经验、掉落拾取和换层
+
+- NativeDeathTowerRun 在每个楼层维护怪物 UID、战斗阶段、首次加载期限和地面物品注册表。ServerHost 使用 CMD39 仅处理当前楼层存在的 UID；角色经验使用原生经验表、普通任务怪物条件使用现有任务入口、塔掉落按对应怪物的 [death tower item] 权重决定。拾取复用 CMD43 的背包事务。CMD159 阶段状态和 CMD45 换层检查先后顺序、死亡广播与地面 UID 均在原有塔状态及地图协议上。
+- --selftest-death-tower 扩展为首层三个固定 55001 实际击杀、各结算一次角色经验、重放不加经验；隔离塔怪物配置在击杀时掉落 6500，通过 CMD43 拾取三次。随后依 CMD159、CMD45 进入 PVF 的第二层地图。回城前检查疲劳，回城后确认副本期间的 FP 道具从背包及世界状态清除。最终隔离专项通过，Release 0 警告、0 错误。日志 _tmp/death-tower-combat-build.log、_tmp/death-tower-combat-wire.log。
+- 塔击杀奖励权重和普通/迷妄塔结算目前仍是明显缺口。应静态接入 etc/DeathTower.etc 的 stage base experience、不同类型经验权重、奖励物品概率及卡牌数；结算参考 _beginTowerClearProcess、generateRewardItem、generateRewardExp、CMD144/145/146 和 TIMER74–78。APC 胜点事件、多成员倒地复活、排行榜数据库和跨重登的塔实例仍未实现或未专项验证。本批未部署。
+
+### 11 月 28 日　死亡之塔结算 PVF 规则
+
+- NativeDeathTowerRules now parses etc/deathtower.etc probability thresholds, gold multiplier, 99-step normal and 15-step illusion reward experience and card-count curves, plus APC and normal monster experience multipliers. Per-floor lookup preserves the source's 1-based table indexing, clamps item probability scale at ten, selects normal/illusion curves via the PVF dungeon flag and clamps card count using that dungeon's [tower max clear item num].
+- NativeDungeonMetadataSelfTest confirms the actual cumulative probability thresholds (50, 99, 199), first-stage card counts, experience weights and dynamic archive replacement. An isolated rules PVF changes the APC experience multiplier from 3 to 5 while the previous generation still reports 3. Release build and focused self-test pass, logs _tmp/death-tower-rules-build.log and _tmp/death-tower-rules-wire.log. Normal/illusion grant calculations, randomized card content and delayed EPLP settlement still await their corresponding transactional runtime owners.
+
+### 11 月 28 日　单人塔结算、倒地与预览后断线补发
+
+- DeathTowerReward、NativeDeathTowerSettlement、NativeDeathTowerRun、NativeDeathTowerStore、LocalStore、WorldState、ServerHost、Program 和 NativeDeathTowerWireSelfTest 接通终层击杀与单人倒地。结算与最后一只怪或倒地状态一起写入 SQLite，保存本次抽取、经验、个人最佳记录、排行包及 PVF 哈希，金币、物品和经验发放与清除待发凭据同事务。会话按原端 5 秒、1 秒、5 秒依次显示排行、奖励和退出选择。重选角色时从对应资源版本恢复待发奖励。单机排行榜按库内同副本实际单人成绩排序，跨服 Monitor 的虚拟排名插值尚未实现。
+- IDA MCP 核对目标 EXE。NOTI144 在 0x587050 对个人和五条榜单记录各读取八组名字、职业和转职。NOTI145 在 0x5818C0 读取经验和四组卡牌，NOTI146 在 0x5807C0 读取一个是否持有入场材料的字节。参考 CDeathTower::_beginTowerClearProcess、CPlayData::generateRewardItem/generateRewardExp、CDeathTowerRanking 和 onTimer。
+- 独立 --selftest-tower-settlement 缩短隔离地下城到一层，强制金币卡。终层评级后收到预览，关闭连接，两次重新登录只收到一次金币和经验。第二次入塔触发首层角色死亡，验证延时到账、CMD72 和返回城镇。最终标识 6618b9b2f3e845e18bb1794200e5a681。Release 构建 0 警告、0 错误。日志 _tmp/tower-settlement-build.log 和 _tmp/tower-settlement-wire.log。正式环境未部署。随机装备卡、迷妄之塔完整实机表现及多人塔尚待核对。
+
+### 11 月 28 日　宠物改名卡购买和命名
+
+- 原包商城商品 20010 发放宠物改名卡 25，卡片来自 stackable/cash/creature/rename_card.stk。NativeCeraStore、NativeItemFactory、NativeInventoryStore 及对应邮件提取入口支持该卡进入宠物用品背包。NativeCreatureCatalog、ServerHost 的 CMD100 校验当前穿戴宠物、卡片、名称，然后将新名和扣卡一起写入角色库。WorldPackets 和 TowerApcProfile 从宠物实例读取名字。目标 EXE 的发送入口 0x12538E0 写入材料槽、背包类型 7 和字符串；应答 0x56D810 处理扣卡，通知 0x5AADC0 按世界 UID 更新外观。原端 Dispatcher_RenameCreature 和 CCreatureMgr::RenameCreature 提供校验及广播顺序。
+- --selftest-creature-name 预置一只已穿戴宠物，把隔离商城每次发卡数从 3 改为 2，实际购买后验证非法名字被拒、写库失败未扣卡、同帧重试只扣一张、成功通知和重登后 NOTI105 中的名字。宠物编号、经验和饱食度保持一致。标识 475145539bd34e54ad0c1fc4dcc561eb。Release 0 警告、0 错误。日志 _tmp/creature-name-build.log、_tmp/creature-name-wire.log。该版用卡片的 PVF 资源路径识别改名卡；同类 26 是另一种道具。商城赠礼、同区域其他客户端的名字显示与界面尚待实机验收。未部署。
+
+### 11 月 28 日　宠物背包喂食
+
+- NativeInventoryStore 与 ServerHost 的 CMD44 支持从宠物背包使用饲料 24。复用已有消耗品使用场所、冷却、扣量与存档逻辑。参考 CInventory::use_item、CCreatureMgr::UseItem/UseFeed、CCreature::SetItemId/UseFeed 及 CStomach::IncrementValue。普通成长宠物每次增加 30 点饱食度，上限 100；道具成长型不接受此饲料。零饱食度时发 NOTI107 复苏，NOTI103 更新实例的饱食度，再发原版使用应答。
+- Program 和 NativeCreatureNameSelfTest 新增单独入口 --selftest-creature-feed。隔离商城将每组饲料数改为 2，原生请求购买、零饱食度宠物进食至 30、重放后背包余 1 及重登 NOTI105 的 30 点均通过。标识 27417463723f4055a0181b0383cc3b2f。日志 _tmp/creature-feed-build.log、_tmp/creature-feed-wire.log。尚未部署；时间流逝的饥饿、成长与进化另有原生业务入口。
+
+### 11 月 28 日　普通副本主动丢弃与跨角色拾取
+
+- ServerHost、NativePlayerDrop、PlayerDropRequest、NativePartyPickup、NativeGroundItemRegistry、MonsterDropPackets 和 NativeDungeonCatalog 接入 CMD47、NOTI40 及 CMD43。单人房间串行处理，组队持共享房间锁。先生成可发布的地面记录，提交角色库后分配预留 UID。队员拾取玩家物品时跳过掷骰，保留装备实例号、附魔、强化与封装字段。普通副本按当次 PVF 的 [blood dungeon] 值限制丢弃。依据 DisPatcher_DropItem、CParty::drop_item/get_item、PacketBuf::put_packet 和 EXE 0x5A1350、0x572460。原端的安全策略依赖所在大区，当前测试覆盖本地希罗克普通频道。源库存的统计计数与特殊装备的可变随机属性尾部尚未实现。
+- Program、NativeRecruitmentSelfTest。Release 构建 0 警告、0 错误。--selftest-player-drop 隔离双人进洛兰，发起者丢出三份材料、另一人拾取。写库失败后同帧可重试，成功后重放不能重复扣除，地面 UID 只能领取一次。1000 金币拒绝，1001 金币由两人分得 500 和 501。锁定装备被拒，解锁后另一职业拾取并读回同一双带附魔的强化鞋。标识 58550ddc34004236afdc450bf7fed502，日志 _tmp/player-drop-build.log、_tmp/player-drop-wire.log。单人线路已接入，尚无该线路独立实机验收。未部署，正式存档未改动。
+
+### 11 月 28 日　公会升级及公会成长配置
+
+- NativeGuildGrowth、NativePvfResources、LocalStore、ServerHost、Program、NativeGuildCommunitySelfTest。CMD73 的目标 EXE 应答注册于 0x57EDE1，reader 0x5692C0 处理资格、资金、经验不足及成功升一级。85A Dispatcher_CallGuildLevelUp、CUser::CheckGuildLevelUp 与 GuildParameterScript::getLevelupPrice 按下一等级及现有成员数倒序选取价格行，再以一万为单位换算。Windows 公会服务的 CGuild::GuildLevelUp 另增加一个公会技能点。角色库中按公会保存累计经验及技能点，会长请求时共同提交扣款、升级和加点。成员名单按现有有效角色计算。
+- --selftest-guild-growth 从原包开服。在两账号隔离公会验证普通会员、资金不足及经验不足分别被拒；在线替换隔离 PVF 后，下一级经验由 4894 调至 4893，费用由 350000 调至 310000。写库故障使整个升级撤回，同一帧重试成功，只扣一次，保留经验并加一点。Release 零警告零错误，日志 _tmp/guild-growth-build.log、_tmp/guild-growth-wire.log，标识 492880bc6c084dc8a54186b96af46e4a。尚未部署。
+- 此次经验由隔离夹具预置。成员获取公会经验、经验书、设置副会长、成员端公会完整信息广播尚待接入。85A 的 CUser::increase_status 区分会长专用的 690000220（etc/guild.etc 的 [guild exp book]）与从物品 [guild power war point] 取值的普通书；Guild 进程对经验类别另设累计上限，70 移植版的静态上限不足以确定 85A 规则。公会仓库 247/248/249/261/262/265 已在目标 EXE 的应答注册表 sub_57EA40 中找到相应 reader，该表的显式条目中没有 227/228/229/231，其他注册和实际请求入口仍须核实。
+
+### 11 月 28 日　装备随机词条实例与品级调整
+
+- WorldItem、NativeEquipmentOptions、WorldPackets、InventoryPackets、NativeTradePackets、NativePrivateStore 和 PlayerDropRequest 保存并下发三个原词条、随机种子与一个覆盖词条。原版 RandomOption::put_packet_random_option 对非空条目写三个字节，并按是否存在覆盖条目决定后面的长度。IDA 核对 EXE 的共用读取器 0x9B5320 和 NOTI40 调用者 0x5A1350。旧存档缺省按空词条处理。普通副本再次进房保留主动丢弃的封装与带属性装备，NOTI29 只传其原生定长预览字段，CMD43 拾取保留服务器端完整实例。
+- ServerHost、NativeOptionReset、NativePvfResources、NativeRandomOptionCatalog、Program 与 NativeOptionResetSelfTest 接入 CMD453。参考 DispatcherResetRandomOption、CRandomOptionItemHandle::reset_option 及 RandomOption::set_first_value/set_second_value。当前 PVF 的七份原生词条规则文件提供重置等级权重和不可调品级的词条。两个独立 MT 流分别选取区间及品级。选中覆盖条目时同时更新对应原条目和覆盖条目。材料扣除与属性更新同事务，角色职业不限。没有词条的旧装备仍按原端返回错误。
+- --selftest-option-reset 在隔离存档给原包魔法封印左轮 2200103 预置两条原词条及一个覆盖词条，将本次隔离 PVF 的稀有度 2 区间统一改为 [77,78)。不可调整的第 41 号词条被拒。实际 CMD453 后收到新数值 77、覆盖关系和种子，重放只消耗一个品级调整箱。读库、全量背包、交易预览均保留这些值。标识 4593380d19484c1d8921ac165dc4f482；Release 零警告零错误，日志 _tmp/option-reset-build.log 和 _tmp/option-reset-wire.log。随机词条首次生成、解封、变换、拍卖搜索及城镇界面尚待完成或实测。正式服务端未部署，正式存档未动。
+
+### 11 月 28 日　玩家之间邮寄永久时装
+
+- NativeMailStore、NativeMailPackets、WorldPackets、ServerHost、Program、NativeAvatarSelfTest。单寄和批寄共用 SendMailPackage，允许从时装页寄出当前 PVF 可邮寄的永久时装。CMailBoxHelper 先检查包装、绑定、时装实例编号及期限，再由 DB_AvatarChangeOwner 转移所有权。模拟端将编号归属、附件、邮费及发件背包改动放在同一事务。收件端核对归属、占用一个独立时装格，同时提交领取标志。NOTI97 依 CMail::MakePacket 及目标 EXE 0x5AEDA0 使用剩余期限，物品尾部之后发送 30 字节徽章孔及 4 字节扩展值。到期限制按原端，玩家邮寄不接受限时时装。
+- --selftest-avatar-mail 通过。隔离 PVF 把商城商品 4800010 对应时装改为可交易、无期限，实际购买，再跨账号邮寄并重放。发件方扣一次 1000 邮费，收件方可从邮件列表读取徽章孔与扩展数据，领取后原时装编号、能力及期限一致，再领拒绝。Release 0 警告、0 错误。日志 _tmp/avatar-mail-build.log、_tmp/avatar-mail-wire.log，标识 91b7b7452a4d41208fc398843acca676。该专项没有验证混合批寄、满时装栏或两份实机界面。未部署。
+
+### 11 月 28 日　决斗场手动建房、加房与开战
+
+- ServerHost、NativeManualPvpRooms、NativeMatchingQueue、NativePvpRoomPackets、NativePvpArenaMaps、Program、NativeManualPvpSelfTest。对照 DisPatcher_MakePVP/EnterPVP、MakePVPRoom、EnterPVPRoom、PvP_Room::create_room/join_room/check_joinable/make_room_info/start_pvp 和 GameWorld::goto_pvp；既有 EXE 应答表的 CMD50 reader 为 0x5681C0，CMD51 为 0x568350。普通决斗频道通过 CMD50 建房，频道广播带标题、地图和密码标志的房间信息。CMD51 核对房间及密码后，在空位分配队伍，交换选手资料与连接信息，返回八个准备状态。CMD53 沿用已有准备、开战和战斗状态。手动房使用实际席位阵营并保留指定地图。
+- --selftest-manual-pvp 用两职业隔离账号进普通决斗频道。带密码的命名房可建立，错密码拒绝，正确密码进第二席，对手未准备时开战被拒，双方准备后收到选定的地图 1。Release 构建 0 警告、0 错误。标识 0b40f6c5bf2f49c9a22b6cc0da2aaceb，日志 _tmp/manual-pvp-build.log 和 _tmp/manual-pvp-wire.log。未部署。快速加入、主动离房、修改席位/地图、特殊频道和观察者房间仍有缺口，本专项未覆盖战后结算与第三名旁观者大厅刷新。
+- 另外复查行动点 CMD621/622。85A 参考源码中的 ClearActionAndSendtoUser、GetTodayRewardAndSendPostal 和 SendActionListState 引用重载均为空。对 VM 当前 IDA 名字索引未找到前两个同名符号。没有依据为打开商城时上报的普通行动添加积分或奖励。
+
+### 11 月 28 日　普通礼盒从背包开启
+
+- NativeBooster、ServerHost、Program、NativeBoosterSelfTest。CMD160 普通礼盒从当前物品脚本的 [booster info] 读取各组抽数、累计权重和发放数量；核对 Dispatcher_UseBoosterItem、CStackableItem::getBoosterItem、SpecialItemHandler::respond_special_item_booster 及目标 EXE 0x578FC0。按角色职业、转职、等级、场景、交易与物品冷却检查后，复用商城赠品实际入包、满包邮寄和复活币入账处理。礼盒与奖励共同提交，未支持的特殊奖池在抽取之前拒绝。受限商品记录、持续效果、带选项时装/宠物与选择型礼盒另有原生入口。
+- --selftest-booster 用原包 1260 开出 5 份 3313，在同一登录会话替换 PVF 后再开获得 7 份；两次同帧重放后重读角色，礼盒从 3 个降至 1 个，材料净增 12。Release 构建 0 警告、0 错误。日志 _tmp/booster-build.log 和 _tmp/booster-wire.log，标识 188ade816c0146a68376172d20807eaf。实机开箱界面和满包邮寄未在本专项验证。尚未部署。
+
+### 11 月 28 日　索西雅城镇付费恢复虚弱
+
+- NativeTownEconomyRules、TutorialProgress、ServerHost、Program、NativeShusiaSelfTest 接通 CMD9。85A 的 DisPatcher_RecoverStamina 与 CUser::serviceOfShusia 使用当前等级（高于表长时取末行）、剩余体力和 [stamina recovery cost] 计算，价格为基准价乘缺失体力再除 90。费用扣除及恢复到 100 同次提交。目标 EXE 应答注册 0x562180。原始 PVF 有 99 行，最初五级为免费；与已测试的按时间自然恢复是不同入口。
+- --selftest-shusia 把隔离 PVF 的一级基准价改为 333，预置体力 55、余额 100。资金不足拒绝，补足后扣 166，实收余额 134；已满再请求返回 18，同帧重放不再扣款。Release 0 警告、0 错误，标识 76b60272234449e0a7ea44b18e3595c0，日志 _tmp/shusia-build.log 与 _tmp/shusia-wire.log。未部署。本专项使用本地希罗克普通角色，统计与外部安全服务不在其中。
+
+### 11 月 28 日　公会公开申请及审批
+
+- NativeGuildApplications、NativeGuildInvitations、LocalStore、ServerHost、Program、NativeGuildCommunitySelfTest 接通 CMD344–349、362 与 NOTI305。查询公会名、提交附言、重读当前申请、查看申请名单、本人取消、会长拒绝或批准共同使用实际成员与申请记录。同角色仅保留一条待审申请，每会最多五十份。批准时持同一事务写入成员关系及角色公会资料，再清理申请；通过邀请或自行建会的角色也清除旧申请。在线申请人可接收资料刷新，离线申请人重登时使用实际成员关系。
+- 对照 DB_CheckJoinGuild、DB_RequestJoinGuild、DB_GuildJoinList、guild_join_inter_receivers、Dispatcher_ApproveJoinGuild 及 Windows DBMW 的 GuildJoin/审批事务。隔离 --selftest-guild-applications 覆盖公会名查询、重复申请被拒、普通申请人无法访问会长名单、取消、拒绝、重新申请和离线批准。重登后成员不能再次申请。标识 8bcc71e53bea4ca49a5f292b98c9c0cc，日志 _tmp/guild-applications-build.log 和 _tmp/guild-applications-wire.log。Release 构建 0 警告、0 错误，未部署。副会长职级与在线批准时的客户端界面尚待覆盖。
+
+### 11 月 28 日　活动开放时间与守护者祭坛周末通知
+
+- NativeDailySchedules、NativePvfResources、ServerHost、Program 和 NativeDailyScheduleSelfTest。原生 data_manager_init 将 Etc/Chn_ServerCheckSchedule.etc 交给 importDailyScheduleEtcScript；CDailyScheduleManager 按日期、星期、起止时刻和可选重复活动判定，Timer_DailySchedule 每分钟检查。服务端使用与希罗克其余业务相同的 UTC+8，在选角同步当前开放条目，并在周期检查时通知开始和结束。进入副本时也从当前发布的 PVF 读取服务器活动时间。NOTI554 的目标 reader 为 0x5A89A0。当前原包有类型 4、编号 10 的四段周末时段。选角同步的状态 2 按原生定向发送路径写入剩余时间 0。
+- --selftest-daily-schedule 以隔离时钟验证周六 13:59 选角收到开放通知、14:00 收到关闭；同一连接替换 PVF，把午间结束改为 19:59:59 后，14:01 收到开启与剩余 21539 秒。标识 62a2ce9f32ac411fbcb047fc3d4a7117，日志 _tmp/daily-schedule-build.log、_tmp/daily-schedule-wire.log。Release 零警告零错误，未部署。此批仅建立时间表和通知。祭坛 CMD641 入场、角色骑乘档、选关与战斗仍需接入。原数据 checkAndCreateDefaultRidable 从 AdvanceAltarConfig.etc 的 daily refill ticket 及 AdvanceAltarShop.etc 解锁物品初始化六个单位槽、六个技能槽。
+
+### 11 月 28 日　守护者祭坛的选关顺序与关卡资源
+
+- NativeAltarStages、NativePvfResources、Program 和 NativeAltarStageSelfTest 读取 stagemap/stagemap.lst 及其 STM，再按当前 dungeon.lst 解析地下城脚本。顺序沿用 StageMapList::loadList 的区域、地区与该地区内序号生成整数键，生存关排在该区域最后一个地区之后。十二个普通关卡的三种难度独立读取地图号、地图基准等级和奖励。生存关保留原始 99 个地图条目（含重复），区间奖励依据 [round]、[list] 和 normal/event 类型解析。
+- --selftest-altar-stages 检查当前原包完整 13 关的后继关系、三难度和生存奖励；隔离 PVF 对调第一地区的两个关卡并替换原首关简单地图，新归档首关改为 3512，3511 的简单地图从 25081 改为 25082。旧归档仍保留 25081。标识 63e2f071b65b4dcea97a9068675e06d1，日志 _tmp/altar-stages-build.log 和 _tmp/altar-stages-wire.log。Release 零警告零错误，未部署。下一步为原版 CMD641 选择界面和首次骑乘档，其后是 CMD16 进入关卡、地图时间轴与奖励结算。CMD641 对应目标 EXE 0x559DA0。
+
+### 11 月 28 日　守护者祭坛首次入场及骑乘存档
+
+- NativeAltarRidable、NativePvfResources、WorldState、ServerHost、NativeWorldSessions、NativeDisjointStore 按 Dispatcher_StartGame、StageControl::gotoStage、CharacAdvanceAltarManager::checkAndCreateDefaultRidable 和 putRidableInfoToPacket 接入 CMD641。按当前日程、角色等级、队伍、交易、个人商店、分解机、派遣与频道状态检查入场。读取独立商店脚本的字段顺序、解锁关卡、最低等级和价格，初始化三类已解锁项目、六个单位槽及六个技能槽。数据库保存角色自己的初始骑乘档，同日重登保留现有次数，跨游戏日首入采用本代免费票数。CMD132 从祭坛选关返回城镇。首入成功后正式战斗目前仍待 CMD16/NOTI583 入图。
+- Program、NativeAltarEntrySelfTest。--selftest-altar-entry 用隔离周六时钟及女鬼剑角色验证关闭时段、低等级、50 级入场、再次入场拒绝、首关 3511、三类商店与十二槽、CMD132 回城；将隔离 PVF 的票数从 5 改成 7 后，同日重登仍为 5，次日恢复为 7。Release 0 警告、0 错误，标识 b2bef9d582b0470d812bb42a9ddc8217。日志 _tmp/altar-entry-build.log 与 _tmp/altar-entry-wire.log。未部署或实机验收。
+
+### 11 月 28 日　守护者祭坛选关、首房地图与装载完成
+
+- NativeAltarRun、NativeAltarRidable、ServerHost、Program 与 NativeAltarEntrySelfTest 接入祭坛状态下的 CMD16 模式 4。核对 Manager::selectStage、StageControl::selectStage/sendStageInfo/sendMapInfo、ProcStage::startStage/addCreatedMapMonster、getTowerInfo、Manager::finishLoad 与 Back2Village。首关根据当前难度读取地图号、基准等级、地图怪物和各阶段持续时间，守卫根据角色已拥有的塔等级取本代商店 index；选中后持有该资源版本。发 NOTI582、583，CMD37 完成时发 NOTI30，CMD132 可从房内直接返回城镇。
+- --selftest-altar-room 验证未解锁的 3512 被拒、首关 3511 的简单地图 25081、两段总计 145000 毫秒及第二段开始于 125000 毫秒、非空守卫记录，重复装载仅响应一次，回城不扣票。标识 fdb298e7c58640b8afa3196acad64b1e，日志 _tmp/altar-room-build.log、_tmp/altar-room-wire.log。Release 零警告零错误。尚未部署。当前已到首次装载；持续刷怪、战斗状态、击杀、通关发奖及后续解锁仍待接入。
+
+### 11 月 28 日　守护者祭坛按波刷怪、暂停与击杀
+
+- NativeAltarSummons、NativeAltarRun、NativePvfResources 和 ServerHost 读取 AdvanceAltarSummonData.etc 的怪物、召唤属性与动作定义，并关联地图各波 [action assign]。按存活数量筛选动作、保留默认动作、按怪物计重复次数，定时发 NOTI584。CMD647 恢复后开始计时，暂停停止推进。CMD39 只确认已经生成且未死亡的 UID。对照 StageTimeLineParameter::importActionDefine/checkAndSetActionDefine、ProcStage::procTimeLine/makeCurrentPhaseSummonObject/pause、ProcSummonObjectMs::dieMob 与 Dispatcher_Pause。
+- --selftest-altar-waves 使用原包首关配置验证先过 9 秒，再暂停 20 秒，恢复后 1 秒出现实际首只怪 64599；其 UID 承接守卫编号。重复击杀只有一次死亡通知。Release 0 警告、0 错误；日志 _tmp/altar-waves-build.log 和 _tmp/altar-waves-wire.log，标识 95c2b209c3424e9bace0ea8b9c82e5e3。未部署或实机验收。剩余主线是守住/失守中心后的结算、奖励邮件、后继关解锁与生存关。
+
+### 11 月 28 日　守护者祭坛普通关结算与后继关卡
+
+- NativeAltarSettlement、NativeAltarRidable、NativeAltarRun、NativePvfResources、ServerHost、Program 和 NativeAltarEntrySelfTest。依 map 的 [center index] 检查实际守卫模板和存活状态，待规定阶段全部出怪且场上敌人清空才结算。按 clearStageAndReward、setNextStage、setUnlockBuyItem 及 sendMailRewardItem 将扣一张票、增加星数、保存最高通关进度、开放后继与商店项目、登记成就和发奖励邮件并入角色事务。普通道具与事件 119 奖励按关卡所绑定 PVF 读取，NOTI588 返回星数、奖励和解锁项目，随后 NOTI587 显示结束选项。中心失守另走失败结果。首次通关后可以重进祭坛选择第二关。
+- --selftest-altar-clear 真正走完 3511 简单的两波十二只敌人。最后一次死亡触发隔离写库故障，没有扣票、增加星数或写信；同一帧重试获得三颗星、扣一张票、一封四件 2749211 的奖励邮件，重复死亡不再结算。回城实际领取邮件后进入 3512。Release 0 警告、0 错误。标识 318e973e999f4fe7aa6f218c6ae1043e，日志 _tmp/altar-clear-build.log 和 _tmp/altar-clear-wire.log。未部署。生存模式、成就主动领奖、法力槽、友军召唤、角色死亡和实机操作仍待补齐。
+
+### 11 月 28 日　祭坛能量升级与友军召唤
+
+- NativeAltarShop、NativeAltarRun、NativeItemCatalog、ServerHost、Program、NativeAltarEntrySelfTest。绑定本场 PVF 的四档 [gage up rate]、[gage upgrade cost percent] 与召唤道具 [advance altar need gage]。每秒按实际等级增加能量；按已装备单位槽及已购等级把商店条目映射到召唤道具。CMD644 升级扣费，CMD645 核对槽位、道具及客户端所见能量等级。对照 CharacData::upGage/upgreadGage/summonSlotUnit、CharacAdvanceAltarManager::getSlotItem 与原生两个分派的响应结构。
+- --selftest-altar-gauge 验证起始能量不足、积攒五秒召唤 2749171、再积攒八秒升级、重复帧未重复扣费、升级后每秒 1100 与消耗 5000。Release 0 警告、0 错误，标识 2907ee28da7b4d6f947548de28b1e965，日志 _tmp/altar-gauge-build.log 与 _tmp/altar-gauge-wire.log。未部署，友军在真实客户端的动画和作战仍待实测。
+
+### 11 月 28 日　双人委托附魔、材料归属与双方确认
+
+- NativeEnchantmentMission、NativeCommissionEnchant、NativeRecipe、NativeItemCatalog、NativeWorldSessions、NativeTownTrade 和 ServerHost 接入 CMD10/11 的 5–8 类委托、CMD170 的装备/卡片/费用、CMD169 报价和 CMD168 确认。参考 CExpertJobMgr::OnRequestPeer/OnResponsePeer、CEnchanter::_PutItemForEnchant/_TryEnchantOther/_DoEnchant、FindMonsterCard 与客户端应答表 0x564400/0x5642A0/0x5644C0。材料从图纸基础输入取，制作宝珠的额外 [bead item] 项另归合成。接受时在双方共同事务内重新核对原装备、卡片、配方资格、报酬及背包，并按报价绑定的资源代际结算。离区、退角或任一方主动取消清理委托。CMD169 动作 0 也已接个人附魔；同号的成长装备分支有独立请求含义，尚待实现。
+- Program、NativeCommissionEnchantSelfTest 与 --selftest-commission-enchant。隔离两账号由客人提供武器、3600 卡和 20 金币，附魔师使用图纸 2600222 及三种其他材料。验证取消、把隔离 PVF 对应成功率改为 100、收费方和付款方的共同提交、写库故障可用同一确认帧重试、重放不再扣款，最终武器附魔为 3600 并增加专业经验。标识 b3794aebdc6a48cea3ed5fb1efd27942，日志 _tmp/commission-enchant-build.log 和 _tmp/commission-enchant-wire.log。Release 0 警告、0 错误，未部署。装备带来的专业成功率、耗材和经验修正需要核对共同的副职业入口；个人附魔、由附魔师供卡的委托及实机界面尚未专项验证。
+
+### 11 月 28 日　副职业装备的耗材、成功率与额外经验
+
+- NativeExpertEquipment、NativeItemCatalog、NativeCommissionEnchant 与 NativeRecipe 按原生普通穿戴槽 11–22 累加当前 PVF 的 [prof material variation]、[prof compound rate]、[prof additional gain exp]。按 [expertjob only] 的第一条匹配资格筛选。专业合成先逐项取整调整单次材料，再按制作次数相乘；委托附魔与个人附魔共用相同成本、成功率与经验抽取。依据 CInventory::GetExpertJobCompoundMaterialVariation/GetExpertJobCompoundRateVariation/GetExpertJobAddtionalExp、CUser::CalculateExpertJobMaterials、CExpertJob::IsSuccess 和 cuser_compound_item_runtime。
+- --selftest-expert-modifiers 在隔离 PVF 给已穿防具加 -50% 耗材、+30 成功率、100% 额外 19 经验；同一委托的基础成功率 70，客户端读出 100。图纸基础 5/10/10 三种材料实际只交 3/5/5，附魔后专业经验 24–26。Release 零警告零错误，标识 d8936eb2c9644e09bbf9960c6a8f46fd，日志 _tmp/expert-modifiers-build.log 和 _tmp/expert-modifiers-wire.log。未部署。产量变更和自用分解机大成功属性有不同原生所有者。
+
+### 11 月 28 日　成长装备击杀经验、满阶转换与共用请求
+
+- NativeGrowthEquipmentRules、NativeItemCatalog、NativePvfResources、WorldState、TutorialProgress、NativePartyDungeon、ServerHost、WorldPackets、NativeCargoTransport。读取 etc/equipment_grow.etc 的成长分组、各阶段上限、普通怪和难度修正、疲劳阈值及比例，物品自身 [equipment grow]、[emancipate]/[input]/[output] 决定类型、阶段和转换条件。普通副本击杀按实际穿戴的装备实例写入进度；单人和组队奖励事务共用，抑制奖励的死亡报告跳过成长。切换阶段保留 GUID 和附魔、同槽替换模板，扣材料及清零成长进度同次写库。CMD169 依客户端所指物品原型、动作和槽位数量分派至成长界面或附魔。货物传送仅在原生资格及独立 GUID 成立时随转移清零成长。直接扫描当前原包，238 个 equipment.lst 条目带有该成长标签。
+- NativeGrowthEquipmentSelfTest、Program。隔离将首阶段上限改为 9，装备 101000042 通过实际击杀奖励函数分别累计至 5、9，经 CMD19 卸下。打开成长界面后缺少材料被拒，补充 10000224 再发同一帧成功，转换为 101000043，保留原 GUID 和附魔，重放不重复扣料。Release 零警告零错误，标识 f2464ef4c7ae4948aebe5b364ed8a7b8，日志 _tmp/growth-equipment-build.log、_tmp/growth-equipment-wire.log。未部署。击杀经验公式沿用 85A 参考模拟实现；该源码自身明确没有证据解释 [level correction] 六列的官方插值，当前读取六项但未用于计算等级差。实际客户端、组队刷新和成长装备传送未在本专项验收。
+
+### 11 月 28 日　普通队伍特殊掉落选择与超时分配
+
+- NativePartyRouting、NativePartyPickup、NativePartyDungeon、NativeItemCatalog、ServerHost。稀有度 4 或当前 PVF 标有 [routing priority] 的队伍掉落，从 CMD43 拾取打开 NOTI281，通过 CMD297 选择参与或放弃，NOTI282 确认结果。依 CSpecialItemRoutingManager 和 CParty::GetRoutingDiceMemberList，优先候选按 PVF 职业/转职、可用职业、其余参与人依次选取。35 秒后未答复视为放弃，全员放弃保留物品。组队移动取消正在显示的选择。领取成功以后通知赢家背包，删除唯一的地面记录。目标 EXE 注册表中 NOTI281/282 对应 0x591F60/0x581DA0。
+- NativeRecruitmentSelfTest、Program 与 --selftest-party-routing 用双账号洛兰按隔离 PVF 新增的特殊分配标志验证全员放弃后能再拾起、一人选择领取另一人超时、最后只有实际赢家入库并且地面 UID 已消费。标识 7c91b8604ba54a6aa6026e194c937ddd，日志 _tmp/party-routing-build.log、_tmp/party-routing-wire.log。Release 零警告零错误，未部署。多个候选者的职业优先和投骰并列、换房取消的界面尚待独立覆盖。
+- 竞速活动分支另有基线差异。当前原包 Event/RacingDungeon/RacingDungeon.info 中人数 3、等级 10–85、疲劳 4、奖励 10000374，缺少 [enter condition]；3055 未列在 dungeon.lst，存在未索引的 dungeon/event/race/dnfrider.dgn。参考 racing_dungeon.cpp 明确要求另一套奖励、疲劳、邀请材料和 20 条入场配置。沿当前安装不具备直接开通完整比赛的静态依据，已记录以避免重复查找。
+
+### 11 月 28 日　公会退出、移除与最后一位成员解散
+
+- NativeGuildDeparture、NativeGuild、NativeGuildApplications、NativeGuildInvitations、LocalStore、ServerHost、NativeGuildCommunitySelfTest 和 Program 接入 CMD153。根据 Dispatcher_RequestGuildSecede、Inter_ReplyGuildSecede、Inter_MonitorNoticeGuildSecede、Windows DBMW::GuildSecede/GuildJoin 和 isDayTimeOver，空名字表示本人退出，具名请求从本会成员中查找。会长仍有成员时不能自行离开。主动离开和移除在事务内同步角色公会信息、成员关系及退出时间；原版特定的公会经验书 1200 从持有物中清除。会长为最后成员时保留本地公会历史快照、解散公会并清理待审申请，后续新会不会复用旧编号。三天重入限制沿用本地大区时间。
+- --selftest-guild-departure 验证普通成员越权、会长带成员退出、具名移除会长均拒绝；移除普通成员后通知已在线的对方，三天内重加被拒，超过三天可重新加入。成员再自行退出，末位会长退出后核验角色及公会归档。标识 10819af744684481a78791d7f61b6bfb，日志 _tmp/guild-departure-build.log 与 _tmp/guild-departure-wire.log。Release 0 警告、0 错误，未部署。副会长职级还需单独处理。
+
+### 11 月 28 日　副会长权限、成员职级与会长交接
+
+- NativeGuildRoles、LocalStore、NativeGuild、NativeGuildApplications、NativeGuildGrowth、NativeGuildDeparture、NativeGuildRoster、NativeGuildInvitations 和 ServerHost 共用持久化职级，旧公会沿用已有会长，既有普通成员默认为 0。CMD126 设置成员职级并限制副会长人数，CMD155 仅会长可向本会副会长交接；交接事务更新会长并将原会长设为 3。申请审批、邀请、升级、移除成员与名单查询同步使用实际职权。依据 Dispatcher_SetSubGuildMaster/GuildMasterDelegate、Inter_MonitorSetSubGuildMasterReply、Windows Guild 的 OnSetGuildMemberGrade 与 DBMW 的 GuildMasterDelegate。目标 EXE 应答注册为 0x56A360/0x563080。
+- NativeGuildCommunitySelfTest 与 Program 的 --selftest-guild-roles 核对普通成员无法接任、非会长无法转让、委任副会长后可访问审批名单、成功交接、原会长权限撤销、新会长可重新委任原会长。持久化视图读回新会长 1、重新委任的旧会长 2。标识 62bdfa9cce3243e5b0e89e4913eaa7ba，日志 _tmp/guild-roles-build.log 和 _tmp/guild-roles-wire.log，Release 0 警告、0 错误。未部署，五人上限、离线改职级及实机通知尚未专项验证。
+
+### 11 月 28 日　遗产罐抽取、金币与物品奖励
+
+- NativeLotteryPot、NativeItemCatalog、NativePvfResources、NativeWorldSessions、ServerHost、Program 与 NativeLotteryPotSelfTest。CMD27 由背包槽定位，按 [legacy]、[stackable legacy]、[upgradable legacy] 的 [int data] 读取缺省奖和累计权重，MT 包含 100000 的边界。原端以源物品编号低字节查开罐费用；金币分支先验余额上限，物品分支在入库后扣取费用。普通装备可按 [upgrade with legacy] 赋予强化。原生出处 CUser::lottery_item、CStackableItem::get_lotto_item、createLotteryInfo 与 CreateStackableLotteryInfo。
+- --selftest-lottery-pot 用原包 7106 的隔离奖池测试开出 4 件 3055，同一登录会话换版 PVF 后开出 135 金币，两次重放只消耗两个罐子。Release 0 警告、0 错误，标识 6ce5bc0a9ed54f93ae2c83065bccd886，日志 _tmp/lottery-pot-build.log、_tmp/lottery-pot-wire.log。未部署。可穿时装、宠物个体及首次随机词条装备的专用创建仍未接入该开罐入口。
+- 练习模式调查。85A 的 SelectDungeon 接收两个独立字段。dungeon_mode=1 是用于地下城类型的字段，练习状态实际取自 request_flag。虽然内部有免疲劳、停止怪物经验/任务和 NOTI254 的练习分支，同一参考端在入口对 request_flag=1 先执行退队、断开连接并返回；未发现当前安装正常开放该入口的证据。没有将普通模式或深渊模式误接为练习。下一批优先推进已存在发送入口与资源的功能。
+
+### 11 月 28 日　限量兑换宝箱 CMD335
+
+- NativeLimitCube、ServerHost、Program、NativeLimitCubeSelfTest 接入城镇兑换。按当前物品脚本的 [upgrade limit cube info] 读取可选主材、指定辅材及结果权重。原端 Dispatcher_UseLimitCube 指定主材槽和宝箱槽，CStackableItem::get_limit_cube_item 使用包含端点的累计概率比较。装备结果复制主材的封装状态、重封次数、附魔和 add_info，强化值按新实例处理。现有原包直接声明此类型的堆叠物共 46 项。原端此入口没有每日次数计数器。
+- Release 构建 0 警告、0 错误。--selftest-limit-cube 修改隔离 PVF 中 7942 的辅材数量与权重，检验锁定拒绝、辅材不足、写库失败回滚、同帧重试、结果继承和重复请求只扣一份。标识 8dd8e2f0c1684f0488fa30abe1050671，日志 _tmp/limit-cube-build.log、_tmp/limit-cube-wire.log。未部署，正式存档未动。专项覆盖装备变换，其他结果类型和实机界面尚待覆盖。
+
+### 11 月 28 日　账号契约、晶体选择与拍卖准入
+
+- NativeCeraCatalog、NativePremiumContract、NativeCeraStore、NativeAuctionStore、LobbyPackets、ServerHost。商城从当前 premiumlist_new.etc 关联显式物品及类型默认，读取期限、限制标志、目标物品、大区作用域和固定截止时间。31000→193 是拍卖行契约（类型 29），30045→10000390 是晶体契约（92）。结账按商品数量和有效时长在钱包与回执的同一事务写入权益。NOTI66 通知剩余秒数，重新选角由 CMD4 装入当前有效权益。参考 CUserPremium::LoadPremiumInfo、respond_special_item_premium、PremiumStartTime/EndTime、Inter_LoadEtc::SendResult。
+- 金币拍卖登记根据有效的类型 29 将上限从 10 调整为 30，同时执行原生对商城物品的准入规则。依据 Inter_AuctionResultAskRegistedItemNum。晶体契约 CMD529 按账号权益校验并分角色保存选择，重选从 NOTI598 载入。依据 Dispatcher_UpdateContractOfCubeInfo、cuser_load_etc_postload_packets 和 Inter_GetPremiumSelectedCubeInfo。
+- Program、NativeCeraSelfTest 的 --selftest-premium-contract 通过。隔离将 15 天改为 2 天，原到期时间、续期、同一回执重放、过期重购、跨职业角色选择和其他账号拒绝均已核对。构建 0 警告 0 错误，标识 c45f39953f1a442cb09f60e8d242739b，日志 _tmp/premium-contract-build.log 和 _tmp/premium-contract-test.log。尚未部署或实机验收。拍卖登记边界、佣金快照、晶体在战斗中消耗及其他会员类型和赠礼仍需处理。本次未改正式存档。
+
+### 11 月 28 日　宠物任务进化
+
+- NativeCreatureCatalog、NativeQuestStore、QuestPackets、ServerHost。165 个已索引宠物脚本里，120 个含 evolution quest 标签，12 条原包任务配置 creature evolution 奖励。按宠物装备原型建立种类到道具的映射，角色与宠物职业无关；任务按当前装备的宠物等级和单线或多线进化目标校验。材料、宠物装备实例和任务提交同事务保存，并发 NOTI106、装备槽更新和 CMD34 奖励类型 10。CMD477 依原生条件刷新可接任务列表。依据 CCreatureScriptMgr::RegisterCreatureIdAndItemId、CCreatureMgr::Evolute、CCreature::EvoluteMulty、Dispatcher_VerifyCreatureQuest、CUser::quest_reward。
+- NativeCreatureNameSelfTest 与 Program 的 --selftest-creature-evolution 使用隔离存档预置已接任务 9569。宠物 2750001 变为 2750002，名字、实例号、经验、饱食度保留。扣料与任务完成记录读回通过，重交拒绝，等级不足及错误目标拒绝。树宠种类 152 的四条 PVF 分支逐一验证。标识 0de0b93bbed14a7abe660a78685287f5，日志 _tmp/creature-evolution-build.log、_tmp/creature-evolution-test.log，Release 0 警告、0 错误。专项覆盖提交，尚未验证通过 NPC 接取及实机表现。宠物自然经验、活动特殊进化、道具进化仍有独立入口。对当前原包全部已索引宠物脚本扫描，item evolution 段为零。未部署，正式存档未动。
+
+### 11 月 28 日　装扮合成 CMD99
+
+- NativeAvatarCompoundCatalog、NativeAvatarCompound、NativeAvatar、NativePvfResources、ServerHost。按 etc/compoundavatar.etc 实际指向的 12 份职业表读取材料、部位、品级、候选结果、权重和成功率修正。输入装扮核对双方所属职业、部位、品级、合成标志、锁定、时限和交易限制，结果按实际 [avatar select ability] 的稀疏键检查。两个实例、耗材和新装扮同事务提交，继承两件剩余时间之和，按结果原型建立徽章孔。依据 Dispatcher_Compound_Avatar、CCompoundAvatar::_MakeCompoundInfo/_CheckCondition/_ProcCompoundCore/_SendResult、importCompoundAvatarTable、CEquipItem::getAvatarSocket。
+- NativeAvatarSelfTest 和 Program 的 --selftest-avatar-compound 用隔离 PVF 将结果首个能力键改成 197，以加密 CMD99 测试过期的旧键被拒、事务中断回滚、原帧重试后扣两件装扮和一个材料，检查结果能力、徽章孔以及数据库。标识 7ffd02fe5a0a4da3871f4606f3fa94b9，日志 _tmp/avatar-compound-build.log、_tmp/avatar-compound-test.log。12 职业表均读取了普通材料配置，本次实际结账为鬼剑士普通指定结果。高级随机结果和远古合成的各分支未单独验收。未部署。
+- 势力入退的对照。etc/power.etc 有入会、再入、战场与胜负配置，但 85A 的 CMD177、178 在 power_membership_dispatchers.cpp 的实际 dispatch_sig 直接返回 LineFunc，未执行入退。EXE 注册应答 0x564510 / 0x564610。不能仅凭存在 PVF 和应答认定正常开放，后续优先有真实业务入口的模块。
+
+### 11 月 28 日　聊天物品链接 CMD422
+
+- NativeWorldChat、ServerHost、NativeRecruitmentSelfTest、Program。接入至多三条 104 字节链接的聊天消息，队伍和城镇使用 NOTI370，私聊和本地公会使用 NOTI371。复用当前 PVF 的城镇发言限制、表情改写及既有词语过滤、队伍、公会和屏蔽关系。参考 Dispatcher_ItemHyperLinkMessage、GameWorld::send_chat_msg_hyper_link；当前 EXE 的 CMD422 应答 reader 为 0x564170。
+- --selftest-item-links 双账号通过加密连接测试队伍、私聊转发全部三条记录及受限聊天类型拒绝。标识 80aabfa0c8864819a83035415de59c42，日志 _tmp/item-links-build.log 和 _tmp/item-links-test.log。Release 0 警告、0 错误。未部署或实机验收。特殊扩音器、师徒链接、跨大区 Monitor 投递尚待单独接入。
+
+### 11 月 28 日　原生活动日历与疲劳签到
+
+- NativeInGameEvents、NativeFatigueRules、NativeAttendance、LocalStore、TutorialProgress、ServerHost。按 event/ingameeventlist.evt 的活动编号、记录号、脚本、起止日和启用状态读取签到。类型 86 还要有本大区的有效重复活动记录；原包日期为 20140123 至 20140212。普通换房扣疲劳与账号当日进度一同写库，活动日使用频道疲劳重置时间。CMD426 核对城镇状态、活动、当日位与阈值，按开始日偏移取每日奖励。签到位与奖励邮件或库存写入共用事务。参考 importInGameEventInfoList、CAttendance::is_eventing/send_attend_reward_item、Dispatcher_FatigueAttendance、process_add_fatigue_count、CUser::set_server_fatigue_count。
+- Program、NativeDailyScheduleSelfTest 的 --selftest-attendance 使用 2014 年测试时钟、原生首日奖励和独立账号库，将隔离 PVF 的疲劳要求改为 2。未打开重复活动被拒，第一间后疲劳不足，第二间达到条件。强制签到位写库失败无残留邮件，重试收到 690001110 并置当月 23 日位。当天重领、次日疲劳和超期校验均符合预期。标识 36bac5413d044b98b2c1f121db9c2c74，日志 _tmp/attendance-build.log 和 _tmp/attendance-test.log。Release 0 警告、0 错误，未部署。尚缺活动面板初始化、满勤奖励与直发库存的独立联调，正式配置没有开启历史活动。
+
+- 活动面板补充。NativeAttendance、NativeInGameEvents、ServerHost 在选角及在线跨活动日时发 NOTI374，重选用 NOTI375 恢复配置内的通用历史。原生 Inter_LoadEtc 对接 CEventScriptMng，彩虹蛇记录 15 和凯丽仓库记录 16 各有专用入口。目标 EXE 的 0x5A8700 读日期和活动类型，经 0xB763C0 查活动实例并调用实例数据 reader；0x5A87B0 按记录号查历史 reader。原端两套编号用途不同，本批签到初始化发 86，历史发 PVF 定义的 1。--selftest-attendance-panel 经加密选角、CMD426、断开和重登，验证 20 疲劳、实际领奖成功、恢复签到位及排除两类专用记录。标识 163367ed3dd149ccb735ac6ae960be7b，日志 _tmp/attendance-panel-build.log、_tmp/attendance-panel-test.log，Release 0 警告、0 错误。当前 NOTI374 的具体活动数据仅接入疲劳签到。
+
+### 11 月 28 日　综合决斗频道好友
+
+- NativePvpBuddies、NativePvpBuddySessions、NativeWorldSessions、ChannelCatalog、NativePvpChannelRules、LocalStore、ServerHost。接通 CMD285–288，综合决斗频道内按大区和角色名申请，收到对方接受后同事务建立双向关系。离开当前选角释放待处理申请。NOTI268 发邀请，NOTI269/270 更新上线和离线，NOTI271 返回包括离线成员的 41 字节行，删除时解除双方关系。依据 85A 的 Dispatcher_RequestAddPvPBuddy/ResponseAddPvPBuddy/RemovePvPBuddy、Inter_PvPBuddyConnList/NoticePvPBuddyInOut 及 Windows 移植的 Community PacketProc、User、PvPBuddyInfo。原生频道条件 0x1E700 与强化外观修正复用同一判断。仅接入本地希罗克大区。
+- --selftest-pvp-buddies 通过两个不同职业的加密客户端测试未申请直接接受被拒、申请及双端成功通知、重复申请、下线列表、重登、双向删除。标识 7333d8f61f8842dfb27a4416d469a831，日志 _tmp/pvp-buddies-build.log、_tmp/pvp-buddies-test.log。Release 0 警告、0 错误，未部署。32 个好友的满额分支和真实客户端窗口尚未专项验证。
+
+### 11 月 28 日　装备解放券与品质采样
+
+- NativeChronicleUpgrade、NativeGrowthEquipmentRules、NativePvfResources、ServerHost。CMD270 使用票据脚本的 [emancipate ticket] 和可用成长分组、目标装备 [emancipate] 的输入输出、etc/equipmentgradesample.etc 的五组品质采样。复用已有成长进阶的材料表解析。按原生低级/高级票据模式生成新实例，高级券保留规定范围的强化、增幅与附魔；同槽替换、票据和材料扣除一同提交。原端禁止从快捷栏解放目标装备，未鉴定或耐久不足按对应错误处理。依据 Dispatcher_UpgradeChronicle、ProcUpgradeChronicle、CInventory::CheckEquipmentItemCondition 与 CSlotBoundChecker 的类型 0 范围 3–8；目标 EXE CMD270 应答 reader 0x563540。
+- NativeGrowthEquipmentSelfTest、Program 的 --selftest-chronicle-ticket 变更隔离 PVF 的高级成长票适用阶段，测试锁定拒绝、同一帧解除锁定后成功、票据和材料各扣一次、新实例与继承属性、重放。标识 c899e50036154580a120fa796e6aeb52，日志 _tmp/chronicle-ticket-build.log、_tmp/chronicle-ticket-test.log，Release 0 警告、0 错误。低级票重置属性及五种品质分布未逐项验收。未部署。
+
+### 11 月 28 日　素喃武斗大会赛程与奖励表
+
+- NativeTournamentRun、NativeTournamentRules、NativeDungeonCatalog、NativeTournamentSelfTest 和 Program。按 DGN 迷宫格和 MAP 归属查对应赛场，按地图 [tournament enemies] 的人数、敌人种类、权重及显示名读满十五组。分出与玩家首轮相对的最低权重组，保存 16/8/4/2 席的四轮赛程和玩家每轮对手。按各自的 DGN 读取经验、轮次疲劳、两组奖励卡及金币倍率。原端依据 CBattle_Field::ConsistTournament/MakeRoundInfo、MakePacket(386/387)、CParty::MakeTournamentReward、CTournamentDungeonReward。IDA MCP 核对当前 EXE 0x5897E0 和 0x58CDA0 的字段宽度与循环。
+- --selftest-tournament-bracket 用黄龙、青龙、黑龙全部三个副本验证 4 轮席位、敌人实例与首领角色，以及每种 DGN 的胜利奖励组。将隔离黄龙地图首行对手权重改大 50，赛程发送的数据同步反映变更。首次发现本地化名称 reader 返回后尚未越过末 token，已纠正并验证。标识 c6817d93dcb54e62bbd05273a5f23a61，Release 0 警告、0 错误。日志 _tmp/tournament-bracket-build.log 和 _tmp/tournament-bracket-test.log。此检查点仅验证赛程和奖表；继续接 CMD16 入场、逐轮击杀、结算及翻牌和重选恢复。正式服务和存档未动。
+
+### 11 月 28 日　武斗大会入场、四轮击杀与翻牌结算
+
+- NativeTournamentStore、ServerHost、NativeTournamentRun/Rules、WorldState、TutorialProgress。CMD16 走独立武斗大会入场，校验地区、等级、难度和门票，入场扣票及疲劳同事务保存。CMD37 后仅接受当前轮的实际敌人 UID。前三轮依本场 DGN 扣取轮次疲劳，第四轮发 NOTI388，参与经验与奖励卡内容写入角色结算凭据。CMD455/456 选择后结算，超时或重选可使用凭据绑定的归档。依据 CBattle_Field::kill_monster、CParty::MakeTournamentReward/TournamentDungeonClear、Dispatcher_TournamentRewardSelectState/Select 及相应计时器。
+- --selftest-tournament-wire 由隔离 75 级女鬼剑通过普通城镇门口与 CMD15/16 入黄龙，四个 CMD39 由隔离客户端发送，无 GM 或自动换房。入场消耗 4726 一张，第一到第三轮各扣 2 疲劳，总计 7。第四轮结算经验落库，两组各选一张后核对金币及堆叠物品的实际增量。测试首次用空的加载帧导致超时，改为原生双 DWORD 后通过。标识 428a88721a6c4ea48a77089e7819a727，日志 _tmp/tournament-wire-build.log、_tmp/tournament-wire-test.log。Release 0 警告、0 错误。已覆盖正常单人通关；落败、超时及跨版本重选恢复没有单列实机验收，NPC 战斗难度系数的 16873 个值仍需对照其实际使用方。未部署。
+
+### 11 月 28 日　魔法封印装备首次词条、解封和遗产罐
+
+- NativeRandomOptionGive、NativeItemFactory、NativeItemCatalog、NativeLotteryPot、NativeUnsealOptions、NativeExpertJobCatalog、NativePvfResources 和 ServerHost。按当前七份随机词条设置读入词条类型、数量、分组、同组无放回选择、两项属性值和种子。依据 CRandomOptionItemHandle::give_option、各个独立 MT 流、Dispatcher_UnsealRandomOption 和 CUser::lottery_item。普通装备原型创建单独生成实例；带词条的开罐结果在入库前生成，已存在的未解封实例按自身稀有度、等级、词条等级查金币费用或鉴定卷轴等级。费用、道具消耗与属性写入在同一事务内。
+- Program、NativeOptionResetSelfTest 的 --selftest-option-give 使用隔离 PVF 将左轮 2200103 的解封费改为 37，验证余额 36 被拒、充值后同一帧成功、重放拒绝重复解封；用加密 CMD27 从遗产罐再次取得该左轮并读库确认两个实例均有独立生成的词条。标识 2497e0387c2e4a59b52c6b2310a4cf43，日志 _tmp/option-give-build.log 与 _tmp/option-give-test.log，Release 0 警告、0 错误。怪物首次掉落的封印装备、属性变换和拍卖搜索仍有各自入口，卷轴分支尚未独立测试。未部署。
+
+### 11 月 28 日　光环队伍传送
+
+- NativeAvatar、NativePartyTeleport、NativePartyTravel、NativePartyRecruitment、WorldState 和 ServerHost。按装备栏 9 的光环 [aura ability]/[party teleport] 读取冷却秒数。CMD432 核验队长、频道、队员状态及目的地区资格，CMD433 按成员确认、同意或取消。全员通过后同事务移动并保存队长冷却，分别向成员连接发布城镇到达、状态、特效与冷却通知。参考 GameWorld::check_move_area、Dispatcher_PartyTeleport/Confirm、CPartyTelePort::process_teleport、GetAuraAvatarOption。当前 PVF 的光环条目中至少 44 个含组队传送标签。
+- --selftest-party-teleport 以不同职业双账号经加密连接验证普通队员发起失败、队长佩戴 42700 发起、拒绝不消耗冷却、再次同意后二人到达同一区域和坐标，只有队长冷却落库，重复发起返回剩余秒数。标识 916342c013e942db8cee1734176c76e7，日志 _tmp/party-teleport-build.log 和 _tmp/party-teleport-test.log。Release 0 警告、0 错误。实机特效、传送中途离队及更多城镇未逐项验收。未部署。
+
+### 11 月 28 日　凯丽仓库定期奖励
+
+- NativeKiriCargo、NativePvfResources、LocalStore、ServerHost。CMD542 以激活的 etc/kiricargo.evt 的价格扣金币，按期限写入账号 event_ingame_history 的 16 号记录，并保存已承诺奖励的 PVF 版本。CMD543 到期后由该账号当前角色领取，入库和清状态在同一事务完成。选角及交易后 NOTI602 发剩余秒数；尚未购买为 0xFFFFFFFF，到期可领为 0。读取缺少版本记录的旧购买时沿用当前有效 PVF。依据 85A 的 Dispatcher_KiriCargoPurchase/GetBonus、KiriCargo::SendInfo 和 Inter_LoadEtc。
+- --selftest-kiri-cargo 用两个职业验证首角购买、重购拒绝、另一角色提前领取拒绝，以及会话换版后按原版发 3055、二次领取拒绝。下一笔的价格由 30 改 41，期限由 1 天改 2 天，余额和通知读回符合新配置。标识 9984072fff8f42d2a1b5a1ec4d9d1ddd，日志 _tmp/kiri-cargo-build.log、_tmp/kiri-cargo-test.log。Release 0 警告、0 错误，未部署。宠物、时装等特殊背包奖励及界面尚未送验，原包奖励为 10000890。
+
+- 城镇攻防新增静态证据。当前 etc/villageattacked.etc 定义赫顿玛尔三个区域、西海岸两个区域，每处 50 和 2 两个参数；五个区域的 MAP 均包含 [attacked monster info] 七列，对手、生成点、权重、地下城编号及额外参数由各地图提供。25 个攻防地下城在 dungeon.lst 内。85A VM 的 df_monitor_r 函数 0x80A80F0 设置周二和周六 21:30–22:30，0x80A8656 计算下次窗口，0x80A88C6 注册倒数、开始与结束；只发现 OnEndVillageAttacked 对 OnSchedule 的直接调用。VM 的 OnVillageAttackedGMCommand 0x808C90C 只查找角色，OnGameMonitorGMVillageAttacked 0x808E168 只切日程参数。尚未确认初次触发的实际调用，暂未自动开活动。CMD272 DungeonNPCBuffInfo 的服务器 dispatch_sig 空返，也未增设无依据的增益。
+
+### 11 月 28 日　普通击杀的魔法封印掉落与幸运消耗
+
+- NativeTutorialMonsterDropGenerator、NativeItemFactory、NativeLuckRules、TutorialRun、TutorialProgress、NativePartyDungeon、ServerHost、WorldState、MonsterDropPackets 和 NativeInventoryStore。怪物及物件的随机装备池采用随机词条选择器返回的实际物品；按 85A create_item(type 1) 依次处理原型、增幅、耐久、品质及无增幅时的强化。首次怪物掉落保留未解封状态。封装位和 GUID 带入背包。普通击杀的稀有装备按当次成员幸运点择最高者，按 PVF 等级差扣减后供本次后续抽取使用，最终扣减随击杀奖励一同提交。依据 CItemGenRateTable::chooseItem、CMonsterDrop::_generateRandomItem、CItemList::create_item、CLuckPoint::_GetMaxLuckPointUserIndex/UseLuckPoint 和 AppendMonsterDrop。
+- --selftest-sealed-drop 在隔离 PVF 修改普通怪的装备概率与稀有度阈值，实际抽出 2201102，检查 NOTI38 行、可拾取地面 UID、入库存档和未解封状态。队伍例中幸运较高成员从 90000 到 54000，另一成员仍为 20000。标识 e5bdf46076ad4d058599bb2203908e30，日志 _tmp/sealed-drop-build.log 和 _tmp/sealed-drop-test.log。Release 0 警告、0 错误。专项通过真实生成器和库存入口，未以完整双客户端跑图；特殊指定掉落及宠物、时装生成还有独立路径。未部署。
+
+### 11 月 28 日　城镇自动售货机
+
+- NativeVendingMachines、NativePvfResources、ServerHost。CMD215 按 etc/vendingmachine.lst 识别机器，再按所选 .vm 的 [group num]、[material]、[output] 和 [bonus output] 处理。普通奖及重复活动 35 的额外奖按累计权重抽取，核对背包余量与支付槽，发奖和扣款同一事务。应答带剩余支付物、两项奖励以及已入库物品行，指定结果在五秒后广播。依据 Dispatcher_UseVendingMachine、importVendingMachineScript、TimerVendingMachineItemNotify 和 IDA MCP 实读目标 EXE 0x57E350。原包有 3 台机器。
+- --selftest-vending 改隔离首台机器奖池为 7 个 3055，检查错误材料、强制写库失败回滚、原帧重试、返回背包行和重放后总共只消费一份材料。标识 eeb47d58393a4259b9198b3540960e1f，日志 _tmp/vending-build.log、_tmp/vending-test.log。Release 0 警告、0 错误。全局效果和专用商城权益尚未作为机台奖品发放，宠物/装扮及额外奖没有单独联调。未部署。
+- 另核实日服角色直升券 CMD656 要求两件特定物品 2675816、2675817；当前 85A stackable.lst 都未收录。event/jumpingcharacter.evt 是另一条活动建角规则，不将其中 15 级套到直升券分派。
+
+### 11 月 28 日　决斗场快速加入、主动退房与大厅席位
+
+- NativeManualPvpRooms、NativeMatchingQueue、NativeWorldSessions、NativePvpRoomPackets、LocalStore、ServerHost、NativeManualPvpSelfTest、Program。CMD98 在普通决斗频道按房号查可加入的公开房，跳过已经踢出自己的房主，无合适房间时按原端建图号 1 的公开组队房。CMD52 接入队员主动退出、房主踢人及开关空位。释放席位、房主移交、末人离开的房态同步给大厅，普通匹配房仍使用既有选座逻辑。依据 Dispatcher_QuickJoinRoom、FindQuickJoinablePvPRoom、IsQuickJoinablePVPRoom、OnSetPVPSeatState、is_closeable_seat_state、make_state_info。
+- --selftest-quick-pvp 使用三个隔离连接。两位不同职业角色先后快速加入，第三人停在大厅；验证关闭的席位被跳过、非房主移除他人被拒、房主踢人后快速加入不会回到原房、重新开放席位及末人离房发布空房状态。标识 182f04638f5047148e680999d323a693，日志 _tmp/quick-pvp-build.log 与 _tmp/quick-pvp-test.log。Release 0 警告、0 错误。蓝色大富翁房间、特殊决斗频道与观看席仍有独立处理。未部署，正式客户端和存档未动。
+
+- 普通房间设置。NativeManualPvpRooms、NativePvpArenaMaps、NativeMatchingQueue、NativePvpRoomPackets、ServerHost、NativeManualPvpSelfTest、Program 接入 CMD54 和 CMD59，按当前地图属性处理普通/死亡竞赛模式转换。房主调整队伍后 NOTI43 发所有占用席位；换图、移交房主和战斗开始使用同一地图编号。参考 set_pvp_mode、CheckPvPMapMode、DisPatcher_SetPVPMapIndex、DisPatcher_SetPVPTeam、make_seat_info。当前原包的轮换表没有开启死亡竞赛的地图，隔离时只修改一个地图属性以覆盖转换。--selftest-pvp-room-settings 验证非房主改模式被拒、个人/团队布局、换图、房主主动离开后的权限移交以及新进队员收到的开战地图。标识 e32e8c13d46d464bb5149119d7d2b1ca，Release 0 警告 0 错误；日志 _tmp/pvp-room-settings-build.log 和 _tmp/pvp-room-settings-test.log。高级模式战斗积分和观察者规则仍待补齐。
+
+### 11 月 28 日　频道全局效果的预约、生效与到期
+
+- NativeChannelEffects、NativeWorldSessions、NativeVendingMachines、NativeSoloClearPlan、NativePartyDungeon、ServerHost。自动售货机的 [global effect] 奖品读取实际物品 [int data] 三元组，按一万分比和秒数设置效果。材料写库成功后才预约，延迟 5 秒开始，NOTI181 带当前效果、来源角色和绝对截止时间，到期广播删除。原版为本频道游戏进程的内存状态，本地按服务器组和频道隔离。已有或待激活效果时按原端上限重抽机台普通奖。单人及队伍普通通关按结算时该频道有效的类型 2 提供经验加成。依据 CreateGlobalEffectInfo、Dispatcher_UseVendingMachine::_putItemIntoUser、CGlobalEffectManager、CParty 的原生奖励参数。
+- --selftest-global-effects 以三名角色、两个频道验证 7451 的隔离效果值 12500、期限 3 秒，同频道收到激活及到期通知，另一频道没有串包；等待期内重抽失败没有消耗第二份材料。标识 7dac1d50d5134a5791e37217cff28090，日志 _tmp/global-effects-build.log、_tmp/global-effects-test.log。Release 0 警告、0 错误，未部署。原包全局效果物品 4 件，本轮尚未单独核验结算经验数值、类型 1/4 掉落及类型 3 强化。
+
+- 全局效果业务读取补充。NativeChannelEffects、NativeLootLuck 所在的单人及组队击杀调用、NativeMonsterDropThresholds 和 NativeTownEconomyStore 读取结算时的生效值。类型 1、4 按原端次序修正怪物标准掉落率，考虑重复活动 7 的基础倍率；类型 3 在称号修正前作用于强化失败阈值。队伍结算对所有成员读取同一次类型 2 数值。依据 ApplyGlobalDropEffect、CMonsterDrop::setDropRatio、CDataManager::SetItemDropRate、CItemUpgrade::_DoProcUpgrade。--selftest-effect-bonuses 以实际洛兰通关数据生成经验计划，原包 7451 使此次应得经验从 323 变 863；类型 1 与 4 同时生效的测试将掉落率从 100 改为 300，同倍率不叠加。类型 3 的隔离强化阈值由 10000 变为 3750，在该边界完成实际装备强化。标识 fd055d99158d41989c13578e914c01df，日志 _tmp/effect-bonuses-build.log 与 _tmp/effect-bonuses-test.log，Release 0 警告、0 错误。通关专项检查了待发经验计划，未以实机角色复打副本。
+
+### 11 月 28 日　黑暗武士组合技能栏
+
+- NativeComboSkills、NativeSkillStore、WorldState、ServerHost 和 Program。按职业 9 的当前 PVF 初始技能表取前六个组合栏。CMD506 保存选定树的六栏内容，并清除会递归调用组合栏的技能。重选由 NOTI445 分别发两棵树，CMD508 将指定树的扩展槽技能返回技能列表。依据 ComboSkill::setComboSkill、SkillSlot::verifyComboSkillTree、pullComboSkillExtensionQuickSlot、CUser::sendComboSkillList。目标 EXE 经 IDA MCP 核对 NOTI445 的 0x58E300 和 CMD508 的 0x556FD0。
+- --selftest-combo-skills 通过加密请求验证空栏、双树独立保存、递归项移除、非法树拒绝及重登恢复。从实际已学技能中选取一项，经正常拖动移至槽 198 后重置，核对入库位置和原等级。初次用人工放入的技能被一级角色重登校验移除，已改用原版初始技能。标识 59f4c157dfc64b3f8b59a181cad44312，日志 _tmp/combo-skills-build.log 与 _tmp/combo-skills-test.log。Release 0 警告、0 错误。未部署或实机验收。
+
+### 11 月 28 日　守护者祭坛星星商店与金币重置
+
+- NativeAltarUpgrades、NativeAltarRidable、ServerHost、NativeAltarEntrySelfTest、Program。CMD642 按当前骑乘档中已开放的升级项与 PVF 逐级价格扣星。CMD649 按已重置次数从 [star reset fee gold] 取费用，超过表内次数时取最大键对应价格；清理已购等级、恢复默认槽及通关解锁项、退星、加重置次数和扣金币在同一事务保存。更新骑乘通知和重新入场均包含真实重置次数。依据 Dispatcher_BuyItem、CharacAdvanceAltarManager::buyItem/resetStar、getMaxStarResetGoldFee 和 putRidableInfoToPacket。
+- --selftest-altar-upgrades 测试已解锁项从 1 级连购至 3 级共扣 3 星，将隔离 PVF 首次重置费设为 73，核对刚好足够时成功、重置后星数及初始配置、再次没钱时拒绝。标识 a53c0e8df9fa4f728e6976c8991df652，日志 _tmp/altar-upgrades-build.log 与 _tmp/altar-upgrades-test.log。Release 0 警告、0 错误，未部署。
+
+- 祭坛技能与召唤槽。NativeAltarSlots、ServerHost、NativeAltarEntrySelfTest、Program 接通 CMD643/646，按同类槽、已购买项目、PVF 可装备标记、锁定状态和旧物品号校验。设置、清空及交换写回角色骑乘档，应答保留请求的关联编号。--selftest-altar-slots 验证双槽交换、旧快照拒绝、重复安装、清空及重新装入。标识 b5f6e4890dd6417ab77390e9f3062da6，日志 _tmp/altar-slots-build.log 与 _tmp/altar-slots-test.log，Release 0 警告、0 错误。正式角色未修改。
+
+### 11 月 28 日　守护者祭坛成就领取
+
+- NativeAltarSettlement、ServerHost、NativeAltarEntrySelfTest、Program 接入 CMD648。目标 EXE 的 0x7B7297 发出 20 字节结构，成就编号在末尾四字节，响应由 0x5580D0 消费。Windows 移植的 dispatch_sig_7.inc 补全 85A 还原源码漏掉的 req+16 到 res+8 赋值。依据 sendAchievementReward 和 sendMailRewardItem，从当前 PVF 的奖励、邮寄标题和正文生成附件。普通奖励与事件 119 奖励分别成信。发件和领取位共用一个写事务。
+- 隔离专项 --selftest-altar-reward 使用两个成就，覆盖未达成、写信失败回滚、失败后重试、重复领取、事件关闭和开启、应答含完整奖品表。把首个普通奖数量改为 17，核实实际邮件数量。Release 0 警告、0 错误。标识 a6bcf84144b044378dd3c7b58ea0745d，日志 _tmp/altar-reward-build.log 与 _tmp/altar-reward-test.log。本批在工作树，未部署，正式存档未动。
+
+### 11 月 28 日　城镇抓取机
+
+- NativeCraneGame、NativeCraneRound、NativePvfResources、ServerHost、NativeVendingSelfTest 和 Program 接通 CMD483/484。客户端 0x7013E3、0x7014D5 提交材料槽，0x737B70 提交奖品序号和物品 ID。参考 Dispatcher_UseCraneStart、Dispatcher_CranePickUp、CraneMinigameManager 与 process_action_send_mail。每次付费绑定当时的 PVF，按 etc/craneminigameitem.etc 的材料数量、奖品表、成功率、发放方式处理。重选及断开释放付费会话。
+- 隔离专项 --selftest-crane 将每次费用改为 2、首项改成 6 个 3055。覆盖未启动、错误奖品与消费尝试、正常获奖入包及重复请求。标识 3ef62f4c111f4ba08a76765c90391f7c，日志 _tmp/crane-build.log 和 _tmp/crane-test.log。Release 0 警告、0 错误。背包已满的邮件分支和付费后换版尚未单独验证，特殊时装及宠物奖励的创建仍有独立路径。未部署。
+
+### 11 月 28 日　角色副本次数表与黑龙大会入场
+
+- NativeDungeonEntryCounts、NativeDungeonCatalog、NativePvfResources、WorldState、WorldPackets、NativeTournamentStore、ServerHost、NativeTournamentSelfTest、Program。角色详情按当前 etc/dungeonetc/dungeonincountinfo.etc 的行序下发副本、上限和余量。黑龙大会（122）的次数、门票和疲劳同事务扣取，额度耗尽按原端回 245 及成员座位。使用角色已消费次数计算余量，新请求可读取更新的 PVF 上限。已支持的正常入场模式为 0。依据 BuildActorInOutStateRows、DB_LoadDimension、Inter_LoadDimensionInout、DimensionInoutUpdate、CParty 的入场与开场检查。
+- --selftest-entry-counts 将隔离黑龙上限从 9 改为 1，从实际 EnterTournament 验证首次扣除及第二次被拒；从数据库重读角色详情逐行核对 12 条数据，检查角色日切恢复。标识 951c8d7a53e04222b0c62a15a2d319e5，日志 _tmp/entry-counts-build.log 与 _tmp/entry-counts-test.log。Release 0 警告、0 错误，未部署。异界、黄金商队和其他受限玩法仍各有独立的入场与扣次入口。
+- 黄金商队的目标 EXE 在 0x64425C、0x64479A、0x5F5D0A 发出装货、开始和领奖请求。当前 PVF 的 GoldenCommerce.info 有六件货物、三个护送本，第三条 [dungeon each condition] 由闭合标签收尾。三个 DGN 的 [map move monster] 与 [rank type] 提供真实车怪，[boss map] 提供终点。golden_commerce.cpp 的移植校验把费用、限时和档数写死，不能将这些校验移到主线。下一项从跨房实体注册、载入和同步接入。
+
+- 护送车实体与跨房载入。NativeEscortCart、NativeDungeonSceneLoader、NativeDungeonCatalog、NativeTutorial、TutorialRun、NativePartyDungeon、ServerHost 从 DGN 的 [map move monster] 取第 0 组有效投影，在本局预留独立 UID。单人和队伍共用载入包生成顺序，NOTI476 在 NOTI30 前发送。--selftest-escort-rooms 覆盖原包三个护送本，各在两个实际房间检查同一个车 UID、阵营、位置和包序；隔离改第一个副本的 X 为 344。标识 1a0ff9d4109b4a31b7a882cc8663f50c，日志 _tmp/escort-rooms-build.log 与 _tmp/escort-rooms-test.log。专项从副本定义进入场景装配，尚未开放正常选图入场。装货、起运、扣次、移动车辆及回报结算为后续工作。
+
+### 11 月 28 日　克隆称号与同频道外观
+
+- NativeTitleBook、WorldState、WorldPackets、NativeWorldSessions、ServerHost、NativeTitleBookSelfTest、Program 接入 CMD562。IDA MCP 实读目标 EXE 的 0x128B360/0x128BF15 与成功 reader 0x128BC70。参考 SetForCurrentCharacter、GetForInventory 和 Inter_CloneTitle。零清除外观，非零要求角色真实持有当前 PVF 确认为称号的物品，检查背包、已装备称号与称号簿。本人详情、同频道广播和支援兵资料按各角色自己的库存输出。
+- --selftest-clone-title 有两个隔离账号。核对称号簿中的称号可选，另一账号不能借用，本人及同频道角色收到的完整外观内有同一称号 ID。重登后可清除，失去持有条件后详情隐藏该外观。标识 45d6c64b39b849bd87590c6822314bd3，日志 _tmp/clone-title-build.log 和 _tmp/clone-title-test.log。Release 0 警告、0 错误。未部署。
+- 续做顺序沿用用户本次纠偏，先看已验证清单与尚无功能入口的系统。已有专项结果仅在共享代码变动可能引入具体回归时重跑。黄金商队的跨房装配与入场次数已验证，装货事务、发车同步及终点奖励尚未接通。
+
+### 11 月 28 日　黄金商队装货、移动和结算
+
+- NativeGoldenCommerce、NativeEscortRun、NativeSoloDungeon、NativePartyDungeon、TutorialRun、TutorialProgress、NativeSoloClearPlan、WorldState、ServerHost、NativeTournamentSelfTest 与 Program 按生效的 GoldenCommerce.info 读取每条路线可装货物、费用、经验倍率、评级、起运时间和货值。入场扣次数，CMD546 装货以同一事务扣道具与金币，重复选择已选货物恢复界面。CMD547 起运和超时选择使用本局配置。CMD541 由队长控制本局护送车。以有效方向抵达终点、终房完成载入及 CMD548 车况三项汇合后写入奖励邮件、通关经验和领取记录，再下发 NOTI481、34、35。依据 golden_commerce.cpp、monster_move_system.cpp、DB_GoldenCommerce 与目标 EXE 的三个护送请求。
+- 活跃 worldmap.lst 的 101 指向 golden_road.wdm，内有 3101（僵尸活动）。原包另有 golden_load.wdm，含 3054。专项只在隔离 PVF 中将 101 的地图内容换为原包配套护送地图。最初测试找不到护送入口，随后请求难度 0 被 DGN 固定难度 1 拒绝，已纠正测试并保留两项正式规则。没有编辑正式 PVF 或城镇通路。
+- --selftest-escort-cargo 标识 b4562c67fc044bbaa8fb099794af9fb3，验证从城镇选图、变更运费为 71、扣票扣费、重复选货及发车。--selftest-escort-settlement 标识 11eea24beeeb40c0af80cf390ca6a3d6，经实际协议沿迷宫走至终点，每房复用同一货车。提前上报无效，终房加载前的合法 73% 报告被保留，强制写信失败后重试成功，8765 的隔离货值只发一封 6398 金币邮件，核对评分和奖励包。日志 _tmp/escort-cargo-{build,test}.log 和 _tmp/escort-settlement-{build,test}.log，Release 0 警告、0 错误。单连接隔离实测。多成员最终积分、排名和离线恢复仍有扩展空间。未部署。
+
+### 11 月 28 日　城镇徽章合成
+
+- NativeEmblemCompound、NativeBooster、NativePvfResources、ServerHost、NativeAvatarEmblemSelfTest、Program。CMD256 读两组物品编号和槽位，按两件徽章的品级和插槽色掩码，从 etc/serverparameter.etc 的 [emblem compound info] 取得费用和对应的实际礼包。复用普通礼包奖池抽取，结果、余额和库存变更同事务，满包进入系统邮件。参考 Dispatcher_CompoundEmblem、getAvatarEmblemTypeIdxForCompountEmblem、CStackableItem::getBoosterItem；IDA MCP 核对当前 EXE 0x575610 的应答数量及连续两项整数读取。
+- --selftest-emblem-compound 将实际原包配方费用改为 89，调整其礼包奖池为指定徽章 3 件。隔离会话用同一格里的 3 件材料合成，写库故障后原请求可重试，成功只扣 2 件和 89 金币，剩余一件时拒绝再次合成。标识 2298487dc7824134b17b5f2fafddcbc0，日志 _tmp/emblem-compound-build.log、_tmp/emblem-compound-test.log。Release 0 警告、0 错误，未部署。独立的日服合成指令 CMD661 使用其他资源和规则。
+
+### 11 月 28 日　公会每日出勤与经验阶段
+
+- 通过已有 _tmp/extract_vm_selected_files.py，只读抽取 VM /home/neople/guild/df_guild_r 到 _tmp/lorien-20261121/vm-reference/home/neople/guild（2254651 字节，SHA-256 51eae69e23a92df3a429881436d8ee41dad28450094a60b649f08f93f6084069）。IDA 用现有 D:/DNF85A 工作区别名打开同一份文件。0x80974CB、0x8097652 实际引用 0x8131E20 人数表、0x8131E60 的 9×17 公会等级经验表，按原值导出 cfg/guild_attendance.tbl。用户变更该服务端配置文件后，下一次出勤或查询重新读取。原版此表在公会二进制内。游戏 EXE 0x56B550 读取请求类型及七个整数。
+- LocalStore、NativeGuildAttendance、NativeGuildInvitations、ServerHost、NativeGuildCommunitySelfTest、Program、csproj。上线、加入和日切记录角色，达到阶段在同一事务内增加公会经验，向本大区的在线公会成员广播 NOTI308，CMD352 返回当前/下一阶段。五个账号，首档 5 人、公会 1 级增加 3 经验，重登保持一次；下一档为 10 人、4 经验。--selftest-guild-attendance 标识 73d72863f04a452dbf6dcceb18a9d361，日志 _tmp/guild-attendance-build.log、_tmp/guild-attendance-test.log；首次运行意外也运行了公会社区旧专项，已合并 CLI 分发，使此参数仅运行出勤专项。未部署。
+- 城镇攻防资料。etc/villageattacked.etc 有五个区域；区域地图 [attacked monster info] 按七列导入，四列区域表最后两项实际传入 InsertVillageMonster 的上限与再生秒数。VM Monitor 0x80A80F0 给出两组星期及时间，0x80A8656 选择最近活动，0x80A88C6 安排倒计时；当前 VM 仅找到活动结束回调到 OnSchedule，GM 指令 0x808C90C 仅查询用户。完整开服触发源与攻城场景入口仍待核实。
+- 新证据：VM df_guild_r 的 OnIncreaseGuildExp 0x80743E8 使用两档上限，0x81893E4 与 0x81893E8 在镜像中分别为 313498、3478433。与 70 参考端的初始值不同。后续取游戏端的实际发送类型与公会等级阈值后接入 CMD30 经验书事务。
+
+### 11 月 28 日　公会经验书与新公会起始等级
+
+- NativeGuildGrowth、NativeGuild、NativeInventoryStore、NativeGuildCommunitySelfTest、Program。CMD30 的普通公会书读取该 stackable 的 [guild power war point]，会长书按 690000220 从 etc/guild.etc 的 [guild exp book] 取值。下一次升级阈值和经验书总上限都来自 [guild levelup cost]。VM 的 df_guild_r 0x80743E8/0x808D9FE 对来源类型 1 采用第二上限；0x81893A0 的 17 项与原包 PVF 的逐级经验逐一相符，两档上限也与 CGuildServerProxy::SendGuildExpLimit 选择的第 9 与第 17 项相符。保留事务扣书、身份和下一等级资格检查。旧模拟端把经验为零的公会初建为 1 级，允许这些旧档继续积累经验，避免卡死。
+- VM 内 guild_info.frm 只读抽取在 _tmp/lorien-20261121/vm-reference/var/lib/mysql/d_guild，SHA-256 54f388d508b4fbc9d4e2c5236e0a1705a175910e28deccd34dbeb73c181aa9e3。33 个字段的 FRM 列定义给出 lev/guild_exp 的默认记录偏移分别为 322、373，原值均 0。DBMW 建会语句不写这两列，GuildLevelUp 专门在升至 1 级时加状态位。因此新建公会显式以 0 级开始；已有公会保存的等级照常读取。上批出勤专项中 1 级的首档奖励为 3；纠正初建等级后，新公会首次五人出勤发 1 经验。
+- --selftest-guild-books 的普通书与会长书分别改到 57/3000，校验资格、经验实际增加 3057、过升级线后拒绝继续耗书。标识 165de7cd50ab4ecbb4dc16370fa0d132；出勤、搜索申请与升级是起始等级直接影响的三处，专项各过一次（9dcc2487857f4a5698c958cde20334b2、3167d219b12d4964a799d2a3cebcb062、d6a7e802adbd41fd8e3580152ef1ca38）。日志 _tmp/guild-books-{build,test}.log、_tmp/guild-{attendance,applications,growth}-guild-level-test.log。Release 0 警告、0 错误。未部署。
+
+### 11 月 28 日　普通频道主动重置技能
+
+- NativeCharacterSkillGrants、NativeSkillStore、ServerHost、NativeComboSkillSelfTest、Program。CMD489 按选定技能树恢复职业初始、转职、觉醒和专业技能，从当前 PVF 的各等级 SP 表重新计算点数，清除对应黑暗武士组合。发送 CMD489 后同步 NOTI19。来源为 Dispatcher_SkillInit、SkillSlot::InitSkill/clear_all_skills、CSkillChanger::SkillInitialize，目标 EXE 0x90779C 发送重置请求。
+- --selftest-skill-reset 标识 193c14f4c7394bcaae45a4692a32306b，12 个职业、55 级，主副树交替测试，检查未选树、SP/TP 和职业技能；黑暗武士另走普通频道加密请求。日志 _tmp/skill-reset-build.log、_tmp/skill-reset-test.log。原测试的空技能表是无效旧档，已换合法的一项技能。Release 0 警告、0 错误。当前仅普通频道重置通过。公平决斗频道单独存 skill_fair_pvp（get_skill_table_name），不应写入普通 skill。公平频道依赖 etc/pvpskilltree.lst、static basic skill、etc/pvpskillpoint.etc 和 initFairPVPSkillPoint。
+
+- 公平决斗独立技能存档。NativeFairSkillSession/NativeFairSkillStore、NativeFairSkillRules、WorldState、NativeInventoryStore、NativeSkillStore、NativePvfResources、LocalStore、ServerHost 和 NativeComboSkillSelfTest 实现 skill_fair_pvp 对应的独立数据。按实际频道类型选取角色视图，公平技能写入时从同一事务读取普通技能树，防止把公平 SP 和快捷栏覆盖到普通角色。公平初始授予与主动重置分别读取 [skill] 和 [static basic skill]，段位 SP 来自 55 列的点数表及该职业技能原始 SP 成本。工作区活动 PVF 的普通希罗克频道不含环境 14–16，隔离包将 11 频道环境改为 15、段位 11 对应职业 SP 改为 7654。
+- --selftest-fair-skill-reset 标识 db64bcb7514b4012a5943312e9e7e7aa。通过实际选角与 CMD489 确认独立表写入 7654 SP，重登降至 9 段正确返回 12，普通技能数据原样保留。日志 _tmp/fair-skill-reset-build.log、_tmp/fair-skill-reset-test.log，Release 0 警告、0 错误。未部署或启动正式客户端。PvP 自动配点、积分升段时的逐级授予仍有各自入口。
+
+### 11 月 28 日　城镇变身和取消
+
+- TownDisguise、NativePvpChannelRules、NativeWorldSessions、WorldPackets、ServerHost、NativeTitleBookSelfTest、Program。IDA MCP 从目标 EXE 的 0xBC7555 和 0xBC772C 分别确认 CMD211 的短、长格式：两者均含 kind/u16 外形，后者另发一次 u32 的本地物品号。CMD212 的 0xA049BE 发送空请求。原端 CUser::make_basic_info(mode 0) 把变身种类和外形放在专业经验之后。状态归本次选角，更新本人、同频道其他角色和后来进入者读取的外观，取消后同步清除。
+- --selftest-town-disguise 以两个独立连接验证短格式、长格式、重复请求 18、取消及重复取消 3，直接读取双方角色外观字段。首次夹具暴露按 8 字节限制请求无法兼容该命令的加密块，已沿用正常 PacketReader 的尾部规则。标识 cca20da1a33d4055824bdc1faccb62b6，日志 _tmp/town-disguise-build.log、_tmp/town-disguise-test.log。Release 0 警告、0 错误。角色模型和道具效果仍需要对应客户端画面验收，未部署。
+
+### 11 月 28 日　装备租赁的台服与活动入口区分
+
+- 新增目标 EXE 证据，0x50876A 发 CMD491 租赁类型 3，0x861BAA/0x86539A 发类型 2，0x878A5A 发类型 1。用 VM 的 RTTI 定位 Dispatcher_PcRoomRentItem 虚表 0x870B540，其 process 0x84047F0 调用 0x8404610。该 VM 的类型校验确实只接受 1、2，类型 3 回 8；不能把 70 版日常网吧租赁的成功包当成台服武器领取行为。
+- 异界活动类型 2 可独立推进。VM 的 RentalMachineDimension::Rent 0x8086010 检查环境、等级超过 64 和非零转职，0x8085D10 接续 0x8402060 选择分组。正式数据在 event/dimensionactivationevent.evt，含按职业的自选装备及按转职的赠送装备。后续需核对 VM 的选择值来源、绑定物品实例、替换/归还时机。此断点仅静态核实，尚未实现或实机验收。
+
+- 异界活动租赁现已接入 CMD491 类型 2。NativeDimensionRental、NativePvfResources、WorldState、ServerHost、NativeRentalSelfTest、Program 按 event/dimensionactivationevent.evt 的 section、select group、give group 与 grow type 生成自选装备和职业赠装。VM 的 0x8402060 选档，与 85A pc_room::GetSelectionIndex 同序；租借先校验容量，替换只回收同类租借标记的实例，原有装备保留，替换和入库同事务。
+- --selftest-dimension-rental 标识 943169110e004ff0a5abad50eb097504，在隔离库启用事件 94，把第一档选择下限调至 0，将武器强化改为 +7。正常频道协议验证活动关闭拒绝、一次下发一武器五件职业赠装、非法选项不动库存、再次选择替换六件旧租借品。日志 _tmp/dimension-rental-build.log 与 _tmp/dimension-rental-test.log，Release 0 警告、0 错误。正式客户端、PVF、存档均未操作。网吧资格供应、台服类型 3、到期及活动结束回收仍有独立生命周期。
+
+### 11 月 28 日　限量商城的在售目录、跨账号库存与结账
+
+- NativeLimitedShop、LocalStore、NativeCeraStore、NativeCeraPackets、ServerHost、NativeLimitedShopSelfTest、Program。VM DBMW 的 0x808171A 对 limited_shop_manager 按大区、起止时间、启用状态和 28 条上限查询，原始库存来自数据库。物品定义、入包和商城奖励沿用生效 PVF。NOTI225 在选角及目录变更时发送上架/更新/下架。CMD252 校验资格及库存，普通商品复用商城扣费、回执和余额流水，在同一事务更新销量。原版 group 10 的非礼包成功由 CMD64 应答，售罄等前置错误由 CMD252 应答。
+- --selftest-limited-shop 标识 8736ea796e3240e9a4ace2691fc67153，隔离两个账号，商品四件、库存一单，扣 23 点券与 13 金币。故意阻断库存写入，验证钱包回滚及原帧重试；第二账号购买已售罄商品返回 95。日志 _tmp/limited-shop-build.log、_tmp/limited-shop-test.log，Release 0 警告、0 错误。已验证普通商品，限量时装和礼包的选择项与发货仍待接入，未部署。
+
+### 11 月 28 日　蓝色大富翁组房、入场次数和棋盘
+
+- NativeMarbleBoard、NativeMarbleRooms、NativeWorldSessions、NativePvfResources、LocalStore、ServerHost、NativeMarbleSelfTest、Program。CMD98 类型 2 可以从普通城镇加入活动房间。每间房绑定当前 PVF 的座位、年龄段（角色等级）、次数、骰子、棋盘、格子与副本池；按角色记录当日已开局次数。满员开始、多人座位同步、骰子广播、按职业角色的实际等级选择可用格子副本及退出释放。依据 Dispatcher_QuickJoinRoom、BlueMarble::enterBlueMarble/startBlueMarble/userThrowDice，当前 EXE 的 CMD493 发包调用 0x6B1D8A 等。
+- --selftest-marble-room 标识 53d3daf2a39247379d42565c40f3e54d。两名不同职业在普通频道参加，隔离包改为两人、1 级准入、当日一次、骰值固定为 1；验证关闭时错误 8、入场时座位、开始后计数、棋盘和掷骰以及离开后超限拒绝。日志 _tmp/marble-room-build.log、_tmp/marble-room-test.log。Release 0 警告、0 错误。棋盘上的副本实际进图、通关回棋盘和排名/奖励待接。
+
+- 蓝色大富翁的格子副本与终点发奖。当前 EXE 0x6B1DF0 先发 CMD493 动作 2，接着发 CMD15 与带难度的 CMD16。进图检查本房绑定的 PVF 和该成员实际所掷格子的地下城及难度。已接入给奖格、放弃格、进副本、通关确认和回棋盘。末格通关后按胜者及其他席位的实际位置排序，同一事务发放当前 PVF 的排名奖。NativeDungeonMaze 接受起点与首领同格的 1×1 AA 迷宫，仍要求合法坐标与真实起始地图。隔离专项 --selftest-marble-finish 将棋盘缩短为两格，用正常 CMD493/15/16 进入原包 3001 并实际报出首房击杀，确认两角色各得对应奖励，重复提交没有多发，动作 5 返回原棋盘。标识 a39d94e12e5c498ea4b157229bf388e2，日志 _tmp/marble-finish-build.log、_tmp/marble-finish-test.log。未实机验收；44 份活动副本各自的怪物、异常道具与棋盘增益尚未逐图覆盖。
+
+### 11 月 28 日　组队副本成员死亡、代用复活币与全灭回城
+
+- NativePartyDungeon、TutorialRun、ServerHost、NativeRecruitmentSelfTest、Program 接通队伍的 CMD40/41。按队员分别保存生死状态，队友可向目标 UID 使用自己的复活币。复用单人扣币事务和 PVF 难度规则，按入场人数换算队伍成员配额，向双方广播 NOTI32。只有全员阵亡才启动十秒失败计时，复活或胜利撤销失败。依据 CParty::die_user/ReviveUser、usedCoinDungeonCheck、checkLimitUsedCoinCondition 与 dungeon_start 的人数乘数。
+- --selftest-party-revival 标识 c54e6376f8dd46e2a8647b677dfcd1a8。不同账号分别充当付款人和目标，零余额拒绝，数据库故障不复活也不扣费，原帧成功重试后付款人余额由 3 到 2，重复帧不多扣。最后全员死亡后推进隔离时钟，两名角色各自收到回城通知。Release 0 警告、0 错误，日志 _tmp/party-revival-build.log、_tmp/party-revival-test.log。未部署。
+
+### 11 月 28 日　任务 NPC 专用地下城的普通选图流程
+
+- NativeDungeonCatalog、NativeSoloDungeon、NativeQuickPartyRules、NativeQuestDungeonSelfTest、Program。读取 [quest npc dungeon] 设置，允许普通地下城通过已有世界地图及 DGN 校验，快速组队只注册普通难度。VM 0x846EB50 的直接使用者是快速组队，完成载入走 0x8519F30 下发 NOTI30。
+- --selftest-quest-dungeons 标识 f657b6c61cb54aaf8ab5ff398c1b41f9。三名不同职业角色分别从原包世界图进入 501、520、522，完成起始房载入与前进，核对首领房地图 [NPC] 包含本任务目标，经 CMD33/34 将任务 149、4244、4600 实际提交并读回完成位。夹具预置已接任务及其前置条件，未替换地图或任务脚本。日志 _tmp/quest-dungeons-build.log 和 _tmp/quest-dungeons-test.log。Release 0 警告、0 错误。此为隔离协议验收，未操作正式客户端。
+
+### 11 月 28 日　宠物合成
+
+- NativeCreatureCompound、NativeItemCatalog、NativePvfResources、ServerHost、NativeCreatureCompoundSelfTest、Program。目标 EXE 在 0x1209900 顺次写入合成器槽、第一宠物槽及第二宠物槽。CMD226 按当前 etc/compoundcreaturejpn.etc 的普通/稀有奖池、稀有率与蛋数加成抽取结果。两只宠物的实际实例、所属角色、库存、有效期、锁和装备原型 [Uncompoundable] 都参与校验。耗材、删除原实例及创建新蛋在一笔事务中完成。依据 Dispatcher_CompoundCreature、IsLiveCreatureRecord、compound_creature::SelectResult。
+- --selftest-pet-compound 标识 7cf4fa9faff8462e92cefa46f6fd5ba6。隔离调整稀有概率及奖池，用两个已登记宠物 UID 与实际合成器验证写库失败回滚、原帧重试、物品回执、结果回到第一槽、新实例及重放拒绝。日志 _tmp/pet-compound-build.log、_tmp/pet-compound-test.log。Release 0 警告、0 错误。未部署。
+
+### 11 月 28 日　亡者峡谷的塔层、入场费与个人次数显示
+
+- 普通和组队 CMD15 共享 NativeBloodAdmission、NativeDespairTower 与 WorldPackets。按所在世界图是否包含死亡之塔区分，NOTI27 带各队员、每个血之祭坛副本的入场费与自己进入次数、奖池及队长绝望之塔下一层。入场费从 etc/serverparameter.etc 的 [price average]、[admission increase] 和 [lotto cost] 计算；活动 46/45 的实际参数依原优先级覆盖 [jackpot]。参考 CWorldMap::set_world_map、CParty::make_blood_dungeon_info/get_blood_dungeon_admission_fee、GetTowerOfDespairSelectFloor。
+- --selftest-tower-picker 标识 42620839ce724212b9dd3d22f7b8f4fd。使用原生塔入口，把隔离 PVF 的抽奖费改为 4567，45 级角色已进一次，选图显示 17367、次数 1、奖池 9400、下一层 5。日志 _tmp/tower-picker-build.log 与 _tmp/tower-picker-test.log，Release 0 警告、0 错误。血之祭坛、极限祭坛的实际开场、轮次和结算仍待处理。
+
+### 11 月 28 日　普通单人地下城与深渊地图共用的入场判断
+
+- 对生效 PVF 的 dungeon.lst 及 DGN 分组，24 份定义在普通入口仅多出 [hell dungeon]、[hit count]、[seal door appear rate]、[seal door map index]、[seal door pos] 这组标签。85A 的 CBattle_Field::SelectDungeon（0x82FF486）明确单人普通模式不会开启随机深渊，get_candidator_map 只在启用深渊时选择封印门地图。NativeSoloDungeon、TutorialProgress 和 NativeQuickParty 区分单人普通入场和多人匹配，地图和等级继续从本局 PVF 读取。主动深渊入场和多人随机深渊仍待接入。
+- Program 与 NativeOrdinaryHellMapSelfTest 增加 --selftest-normal-hell-maps。从城镇世界图经 CMD15、16、37，以两名不同职业实际载入原包 Underfoot（36，首房 6601）与 IcePalace（44，首房 9100）。标识 43a8b00df94f4e429ce3c94be8717789。Release 构建零警告零错误，日志 _tmp/normal-hell-maps-build.log、_tmp/normal-hell-maps-test.log。此次覆盖选图和首房加载，未做逐图通关或部署。正式客户端及存档未操作。
+- 两座祭坛的续做入口已定位。11006、11007 的 DGN 各有 [blood dungeon] 和 [blood max round]。cparty_dungeon_admission.cpp 的 check_dungeon_start 分别检查费用、等级、次数和限时。cparty_after_dungeon_start_runtime.cpp 的 do_after_dungeon_start 分别更新血之祭坛消费/抽奖点和极限祭坛次数。CBattle_Field::add_blood_monster（0x8304804）从每个地图载入刷怪和阶段数据，Dispatcher_BloodRoundUiPrepareFinish（0x8222270，CMD258）在首次访问房间启动计时，BloodSpawnTimerManager（0x8304DD2）安排轮次，cparty_blood_clear_reward_runtime.cpp 负责结算。这些业务尚未接入，原先的选图自测无需重复。
+
+### 11 月 28 日　公会成员登录和主动刷新资料
+
+- LocalStore、NativeGuildRoster、ServerHost、NativeGuildCommunitySelfTest、Program。选角入城及 CMD336 使用同一公会资料读取，NOTI70 按请求角色身份和同一数据库快照返回会名、会长、等级、人数、经验、技能、资金和公告。公会积分与资金分开，名单也读同一份积分。公会技能购买和阵营变更另有独立业务，本批支持读取对应记录。
+- IDA MCP 目标 EXE reader 0x5ADB10 与 85A Inter_MonitorNoticeGuildInfo 的读取顺序一致，按原始等级加一显示，首次接收后请求 CMD352。VM df_guild_r 的 OnRefreshGuildInfo（0x80886DA）调用 SendGuildInfoToMemberOnly。隔离测试 --selftest-guild-info 核对会长在线刷新、另一名普通成员登录、技能号及身份过滤、资金、公告、会长名称。标识 dd0a25facc084e7ba31e45f00c9a86dd，Release 零警告零错误，日志 _tmp/guild-info-build.log 和 _tmp/guild-info-test.log。未部署。
+- 公会基地另有新证据。目标 EXE 0x9A8E1A、0x9A907A 分别发送 CMD247 和 CMD248，存物带来源空间、格、物品号、数量、目标格，取物带仓库格、物品号、数量和目标空间。VM 公会进程 CGuild::CreateGuildAgit（0x8091C16）扣公会资金和战争点再通知数据库。当前对主程序常用发包函数 0x13C78B0 的直接调用检查没有找到 CMD227/228/229/231 的常量调用，基地建设的对应 UI 或其它调用方式待定位。未开放仓库或预置基地。
+
+- 行动点 CMD621/622 的原版行为现已定案。用 VM df_game_r 的 RTTI 0x86659E0、0x8665A20 找到实际分派。0x8060060 校验选角状态并读取 11 字节，0x80600F0 校验后读取 5 字节；成功分支均直接返回 0，无网络应答、积分或邮件写入。对应 Windows 移植 CUserProc/ClearActionAndSendtoUser.inc、GetTodayRewardAndSendPostal.inc 为原版空函数，吻合 85A 源码。当前 PVF 的 etc/actionpointsystem.etc 只有 UI 和 Properties 引用，另存中国区表。既有商城打开上报无须补发奖励。此项为静态排除，无源码或存档改动。
+
+### 11 月 28 日　战场分房与城镇入场列表
+
+- NativeWarRoomSchedule、NativePvfResources、ServerHost、NativeWarRoomSelfTest、Program。每个 PVF 版本从 etc/wararea.etc 读取时段、各时段房数和等级组地下城，结合 etc/channel_info.etc 的十列频道比例确定高峰房间编号和当前可见状态。选角入城时下发压缩 NOTI87。原包全部频道比例为零。EXE reader 0x583870 逐项读取编号、类型、等级组、组内编号、状态、地下城以及六个席位。对应 WarRoomAlloc、WarRoomCountAdjustByChannelInfo、WarRoom::Prepare、MakeRoomInfo、CGameManager::SendWarRoomList。
+- --selftest-war-rooms 标识 42fa176ed65846c1a513285ba640f8d3。隔离更改希罗克 11 频道等级组 2 的比例为 0.5，将首时段房数调为 2；从登录线路解出三间房，其中一间开放，凌晨零点按前日晚间段开放三间。Release 零警告零错误，日志 _tmp/war-rooms-build.log、_tmp/war-rooms-test.log。未部署。入座、三人开赛和扫尾各有独立入口：war_room_peer_join_runtime.cpp 的 IsJoinable/Join/Start、war_room_seat_state_runtime.cpp 的 HandleSetSeatState。该列表专项不验证战斗。
+- 时装分解 CMD202 的运行版证据已留存：VM 0x83904A0 的资格、时效、物品锁、角色及分解通知，与 85A 的 Dispatcher_DisJointAvatar 对应。0x83902C0 的职业表遍历 12 个职业，部位表访问使用品级乘 10；生效 etc/disjoint.etc 的部位表有 33 个整数。应核对 VM 导入循环和三个品级的实际映射后再接发放，避免把十列与十一列布局混用。
+
+- 战场 CMD90、91 已接入 NativeWarRooms、NativeWarRoomSchedule、NativeWorldSessions、NativeMarbleRooms、ServerHost。正常城镇依实际房号、开放时段、角色等级、疲劳、金币及佣兵状态检查入座。席位共用同一房间绑定的 PVF，交换成员详情和网络资料，第三位玩家入座触发开始通知，退出或断开释放席位，后进城的玩家取得当前成员状态。VM 的 0x8464550、0x8477090 和 0x8477210 对应 EnterWarRoom、IsJoinable 和 Join。
+- --selftest-war-seats 标识 6f6de2bcf6c047599ef500249f3fc606。三名不同职业角色使用三条连接实际入座，已验证关闭房间拒绝、第三人开始通知、席位状态和离开广播。Release 零警告零错误，日志 _tmp/war-seats-build.log 和 _tmp/war-seats-test.log。未部署。开赛通知之后的准备计时、战斗地图、刷怪、积分和结算仍需实现。后续战斗数据来自每份 DGN 的 [warroom map index] 等战场专用段。
+
+- 两座祭坛的地图阶段已接入 NativeMapCatalog、NativeBloodWaves、NativeDungeonMetadataSelfTest 和 Program。读取 [blood monster]/[ultimate monster] 的十列怪物配置及各自的 [phase time]，检查怪物引用、出生数量、间隔、时序及极限祭坛难度分组。数据随地图所在的 PVF 快照加载。依据 ImportMapScript、add_blood_monster、get_blood_spawn_cnt_of_phase 和原生两类 MAP。目标 EXE 0x5957A0、0x58C7A0、0x580B40 分别消费 NOTI212 地下城信息、NOTI211 房间和 NOTI210 刷怪。
+- --selftest-blood-waves 标识 dbae554e335d460bbef926ac6d3f27d7。读取地图 16350 的 106 条阶段和 17030 的 20 条难度阶段。在隔离包修改极限祭坛首档怪物数，原包读取 1，隔离包读取 3。Release 零警告零错误，日志 _tmp/blood-waves-build.log 和 _tmp/blood-waves-test.log。此批验证资源装载，正常入场与通关仍待接通。
+
+- 单人祭坛的正常选图与首房加载已接入 NativeBloodAdmission、NativeBloodRun、WorldState、ServerHost 和 NativeOrdinaryHellMapSelfTest。CMD16 校验地图、难度、等级、费用和次数；按角色及 PVF 准备首房后发 NOTI212、211。首次 CMD37 重新核对再扣费、记次和保存血之祭坛周积分，同一连接重复载入不会重扣。血之祭坛只收本次应付费用，两座祭坛均免普通副本疲劳。极限祭坛读取 [dungeon inout time]，当前原包此表为空，势力战事件 30 另行检查。城镇攻防活动、队伍祭坛仍待接入。
+- --selftest-blood-entry 标识 3bfe950f0be24f4fbd44e9c718f27985。不同职业分别从正常世界图选中 11006 和 11007 并进入真实地图，载入前零消耗，首次载入分别扣 18000 和 0 金币，两角色各记一次，重发不增次，疲劳不变。Release 零警告零错误，日志 _tmp/blood-entry-build.log 和 _tmp/blood-entry-test.log，未部署。
+
+- NativeBloodRun、NativeBloodWaves、NativeDungeonCatalog、ServerHost 接入 CMD258、255、314。刷怪定时器按 MAP 阶段分组启动，使用当前行的怪物、位置、倍率、数量与间隔，击杀只移除已刷出的 UID。极限祭坛按本局 DGN 的 [blood max round] 识别终轮，普通选难度时限十秒，按实际所选分组进入下一轮。依据 BloodPhaseSpawn、BloodPhaseSpawnTimerResgister、kill_blood_monster、TimerUltimateNextRoundStart 和目标客户端 NOTI210 reader。
+- --selftest-blood-battle 标识 8f86e0f3b9c0469c98f9a70c0a5dfe3c。原包两座祭坛通过城镇入口进入，协议验证首组怪物身份及坐标、重复准备请求、上报实际 UID。极限祭坛击杀首轮后收到十秒选择，选择困难并验证下一轮怪物来自对应 B 组。Release 零警告零错误，日志 _tmp/blood-battle-build.log 和 _tmp/blood-battle-test.log。血之祭坛换房、组队、上报最终结算和奖励入库未覆盖。
+
+### 11 月 28 日　城镇任务的自定义动作与分解动作
+
+- 对活动 PVF 的 3429 条任务按 [type]、[reward type] 归组，48 条 [custom quest]、4 条 [disjoint item]。85A 的 UserQuest::check_quest_type_condition 接受这两类客户端进度上报，Quest::get_init_trigger 初值为 1，EXE 0x57C580 的提交回执只给类型 0/25 读取额外的交物段。NativeQuestStore 和 QuestPackets 接入两类进度与领奖，沿用已接任务、版本条件、完成位、资格与奖励事务。CMD454 的真实处理器是限 GM 的 Debug_Clear_Quest，与普通任务上报分别处理。
+- NativeQuestDungeonSelfTest、Program 的 --selftest-town-quest-actions 从不同职业角色实际接取 211、4723，发送任务动作、提交、检查回执类型 19/16 和数据库完成位，重复提交无二次金币。标识 eaeb8ec8ee1e44ceaa3c0199b44dc975，Release 零警告零错误，日志 _tmp/town-quest-actions-build.log、_tmp/town-quest-actions-test.log。未部署。本批覆盖两个实际任务的协议流程。
+
+### 11 月 28 日　限量商城时装与满栏邮件
+
+- NativeCeraStore、NativeLimitedShopSelfTest、Program。在已开售的限量记录中识别时装，DB 的限量售价、数量和档位与当前 PVF 的时长和插槽共同决定交易结果。档位 255 按原端查首个额外插槽档。逐件创建独立时装实例，空位用完后余件进入本人邮件。库存、点券、实例、邮件和购买流水仍在同一事务内，失败可重试。依据 Dispatcher_BuyCeraShopLimitItem、_CheckBuyingCondition、ProcessBuyRequestEx 的 group 10 及 _processAdditionalItem。
+- --selftest-limited-avatar 标识 fb86a61787f24939ac3ecee58d78169b。将原包时装的第三档改为两天、限量价设 27、每单两件，角色时装栏只剩一格。强制销量更新失败后检查实例和邮件回滚，重发后两件分别入栏和入信、到期一致、实例号不同，点券扣一次。Release 零警告零错误，日志 _tmp/limited-avatar-build.log、_tmp/limited-avatar-test.log。未部署。此次覆盖独立时装商品，带多项选择的礼包另有发货规则。
+
+- NativeCeraPackage、NativeCeraStore、NativeLimitedShopSelfTest、Program 接入本人购买礼包时的 [package data]、[package data selection] 及子时装属性选择。固定组件与已选组件在原购买事务内依次发放，生成第 7 组结果明细；当前支持时装、普通堆叠/装备和直接发放的原生类型 16/34 礼盒。需独立处理的契约、宠物、特殊业务道具和嵌套礼包会阻止该单扣款。参考 respond_special_item_package、_processAdditionalItem、CEquipItem::getAvatarPeriod/getAvatarSocket 和 85A 购买回执。
+- --selftest-cera-package 标识 912a4365967340969b87a4cbf638b7c5，在生效 newcashshop 的隔离上架项中装入原包两件时装礼包，把固定材料改成 5 个、增加二选一。验证越界选项不扣费、选第二项得 7 个、两件时装独立入栏，重放回执逐项一致。首次夹具曾引用旧 etc/cerashop.etc 的上架编号，改用活动目录的真实条目后通过，未更改生产目录选择。Release 零警告零错误，日志 _tmp/cera-package-build.log、_tmp/cera-package-test.log。未部署。
+
+- 当前正式 PVF 的商城商品 100498 使用 [usable cera package]。NativeCeraStore、NativeCeraPackage、ServerHost、NativeLimitedShopSelfTest、Program 接入买后入包、城镇 CMD516 打开，以及按生效组件表分发道具和复活币。参考 Dispatcher_CeraPackageOpen::read/process、respond_special_item_package 与 _processAdditionalItem。角色确实持有的包、锁、物品类型、时装选项、组件、邮件、消耗和持久化同事务处理。
+- --selftest-open-cera-package 标识 a8fa56867d114b8fafc40cabf45cc8a5。直接使用原包上架信息和组件表，通过 CMD64 以 500000 金币购买 SAO 包 10088922，再以 CMD516 打开。写入失败后原帧重试，只消耗一包，核对 20 个付费复活币、25 把钥匙及自选盒已到账。重复请求无二次奖励。Release 零警告零错误，日志 _tmp/open-cera-package-build.log 与 _tmp/open-cera-package-test.log。此次使用隔离角色库，正式存档和客户端未操作。
+
+- SAO 套餐内的光环自选盒已沿同一实物继续接通。NativeBoosterSelection、NativeBooster、ServerHost 依类型 34 的分类、选择数量、候选物品和时装选项解析 CMD160。根据 85A Dispatcher_UseBoosterItem 与 _processBoosterSelectWithAvatarOptions，只从玩家选择的档位发放，保留职业和冷却校验，事务内发放时装或普通奖励。带随机强化装备、宠物及特殊业务奖励的分支仍有独立发放入口。
+- --selftest-selection-booster 标识 2e6df3348add49f7a6fd65f5fc5c4502，从正式 PVF 的 100498 购买、开包取得真实 10088940，自选时先传另一分类的物品，被拒且保留盒子，随后选择原表的 2785023，收到 CMD160 发货回执并读到独立时装实例。Release 零警告零错误，日志 _tmp/selection-booster-build.log 与 _tmp/selection-booster-test.log。未部署。
+
+- 拍卖历史 CMD190 的 85A 游戏进程在代理在线时转发角色、账号；Windows 参考拍卖进程 HandlerFor_GA_::onAUCTION_MY_AUCTION_HISTORY_GA 在金币服务收到请求后直接返回，无查询和客户端包。当前目标 EXE 已导出的应答注册表没有 190；现有本地成交、出价、退拍、流拍表由交易写入。已纠正 ServerHost 对静默原因的旧注释，未增加无依据的历史页面回包。
+
+- 血之祭坛 CMD45 换房。NativeBloodRun、NativeMapCatalog、ServerHost 依绑定的 DGN 和 MAP 入口方向选择中房和首领房，接续本局轮数，第一次加载以后不再扣费或扣次。重访复用种子并发送 NOTI211 的已访问短格式，已清房间不再刷怪。依据 CParty::move_map、CBattle_Field::MakePacket(211) 及 get_candidator_map。--selftest-blood-route 标识 5db3d28c2cc6483fba675c8ebc9a76b6，隔离时钟在 16348、16353、16354 走完 15 轮、拒绝未清房间移动、回到已清中房。Release 零警告零错误，日志 _tmp/blood-route-build.log 和 _tmp/blood-route-test.log。本项直接验证服务端副本实例，尚未覆盖客户端画面和正式通关入账。
+
+- 单人祭坛胜利结算。NativeBloodSettlement、NativeBloodRun、DeathTowerReward、NativeDungeonCatalog、NativePvfResources、WorldState、ServerHost 增加成绩、十格奖励、PVF 经验/金币权重及延迟通知，通关先持久化随机结果和资源版本，后续入账或重登恢复使用同一凭据。VM 0x8157140、0x816E864–0x816E878 和 0x85112E0 确认战斗类型来自 CDungeon+0x89F，额外奖励条件单独读 +0x89E（由 [powerwar dungeon] 投影）；不按玩法名称强发终极道具。血图最后一波的 -1 间隔由实际地图类型决定。参考 generateBloodRewardItem、generateBloodRewardExp、setBloodBestRecord 和 onBloodRewardTimer。计时结算期间禁换房。
+- --selftest-blood-settlement 标识 873832f85de14bbdba274af6a61212c7，原包三房十五轮、十格随机结果、第一次个人最佳成绩、经验和独立 LocalStore 重开后一次入账；重复取凭据无二次发放。Release 零警告零错误，日志 _tmp/blood-settlement-build.log、_tmp/blood-settlement-test.log。本专项直接驱动副本、存储和协议编码；最终结算画面、组队和死亡后的部分奖励仍待验收。未部署。
+
+- 决斗等级和部分决斗日常任务。VM 0x85B7480 → 0x85B7260 → 0x85B7050，类型 5 读取角色实际决斗字段 +20；类型 24 经子类 1/2/3/6 判定。NativeQuestCatalog、NativeQuestStore 和 QuestPackets 接入相应进度和提交回执。--selftest-pvp-quest-actions 以 349 和 6694 走完整接取、触发和提交。349 在隔离角色段位不足时拒绝，达到 PVF 要求后成功，重放无二次奖励。标识 489e12c4d21049ecb40a5b3b3f1011f1，Release 零警告零错误，日志 _tmp/pvp-quest-actions-build.log、_tmp/pvp-quest-actions-test.log。训练场 [combo success] 的三个原包任务均为子类 -1，当前 VM 通用触发函数对该值返回 0，需要查训练场专用完成入口。
+
+- 战场开战计时与分阶段刷怪。NativeWarField、NativeWarRoomSchedule、NativeWarRooms、ServerHost 和 NativeWarRoomSelfTest。三人入座后按 [ready count] 锁房，原端 11 秒准备结束后按 [door fee] 中等级组扣费，并按 DGN 的 [fatigue] 扣疲劳。各批敌人读取 DGN 的生成预算、分类比例、分组怪物列表、消耗和间隔，从 MOB 的 [spawn prob] 和 MAP 的 [monster spawn pos] 选取怪物及其位置，房内成员共用怪物实例及 NOTI91。定时结束按配置推进波次，开战写库失败可重试。依据 WarRoom::OnLeaveState/OnEnterState、WarField::ConsistMap、TimerWarRoomWaitCount 和 TimerWarRoomReadyLockCount。轻量服务器组按原版跳过分房。
+- --selftest-war-battle 标识 2d8cd20eab3f40ff8b7d31dfa9316435。在隔离频道分房配置下，三名职业分别就座，推进时钟，检查首批同一份怪物、费用和 4 点疲劳。Release 零警告零错误，日志 _tmp/war-battle-build.log 和 _tmp/war-battle-test.log。未部署。伤害计分、击杀缩短波次及阶段奖励未接入。
+
+- 战场伤害积分。NativeWarRoomSchedule、NativeWarField、NativeWarRooms、NativeItemCatalog 和 ServerHost 接通 CMD374 与 NOTI337。战场实例记录各怪物真实剩余血量，按 [wp per monster hp] 各列累计穿过的血量档位，按目标队员装备 [war room point bonus] 的加值/百分比计分，再广播。三连接专项 --selftest-war-points（93d594dc09ac4067bdded69f7a4d3ac3）验证跨席位上报、一次跨两档、同档重报与反向报血不加分。Release 零警告零错误，日志 _tmp/war-points-build.log 和 _tmp/war-points-test.log。此项未部署，击杀及最终发奖另行处理。
+
+- 公会资料的写入入口。NativeGuildCommunity、NativeGuildRoster、NativeGuildInvitations、LocalStore、ServerHost。CMD154 会长或副会长可以持久化公告并向在线公会成员发送 NOTI141，之后选角或刷新公会信息读取同一份文本。CMD224 成员填写本人备注，写入后 NOTI197 按姓名、备注两段回给写入人，成员名册也读取该记录，退会随成员关系清理。依据 85A 两个 dispatcher、移植公会进程 OnNotifyMessageToGuild、WriteGuildMemberMemo 与 NotifyMemoToGuildMember，IDA MCP 对照目标 EXE 0x5AB260、0x5AB600。
+- --selftest-guild-messages 标识 9bf2818a2af14ed181efe1436f3d6411。两条隔离连接验证普通成员无权发公告、会长广播送达成员、本人备注通知及名单和公会资料回读。Release 零警告零错误，日志 _tmp/guild-messages-build.log 与 _tmp/guild-messages-test.log。未部署。
+
+- 战场七波胜利与结算。NativeWarField、NativeWarRooms、NativeWarRoomSchedule、NativeTutorialMonsterDropGenerator、ServerHost、NativeWarRoomSelfTest。战场 CMD39 处理本波真实 UID，关联击杀者、战场世界掉落表、地面掉落、全员击杀经验和波次进度；CMD42 拾取按前十秒归属和实际入库结果处理。完成最终波按 DGN 怪物经验、人数倍率、终结点倍率计算各人奖励并下发 NOTI92，NOTI96 发送实际名次。隔离 --selftest-war-finish 三条连接用真实击杀请求走完 7 波，核对各人的经验入库和积分排名。标识 185181f5e85d4ceaa18253c25baccd87，Release 零警告零错误，日志 _tmp/war-finish-build.log 和 _tmp/war-finish-test.log。原版频道分房比例为零，未部署。特殊装备与会员经验加成、玩家死亡/复活及拾取提示仍有未覆盖分支。
+
+- 时装分解 CMD202。VM 0x827ADD0 的 [avatar disjoint for parts info] 导入循环每档恰读取 10 项，共 3 档；随后多读一次标记，与其 0x83902C0 的部位索引一致。NativeAvatarDisassembly、NativePvfResources、ServerHost、NativeAvatarEmblemSelfTest、Program 依当前 PVF 读取各职业、套装品级、孔色及部位奖池，沿用礼包抽取。永久时装、分解许可、交易约束、实例归属、空徽章格和物品锁共同校验。--selftest-disjoint-avatar 将原包皮肤的部位奖池指向另一徽章池，改为每次 4 个，故意让删除实例失败后重发，确认时装只消耗一次并取得 4 个徽章。标识 67af6252a60c4d9eabc15a10f2f822bb，Release 零警告零错误，日志 _tmp/disjoint-avatar-build.log 和 _tmp/disjoint-avatar-test.log。未部署。
+
+- 异界入场与次数。NativeDungeonEntryCounts、NativeDungeonCatalog、NativeSoloDungeon、NativeDungeonSceneLoader、TutorialProgress、NativePartyDungeon、NativeQuickParty 和 ServerHost。当前版本按 dungeonincountinfo.etc 的 [impossible] 列表顺序、次数表和各 DGN 世界地图图标帧确定次数归属，替换原先固定的 62–67 判断。CheckEnterDimensionDungeon 依人数、等级、个人剩余次数返回 171/172/173。setStandardDimensionLevel 用队员平均等级；怪物和 APC 使用本局等级。首房载入按成员在事务内扣次，已有门票的扣除也统一从首房事务执行，明细反映剩余次数。
+- --selftest-otherverse 标识 77975d237cbe4c12b6ba9f2653a525b8。隔离把哥布林王国上限改为一次，两个角色人数不足，三名不同职业以各自不同等级入场，核对实际地图数据和怪物等级，三人各扣一次，重入正确提示耗尽席位。Release 零警告零错误，日志 _tmp/otherverse-build.log 与 _tmp/otherverse-test.log。此批直接验证入场事务和场景装配，六图各自机制及抗魔数值仍待审查。未部署。
+
+- 组队怪物生成。NativeDungeonSceneLoader、NativeSoloDungeon 和 NativeTutorial 现在保留 MAP 源行的 [fixed]/[half]/[ratio]，先按原行应用阵营和 AI，再依入场人数生成独立 UID，复制实例保留原行序号。依据 CBattle_Field::add_monsters_current_map，half 在三至四人时生成两只，ratio 等于入场人数。--selftest-party-spawns 在隔离包的洛兰真实入口地图 s2 上放入三种规则，逐一验证一至四人 START_MAP。标识 1548c71e31594a928cdf07e072060f1a，Release 零警告零错误，日志 _tmp/party-spawns-build.log、_tmp/party-spawns-test.log。最初使用 s0 因该迷宫入口方向不匹配，已改用真实入口 s2。未部署。
+
+- 深渊资格显示。WorldPackets 的 NOTI27 读取实际世界图的 [hell quest]，按 CParty::CheckClearQuestHellParty 下发缺少前置任务的真实座号。NativePartyDungeon 在队长打开选图时读取队员最新存档。--selftest-hell-picker 在隔离世界图更改一个前置任务，用 0、3 两个非连续座号核对原版与改版分别报告 3、0。标识 a4c8a23a7e4b4739967fa3de0f8863c9，Release 零警告零错误，日志 _tmp/hell-picker-build.log 与 _tmp/hell-picker-test.log。未部署。主动深渊的入场材料、封印门专属地图和怪物组合仍是后续入口。
+
+- 单人主动深渊。NativeHellParty、NativeDungeonCatalog、NativeDungeonSceneLoader、NativeSoloDungeon、NativeTutorial、TutorialProgress、TutorialRun、WorldPackets 和 ServerHost 接通普通角色 CMD16 模式 1。按生效世界图的任务、免费通行券和入场材料校验，扣票和入场同事务，难度、封印坐标、封印房专用地图及出怪组合取自绑定的 PVF。依据 CheckDestroyConditionSealDoor/UseSealDoorItems、CBattle_Field::SelectDungeon、get_candidator_map 和 add_hell_party_monster。首轮发现地图 [／hellparty] 结束符是动作字符串，已按数值三元组直到结束字符串读取。
+- --selftest-active-hell 标识 b176cb3adc184847b116aa142847c28f。真实 CMD16 从城镇进入 36 的主动深渊，核对扣券、NOTI28 的封印坐标 (3,2) 与 NOTI29 难度；单独检查这一原包地图 60020 的深渊怪组被装配。Release 零警告零错误，日志 _tmp/active-hell-build.log 与 _tmp/active-hell-test.log。实践范围为隔离协议和场景装配，尚未从客户端打到封印房。组队深渊、击杀后专属掉落和随机深渊积累另行推进，未部署。
+
+- 组队主动深渊接入 NativePartyDungeon、ServerHost 及 TutorialProgress。所有成员按同一 PVF 分别核对任务、通行券或所需邀请材料，扣取、房间准备及入场疲劳在一笔事务内处理。CMD16 错误 27 带全部缺票席位。--selftest-party-hell 使用 0、2、3 三个席位，缺票返回 2、3，已有票的队长余额保持；补齐两种材料后共同进图并分别扣取。隔离标识 7f92f5b36cab416dba912e9ff3d53d5d，Release 零警告零错误，日志 _tmp/party-hell-build.log、_tmp/party-hell-test.log，未部署。
+
+- 随机深渊队伍积累。NativePartyRecruitment 保存队伍 gauge，NativeHellParty 从 etc/hellparty.etc 读取上限、初始值、低值、扣减率、门槛、等级差/难度/人数倍率、随机和基础难度权重。选图时以实际清档前置按队员席位排序报告，且加载最新角色库；进主动深渊后按 PVF 扣减，普通副本通关后累计，随角色保留的队伍离队或关闭即重置。两名以上成员只有通过门槛、世界图与 DGN 均允许、队内最高疲劳与副本基准等级之差、队员疲劳差均符合 85A 服务端条件 时才掷随机深渊，使用对应封印门图、怪群和难度，不混用主动门票。依据 CParty::cal_hellparty_value/sub_hellparty_value、CheckClearQuestHellParty、CBattle_Field::check_random_appear_hell_dungeon、GetHellPartyDifficulty。普通队伍回归 --selftest-party-dungeon 修改累加率为 20，走三个实际房间后两成员和后续选图均收到 28%。标识 bae2b714d76b4f8e8e0c8c552fc9b90b。Release 零警告零错误，日志 _tmp/party-dungeon-build.log、_tmp/party-dungeon-test.log。轻小型迷宫不触发随机门。本批未部署。
+
+### 11 月 28 日暂停检查点
+
+用户要求完成组队随机深渊值后暂停。目标工具已返回 paused。最终 Release 构建为 0 警告、0 错误。收尾专项使用隔离 PVF 和角色库，未启动正式客户端或部署运行目录。先前一次双人测试走向相邻但不连通的房间并超时，测试现按迷宫双方入口掩码寻路；修正后通过。28% 是隔离配置结果。随机遇敌本身、快速组队的附加难度权重及深渊专属掉落仍需专项或实机核验。
+
+本地提交范围为上次提交 36b4da6 以来工作区的累计主线改动。包括 Native85Server 的数据读取、协议、运行时、配置与隔离回归，以及启动脚本、资源检查工具和进度记录。已验证的代表性流程包括血之祭坛三房十五轮和结算、三人战场七波、异界组队入场、商城下单开包与光环自选、公会资料和任务提交。各批条目列有实际覆盖范围、日志位置和待办。恢复工作先查看此处及 git log，再按用户新指令选择模块。

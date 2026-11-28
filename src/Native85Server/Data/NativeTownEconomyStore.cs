@@ -26,7 +26,7 @@ internal sealed partial class LocalStore
 
     internal NativeEquipmentUpgradeResult UpgradeEquipment(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, NativeUpgradeRequest request,
-        Func<uint, uint>? drawInclusive = null)
+        Func<uint, uint>? drawInclusive = null,float channelEffect=0)
     {
         lock (_gate)
         {
@@ -122,7 +122,18 @@ internal sealed partial class LocalStore
             if (!definition.AllowsUpgradeLevel(amplified ? 2 : 1, loaded.Character.Level)) return Reject(19);
             if (amplified != (request.Mode == 1)) return Reject(23);
 
-            uint failureThreshold = checked((uint)Math.Max(0, step.FailureProbability - bonusChance));
+            uint failureThreshold = checked((uint)step.FailureProbability);
+            if(failureThreshold!=0 && channelEffect!=0)
+            {
+                // _DoProcUpgrade subtracts in the unsigned 32-bit probability field.
+                int reduction=checked((int)(100000*(double)channelEffect)-100000);
+                failureThreshold=unchecked(failureThreshold-(uint)reduction);
+            }
+            if(title!=null && failureThreshold!=0)
+            {
+                failureThreshold=unchecked(failureThreshold-(uint)bonusChance);
+                if(failureThreshold>100000) failureThreshold=0;
+            }
             var draw = drawInclusive ?? _nativeEquipmentUpgradeRandom.NextInclusive;
             bool succeeded = fixedTicket || failureThreshold == 0 || draw(100_000) >= failureThreshold;
             int remaining = material.Count - requiredMaterial;
@@ -476,7 +487,7 @@ internal sealed partial class LocalStore
         int slot;
         if (row.Item.Location == "creature")
         {
-            if (!TryInsertCreatureFeed(state, row.Item, definition, out inserted, out slot)) return (owner, 4, -1);
+            if (!TryInsertCreatureSupply(state, row.Item, definition, out inserted, out slot)) return (owner, 4, -1);
         }
         else
         {

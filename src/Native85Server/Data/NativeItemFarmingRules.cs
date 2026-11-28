@@ -160,19 +160,6 @@ internal sealed class NativeItemFarmingRules
         return ScanInt(row[0]);
     }
 
-    private static int ScanInt(ScriptToken token)
-    {
-        if (token.Type == 2) return token.Integer;
-        if (token.Type is not (3 or 4) || !float.IsFinite(token.Float)
-            || token.Float < int.MinValue || token.Float > int.MaxValue)
-            throw new InvalidDataException("PVF ScanInt upgrade value is invalid.");
-        return (int)token.Float;
-    }
-
-    private static float ScanFloat(ScriptToken token)
-    {
-        float value = token.Type == 2 ? token.Integer : token.Type is 3 or 4 ? token.Float : float.NaN;
-        if (!float.IsFinite(value)) throw new InvalidDataException("PVF ScanFloat upgrade value is invalid.");
-        return value;
-    }
+    private static int ScanInt(ScriptToken token) => token.ScanInt("item farming");
+    private static float ScanFloat(ScriptToken token) => token.ScanFloat("item farming");
 }

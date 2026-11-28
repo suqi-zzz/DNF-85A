@@ -37,13 +37,18 @@ internal static class NativeNetworkDungeonReturnSelfTest
 
                     int beforeTownRequest = client.Seen.Count;
                     await client.Send(132, []);
+                    await client.Send(117, new byte[8]);
                     await Barrier(client);
                     Check(NoReturn(client.Seen.Skip(beforeTownRequest))
-                        && !client.Seen.Skip(beforeTownRequest).Any(IsBackToVillageAck),
-                        $"job {job}: CMD132 in town is a silent no-op");
+                        && !client.Seen.Skip(beforeTownRequest).Any(IsBackToVillageAck)
+                        && !client.Seen.Skip(beforeTownRequest).Any(packet => packet.Class == 0 && packet.Id == 115),
+                        $"job {job}: stale return and boss checks are silent in town");
 
                     await client.Send(15, []);
                     await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_ENTER_SELECT_DUNGEON);
+                    await client.Send(117, new byte[8]);
+                    Check((await client.ReadUntil(0, 115)).Body.AsSpan().StartsWith(new byte[] { 0, 21 }),
+                        $"job {job}: selection has a party but no legitimate boss UID");
                     int beforeSelectionReturn = client.Seen.Count;
                     // Native CMD132 reads no fields and ignores a bounded
                     // cipher tail, including bytes that are not all zero.
@@ -207,6 +212,10 @@ internal static class NativeNetworkDungeonReturnSelfTest
             Check(!store.WeekendFatigueEvent && store.MaximumFatigueFactor == 100
                 && new LocalStore(dbPath) is { MaximumFatigueFactor: 150, WeekendFatigueEvent: true },
                 "event 2 captures its startup factor while existing hosts retain their original snapshot");
+            events.CommandText = "INSERT INTO dnf_event_log VALUES (10,36,$realm,0,0,0,0)";
+            events.ExecuteNonQuery();
+            Check(!store.DungeonMonsterEvent && new LocalStore(dbPath).DungeonMonsterEvent,
+                "active native realm event 36 enables encounters for new hosts");
         }
         await RunLorien(archive, directory, templates, channel, store, host, log, timeout.Token,
             Create("lorien-wire", "LorienWire", 0, true), false);
@@ -218,10 +227,61 @@ internal static class NativeNetworkDungeonReturnSelfTest
         }
         string ticketPvf = Path.Combine(directory, "entry-ticket.pvf");
         var lorien = NativeDungeonCatalog.For(archive).Get(1);
-        NativePvfFixture.Write(archive, ticketPvf, new Dictionary<string, byte[]>
+        var ticketDungeon = NativePvfFixture.PrependIntegerList(archive, lorien.Resource, "[required item]", [8474, 1, 1]);
+        ticketDungeon = NativePvfFixture.AppendCopiedSection(archive, lorien.Resource, "[clear condition]",
+            [new(5, NativePvfFixture.StringIndex(archive, "[destroy object]"), "[destroy object]"),
+             new(2, 5, null), new(2, 2, null),
+             new(5, NativePvfFixture.StringIndex(archive, "[/clear condition]"), "[/clear condition]")], ticketDungeon);
+        ticketDungeon = NativePvfFixture.AppendCopiedSection(archive, lorien.Resource, "[coin info]",
+            [new(7, NativePvfFixture.StringIndex(archive, "[easy]"), "[easy]"), new(2, 0, null), new(2, 0, null),
+             new(5, NativePvfFixture.StringIndex(archive, "[/coin info]"), "[/coin info]")], ticketDungeon);
+        var ticketFiles = new Dictionary<string, byte[]> { [lorien.Resource] = ticketDungeon };
+        uint objectDrops = NativePvfFixture.EnsureString(archive, ticketFiles, "[dungeon object drop]");
+        ticketFiles[lorien.Resource] = NativePvfFixture.AppendIntegerSection(ticketFiles[lorien.Resource], objectDrops, 1055, 10001);
+        const string parameters = "etc/serverparameter.etc", burning = "[burning fatigue event param]";
+        // Admit once and leave, then cross threshold two on the next admission.
+        // Crossing three is a room change; each refill returns one fatigue.
+        byte[] burningScript = NativePvfFixture.ChangeAfter(archive, parameters, burning, 11, 2);
+        foreach (var (offset, value) in new (int, uint)[] { (12, 31), (13, 1), (21, 3), (22, 45), (23, 1) })
+            burningScript = NativePvfFixture.ChangeAfter(archive, parameters, burning, offset, value, burningScript);
+        ticketFiles[parameters] = burningScript;
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = dbPath }.ToString()))
         {
-            [lorien.Resource] = NativePvfFixture.PrependIntegerList(archive, lorien.Resource, "[required item]", [8474, 1, 1])
-        });
+            db.Open(); using var insert = db.CreateCommand();
+            insert.CommandText = "INSERT INTO dnf_event_log(event_type,server_id,start_time,end_time,parameter1,parameter2) VALUES (15,0,0,0,0,0)";
+            insert.ExecuteNonQuery();
+        }
+        ticketFiles[lorien.Resource] = NativePvfFixture.AppendIntegerSection(ticketFiles[lorien.Resource],
+            NativePvfFixture.StringIndex(archive, "[event monster]"), 512, 10000, 1, 1, 100, 3, 4);
+        NativePvfFixture.AppendIntegerSetting(archive, ticketFiles, "etc/serverparameter.etc", "[light server no]", channel.ServerGroup);
+        string huntQuest = NativeQuestCatalog.Load(archive).Find(102)!.Resource;
+        ticketFiles[huntQuest] = NativePvfFixture.AppendIntegerSection(archive.Read(huntQuest),
+            NativePvfFixture.StringIndex(archive, "[monster reward item]"), 1, -1, -1, 3080, 1, 101, 100);
+        uint lightHunt = NativePvfFixture.EnsureString(archive, ticketFiles, "[light enemy reward item]");
+        ticketFiles[huntQuest] = NativePvfFixture.AppendIntegerSection(ticketFiles[huntQuest], lightHunt, 1, 1, 1, 0, 3080, 2, 101, 3);
+        var mapFiles = NativeCharacterInitialData.Index(archive, "map/map.lst");
+        ticketFiles[lorien.Resource] = NativePvfFixture.AppendIntegerSection(ticketFiles[lorien.Resource],
+            NativePvfFixture.StringIndex(archive, "[map specification]"), 0, 1, 8);
+        ticketFiles[lorien.Resource] = NativePvfFixture.AppendCopiedSection(archive, lorien.Resource, "[boss room entrance condition]",
+            [new(7, NativePvfFixture.StringIndex(archive, "[hunt monster]"), null), new(2, 1, null),
+             new(2, 50097, null), new(2, 1, null), new(2, 1, null)], ticketFiles[lorien.Resource]);
+        string sealMap = "map/" + mapFiles[8];
+        string sourceSeal = "map/" + mapFiles[7015];
+        var sealTokens = archive.Tokens(sourceSeal);
+        int sealAt = NativePvfSections.FindUnique(sealTokens, sourceSeal, "[monster condition]");
+        ticketFiles[sealMap] = NativePvfFixture.AppendCopiedSection(archive, sealMap, "[monster condition]",
+            sealTokens.Skip(sealAt + 1).TakeWhile(t => t.Type != 5).ToArray(), archive.Read(sealMap));
+        var ticketMaze = lorien.Mazes.Single();
+        foreach (int mapId in ticketMaze.Starts.SelectMany(cell => NativeMapCatalog.For(archive).StartMaps(lorien.Id, ticketMaze.Grids[cell])).Distinct())
+        {
+            string path = "map/" + mapFiles[mapId];
+            var champions = NativePvfFixture.AppendNumericSetting(archive, path, "[champion]", 2, 2);
+            ticketFiles[path] = NativePvfFixture.AppendCopiedSection(archive, path, "[fix champion]", [], champions);
+            ticketFiles[path] = NativePvfFixture.AppendIntegerSection(ticketFiles[path],
+                NativePvfFixture.StringIndex(archive, "[event monster position]"), 420, 210, 0);
+        }
+        NativePvfFixture.Write(archive, ticketPvf, ticketFiles);
         using (var ticketArchive = new NativePvfArchive(ticketPvf))
         await using (var ticketHost = new ServerHost(ticketArchive, directory, log,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-ticket-snapshots")))
@@ -231,6 +291,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
         }
 
         var entryFixture = Create("entry-retry", "EntryRetry", 0, false);
+        VerifyQuestMazeAdmission(archive, entryFixture.Owner);
         bool failFirstRoom = true;
         int loads = 0;
         await using var retryHost = new ServerHost(archive, directory, log,
@@ -273,8 +334,12 @@ internal static class NativeNetworkDungeonReturnSelfTest
         await retryClient.Send(37, new byte[8]);
         await retryClient.ReadUntil(1, 37);
         using var kill = new PacketWriter();
-        kill.Ascii("//kill");
+        var gmCatalog = NativeGameMasterCommands.Load(archive);
+        kill.Dstr(System.Text.Encoding.UTF8.GetBytes("//" + gmCatalog.KillRoom));
+        using var startMode = new PacketWriter();
+        startMode.Dstr(System.Text.Encoding.UTF8.GetBytes("//" + gmCatalog.StartMode));
         int firstKill = retryClient.Seen.Count;
+        await retryClient.Send(176, startMode.ToArray());
         await retryClient.Send(107, [0]);
         await retryClient.Send(176, kill.ToArray());
         await Barrier(retryClient);
@@ -290,7 +355,9 @@ internal static class NativeNetworkDungeonReturnSelfTest
         }
         await retryClient.Send(176, kill.ToArray()); await Barrier(retryClient);
         Check(!retryClient.Seen.Skip(firstKill).Any(IsDeath), "GM room kill requires active GM mode");
-        await retryClient.Send(107, [0]); await retryClient.Send(176, kill.ToArray()); await Barrier(retryClient);
+        await retryClient.Send(176, startMode.ToArray());
+        await retryClient.Send(176, startMode.ToArray());
+        await retryClient.Send(176, kill.ToArray()); await Barrier(retryClient);
         var start = retryClient.Seen.Last(p => p.Class == 0 && p.Id == (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
         int map = BinaryPrimitives.ReadUInt16LittleEndian(start.Body.AsSpan(14));
         var gmScene = NativeTutorial.Load(archive, 0);
@@ -312,7 +379,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
             await Barrier(retryClient);
             Check(!retryClient.Seen.Skip(beforeLoad).Any(IsDeath), "GM kill waits for actual room loading");
             await retryClient.Send(37, new byte[8]);
-            await retryClient.ReadUntil(1, 37);
+            await retryClient.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
             int beforeDeaths = retryClient.Seen.Count;
             await retryClient.Send(176, kill.ToArray());
             await Barrier(retryClient);
@@ -472,6 +539,32 @@ internal static class NativeNetworkDungeonReturnSelfTest
         Console.WriteLine("PASS encrypted roster move in both directions, sparse slots, stale list, replay, rollback, selection and relog");
     }
 
+    private static void VerifyQuestMazeAdmission(NativePvfArchive archive, LoadedCharacter owner)
+    {
+        var catalog = NativeDungeonCatalog.For(archive);
+        var towns = NativeTownCatalog.For(archive);
+        var worlds = NativeWorldMapCatalog.For(archive);
+        foreach (int id in new[] { 15, 141 })
+        {
+            var dungeon = catalog.Get(id);
+            var marked = dungeon.Mazes.Single(m => m.EscapeHell);
+            var gate = (from town in towns.Towns.Values from area in town.Areas.Values
+                where worlds.AtArea(towns, town.Id, area.Id)?.HasDungeon(id) == true
+                select (Village: town.Id, Area: area.Id)).First();
+            var character = owner with { Character = owner.Character with { Level = (byte)dungeon.MinimumRequiredLevel },
+                State = owner.State with { Village = gate.Village, Area = gate.Area, ActiveQuests = [new(0, marked.QuestId, 0)],
+                    DungeonPermissions = new Dictionary<int, byte> { [id] = 3 } } };
+            int difficulty = Math.Max(0, marked.QuestMinimumDifficulty);
+            var normal = dungeon.SoloMazeCandidates(character, difficulty);
+            Check(NativeSoloDungeon.CheckEntry(archive, character, dungeon, checked((byte)difficulty)) == 0 && normal.Contains(marked)
+                && !dungeon.SoloMazeCandidates(character, difficulty, hellParty: true).Contains(marked),
+                $"ordinary dungeon {id} admits its marked quest maze and only the hell-party selection filters it out");
+            var scene = NativeDungeonSceneLoader.Load(archive, character.Character.Job, dungeon, marked, marked.Starts[0], marked.Bosses[0]);
+            var run = new TutorialRun(scene, 1200, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+            Check(WorldPackets.TutorialMap(scene, run.Current).Length > 17, $"publish an actual ordinary quest map in dungeon {id}");
+        }
+    }
+
     private static async Task RunLorien(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel, LocalStore store,
         ServerHost host, StringWriter log, CancellationToken cancellation,
@@ -492,7 +585,8 @@ internal static class NativeNetworkDungeonReturnSelfTest
             cmd.CommandText = "UPDATE character_world_state SET document=$s WHERE character_id=$id";
             cmd.Parameters.AddWithValue("$id", leveling.Character.Id);
             cmd.Parameters.AddWithValue("$s", System.Text.Json.JsonSerializer.Serialize(leveling.State with
-                { Village = 1, Area = town.GateArea, Money = 1500, ClearedQuests = completedQuests }));
+                { Village = 1, Area = town.GateArea, Money = 1500, Coins = ticketRequired ? 0 : 2,
+                    PaidCoins = ticketRequired ? 0 : 1, ClearedQuests = completedQuests }));
             Check(cmd.ExecuteNonQuery() == 1, "isolated adventurer is at the native town entrance");
         }
         await using (var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, cancellation))
@@ -517,6 +611,17 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     "ordinary admission identifies the member missing the configured ticket");
                 await client.Send(143, [38, 0, 0, 0, 1]); await client.ReadUntil(1, 143);
             }
+            if (ticketRequired)
+            {
+                SetTestLevel(18);
+                await client.Send(16, [1, 0, 0, 0, 0]); await client.ReadUntil(0, 29);
+                int beforeGiveup = client.Seen.Count;
+                await client.Send(42, []); await client.ReadUntil(0, 24); await Barrier(client);
+                Check(!client.Seen.Skip(beforeGiveup).Any(packet => packet.Class == 0 && packet.Id == 33)
+                    && ReloadAdventurer().State.Stamina == 100, "light realm exemption from the changed PVF");
+                SetTestLevel(leveling.Character.Level);
+                await client.Send(15, []); await client.ReadUntil(0, 27);
+            }
             int started = client.Seen.Count;
             await client.Send(16, [1, 0, 0, 0, 0]); await Barrier(client);
             var packets = client.Seen.Skip(started).ToArray();
@@ -534,32 +639,220 @@ internal static class NativeNetworkDungeonReturnSelfTest
             if (info.Body[4] != 0) destinations.Add((info.Body[4], info.Body[5]));
             var scene = NativeDungeonSceneLoader.Load(archive, 0, dungeon, maze, (room.Body[0],room.Body[1]),
                 (info.Body[4],info.Body[5]), NativeMapCatalog.For(archive));
+            byte lastKeyCount = 0;
+            int championKills = 0;
+            var killEconomy = NativeDungeonEconomyRules.Load(archive);
+            bool testedKillRetry = false;
+            int questMaterialKills = 0;
+            byte[]? previousLoad = null;
             for (int step = 0; ; step++)
             {
-                await client.Send(37, new byte[8]); await client.ReadUntil(1, 37);
+                if (previousLoad != null)
+                {
+                    int beforeStale = client.Seen.Count;
+                    await client.Write(previousLoad); await Barrier(client);
+                    Check(!client.Seen.Skip(beforeStale).Any(p => p.Class == 1 && p.Id == 37 || p.Class == 0 && p.Id == 30),
+                        "a prior room loading report cannot release a newly entered room");
+                }
+                previousLoad = client.Encode(37, new byte[8]);
+                int beforeLoad = client.Seen.Count;
+                await client.Write(previousLoad); await client.ReadUntil(0, 30);
+                Check(client.Seen.Skip(beforeLoad).Count(p => p.Class == 1 && p.Id == 37 && p.Body[0] == 1) == (step == 0 ? 1 : 0),
+                    "ordinary dungeon executes the start hook once per run");
+                if (step == 0 && !ticketRequired)
+                {
+                    ushort uid = WorldUid(client.Seen);
+                    byte[] target = [(byte)uid, (byte)(uid >> 8)];
+                    byte[] deathFrame = client.Encode(40, [1, 0, 2, 0]);
+                    await client.Write(deathFrame);
+                    var dead = await client.ReadUntil(0, 32);
+                    Check(dead.Body.AsSpan().StartsWith(new byte[] { target[0], target[1], 0 }), "dead state carries the actual member UID");
+                    await client.Write(deathFrame);
+                    Check((await client.ReadUntil(1, 40)).Body.AsSpan().StartsWith(new byte[] { 0, 18 }), "duplicate death rejected");
+                    await client.Send(41, [0, 0]);
+                    Check((await client.ReadUntil(1, 41)).Body.AsSpan().StartsWith(new byte[] { 0, 21 }), "unknown revival target rejected");
+                    using var faultDb = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                        { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                    faultDb.Open();
+                    using var fault = faultDb.CreateCommand();
+                    fault.CommandText = "CREATE TRIGGER fail_revival BEFORE UPDATE OF document ON character_world_state BEGIN SELECT RAISE(ABORT,'revival'); END";
+                    fault.ExecuteNonQuery();
+                    try
+                    {
+                        await client.Send(41, target);
+                        Check((await client.ReadUntil(1, 41)).Body.AsSpan().StartsWith(new byte[] { 0, 17 }) && ReloadAdventurer().State.Coins == 2,
+                            "failed coin transaction preserves the wallet and permits retry");
+                    }
+                    finally { fault.CommandText = "DROP TRIGGER fail_revival"; fault.ExecuteNonQuery(); }
+                    byte[] reviveFrame = client.Encode(41, target);
+                    await client.Write(reviveFrame);
+                    var alive = await client.ReadUntil(0, 32);
+                    var success = await client.ReadUntil(1, 41);
+                    Check(alive.Body.AsSpan().StartsWith(new byte[] { target[0], target[1], 1 })
+                        && success.Body.AsSpan().StartsWith(new byte[] { 1, target[0], target[1], 0 })
+                        && ReloadAdventurer().State is { Coins: 1, PaidCoins: 1 }, "normal coin spent before paid coin");
+                    await client.Write(deathFrame);
+                    await client.ReadUntil(1, 40);
+                    await client.Write(reviveFrame);
+                    Check((await client.ReadUntil(1, 41)).Body.AsSpan().StartsWith(new byte[] { 0, 18 }) && ReloadAdventurer().State.Coins == 1,
+                        "replayed death and revival leave the actor alive and wallet intact");
+                    await client.Send(40, [2, 0, 0, 0]); await client.ReadUntil(0, 32);
+                    await client.Send(41, target); await client.ReadUntil(0, 32); await client.ReadUntil(1, 41);
+                    Check(ReloadAdventurer().State is { Coins: 0, PaidCoins: 0 }, "second death can spend the remaining paid coin");
+                    Console.WriteLine("PASS encrypted solo death, revival, rollback, stale reports and normal/paid coin priority");
+                }
                 if (ticketRequired && step == 0)
                 {
+                    ushort target = WorldUid(client.Seen);
+                    await client.Send(40, [1, 0, 2, 0]); await client.ReadUntil(0, 32);
+                    await client.Send(41, [(byte)target, (byte)(target >> 8)]);
+                    var revived = await client.ReadUntil(0, 32);
+                    var ack = await client.ReadUntil(1, 41);
+                    Check(revived.Body.AsSpan().StartsWith(new byte[] { (byte)target, (byte)(target >> 8), 1 })
+                        && ack.Body.AsSpan().StartsWith(new byte[] { 1, (byte)target, (byte)(target >> 8), 1 })
+                        && ReloadAdventurer().State is { Coins: 0, PaidCoins: 0 },
+                        "the bound easy-mode PVF allows free revival with no coins and a zero use limit");
                     await Barrier(client);
                     Check(!ReloadAdventurer().State.Items.Any(item => item.ItemId == 8474),
                         "the first successful load consumes the configured ticket");
                     int beforeReplay = client.Seen.Count;
                     await client.Send(37, new byte[8]); await Barrier(client);
-                    Check(!client.Seen.Skip(beforeReplay).Any(p => p.Class == 0 && p.Id is 14 or 24),
-                        "a repeated loading report neither charges nor expels the paid entrant");
+                    Check(!client.Seen.Skip(beforeReplay).Any(p => p.Class == 0 && p.Id is 14 or 24 or 30 || p.Class == 1 && p.Id == 37),
+                        "a repeated loading report neither charges the ticket nor republishes start or room completion");
                 }
                 int mapId = BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(14));
-                var monsters = scene.Monsters[mapId];
+                var monsters = scene.RoomMonsters(room.Body[0], room.Body[1], mapId);
+                if (ticketRequired && step == destinations.Count)
+                {
+                    Check(scene.MapPassiveObjectIds[mapId].Contains(5), "the final room contains the PVF object for the ticket fixture");
+                    int from = client.Seen.Count;
+                    await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(ushort.MaxValue, passiveObject: true));
+                    byte[] objectFrame = client.Encode(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(5, passiveObject: true));
+                    await client.Write(objectFrame);
+                    await client.Write(objectFrame);
+                    await Barrier(client);
+                    Check(!client.Seen.Skip(from).Any(p => p.Class == 0 && p.Id is 31 or 38 || p.Class == 1 && p.Id == 39),
+                        "unknown objects and a replay cannot complete the two-object condition or publish a monster death");
+                    await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(5, passiveObject: true));
+                    break; // boss and ordinary enemies remain alive when the configured objects end this dungeon
+                }
+                if (!ticketRequired && step == destinations.Count)
+                {
+                    var roster = Enumerable.Range(0, room.Body[16]).Select(i => 17 + 16 * i)
+                        .Select(offset => (Uid: BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(offset + 6)),
+                            Boss: NativeDungeonKillStatistics.MonsterRole(room.Body[offset + 13]) == 3)).ToArray();
+                    ushort boss = roster.Single(actor => actor.Boss).Uid;
+                    Check(roster.Length > 1, "the isolated Lorien boss room has surviving ordinary enemies");
+                    int firstDeath = client.Seen.Count;
+                    if (!freeGoldCard)
+                    {
+                        await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(boss));
+                        var dead = await client.ReadUntil(0, 38);
+                        Check(BinaryPrimitives.ReadUInt16LittleEndian(dead.Body) == boss, "first kill is the boss");
+                    }
+                    using var confirmation = new PacketWriter();
+                    confirmation.U16(1); confirmation.U16(boss); confirmation.U32(0);
+                    await client.Send(117, confirmation.ToArray());
+                    var ack = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_BOSS_DIE_CHECK);
+                    Check(ack.Body.AsSpan().StartsWith(new byte[] { 1, 1, (byte)boss, (byte)(boss >> 8) }),
+                        "the actual boss UID depletes the native boss order");
+                    await client.ReadUntil(0, 31);
+                    var resolved = client.Seen.Skip(firstDeath).Where(p => p.Class == 0).ToList();
+                    var deadUids = resolved.Where(p => p.Id == 38).Select(p => BinaryPrimitives.ReadUInt16LittleEndian(p.Body)).Order().ToArray();
+                    Check(deadUids.SequenceEqual(roster.Select(actor => actor.Uid).Order())
+                        && resolved.Count(p => p.Id == 37) == roster.Length && resolved.Count(p => p.Id == 31) == 1,
+                        "boss timeout resolves each actual remaining monster and grants one EXP update per death before clear");
+                    await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(roster.First(actor => !actor.Boss).Uid));
+                    await client.ReadUntil(1, 39);
+                    Console.WriteLine($"PASS encrypted Lorien boss cleanup, reward ordering and late kill rejection, CMD39 before CMD117={(!freeGoldCard)}");
+                    break;
+                }
                 for (int i = 0; i < room.Body[16]; i++)
                 {
                     int offset = 17 + 16 * i;
                     int spawn = BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset + 2));
-                    if (monsters.Single(m => m.SpawnOrder == spawn).Team != 100) continue;
+                    var targetMob = spawn < 10000 ? monsters.Single(m => m.SpawnOrder == spawn)
+                        : new TutorialMonster(BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset + 8)), room.Body[offset + 12],
+                            room.Body[offset + 13], 100, spawn);
+                    if (targetMob.Team != 100) continue;
                     ushort uid = BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(offset + 6));
-                    await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(uid));
-                    await client.ReadUntil(0, 38);
+                    targetMob = targetMob with { Level = room.Body[offset + 12], Kind = room.Body[offset + 13] };
+                    var previousOwner = ReloadAdventurer();
+                    var expectedExp = killEconomy.SoloMonsterExperience(dungeon, 0, targetMob, previousOwner.Character.Level,
+                        store.MonsterRewards, freeGoldCard);
+                    var killFields = NativeNetworkGlobalTutorialSelfTest.DieMonster(uid, suppressDrops: ticketRequired);
+                    int materialBefore = previousOwner.State.Items.Where(item => item.Location == "main" && item.ItemId == 3080).Sum(item => item.Count);
+                    int materialDelta = ticketRequired && targetMob.Id == 1 && materialBefore < 3 ? Math.Min(2, 3 - materialBefore) : 0;
+                    if (!testedKillRetry)
+                    {
+                        using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                            { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                        db.Open(); using var fault = db.CreateCommand();
+                        fault.CommandText = "CREATE TRIGGER fail_hunting_exp BEFORE UPDATE OF document ON character_world_state BEGIN SELECT RAISE(ABORT,'isolated'); END";
+                        fault.ExecuteNonQuery();
+                        try
+                        {
+                            int beforeFault = client.Seen.Count;
+                            await client.Send(39, killFields); await client.ReadUntil(1, 39);
+                            var rolledBack = ReloadAdventurer().State;
+                            Check(!client.Seen.Skip(beforeFault).Any(p => p.Class == 0 && p.Id is 14 or 37 or 38)
+                                && rolledBack.Experience == previousOwner.State.Experience
+                                && rolledBack.Items.Where(item => item.Location == "main" && item.ItemId == 3080).Sum(item => item.Count) == materialBefore,
+                                "a failed kill transaction rolls back quest materials and EXP before reporting the death");
+                        }
+                        finally { fault.CommandText = "DROP TRIGGER fail_hunting_exp"; fault.ExecuteNonQuery(); }
+                    }
+                    int beforeKill = client.Seen.Count;
+                    await client.Send(39, killFields);
+                    var expPacket = await client.ReadUntil(0, 37);
+                    var notification = await client.ReadUntil(0, 38);
+                    var materialUpdates = client.Seen.Skip(beforeKill).Where(p => p.Class == 0 && p.Id == 14
+                        && p.Body.Length >= 13 && BinaryPrimitives.ReadInt32LittleEndian(p.Body.AsSpan(5)) == 3080).ToList();
+                    Check(materialUpdates.Count == (materialDelta > 0 ? 1 : 0)
+                        && (materialDelta == 0 || BinaryPrimitives.ReadInt32LittleEndian(materialUpdates[0].Body.AsSpan(9)) == materialBefore + materialDelta)
+                        && ReloadAdventurer().State.Items.Where(item => item.Location == "main" && item.ItemId == 3080)
+                            .Sum(item => item.Count) == materialBefore + materialDelta,
+                        "only the selected PVF realm's matching quest yields a persisted, capped quest stack on a legitimate death");
+                    if (materialDelta > 0) questMaterialKills++;
+                    int totalXp = checked(previousOwner.State.Experience + expectedExp.Total);
+                    Check(BinaryPrimitives.ReadInt32LittleEndian(expPacket.Body.AsSpan(1)) == totalXp
+                        && BinaryPrimitives.ReadInt32LittleEndian(expPacket.Body.AsSpan(33)) == expectedExp.WeekendBonus
+                        && ReloadAdventurer().State.Experience == totalXp, "kill EXP and event category agree with the committed character");
+                    int role = NativeDungeonKillStatistics.MonsterRole(room.Body[offset + 13]);
+                    if (ticketRequired)
+                    {
+                        Check(notification.Body[2] == 0, "the ticket fixture requested a death without random drops");
+                        byte key = notification.Body[4];
+                        if (role == 1)
+                        {
+                            var sync = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_KEY_COUNT);
+                            Check(sync.Body[0] == key && (key == lastKeyCount || key == unchecked((byte)(lastKeyCount + 1))),
+                                "champion NOTI38 and NOTI50 carry the same dungeon counter");
+                            lastKeyCount = key;
+                            championKills++;
+                        }
+                        else Check(key == (role == 0 ? byte.MaxValue : lastKeyCount),
+                            "ordinary monsters use the sentinel and other ranked monsters retain the current key count");
+                    }
+                    if (!testedKillRetry)
+                    {
+                        await client.Send(39, killFields); await client.ReadUntil(1, 39);
+                        Check(ReloadAdventurer().State.Experience == totalXp, "repeated kill cannot grant a second experience award");
+                        testedKillRetry = true;
+                    }
                 }
                 if (step == destinations.Count) break;
+                if (ticketRequired && step == 0)
+                    Check(Enumerable.Range(0, room.Body[16]).Count(i =>
+                        BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(19 + 16 * i)) == 10000) == 1,
+                        "the enabled PVF event emits one additional killable actor with its full client spawn position");
                 var next = destinations[step];
+                if (ticketRequired && step == 0)
+                {
+                    await client.Send(45, NativeNetworkGlobalTutorialSelfTest.Move(scene.BossX, scene.BossY));
+                    Check((await client.ReadUntil(1, 45)).Body.AsSpan().StartsWith(new byte[] { 0, 7 }),
+                        "the cleared start room refuses the boss door while the bound seal monster is alive");
+                }
                 var move = NativeNetworkGlobalTutorialSelfTest.Move(next.X, next.Y);
                 if (step == 0)
                 {
@@ -585,23 +878,83 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     destinations.Insert(2, next);
                 }
             }
-            await client.ReadUntil(0, 31);
+            if (ticketRequired)
+            {
+                await client.ReadUntil(0, 31);
+                Check(championKills >= 2, "two PVF-assigned champions reached the network death path");
+                Check(questMaterialKills == 2, "two eligible kills fill the light-realm mission reward to its three-item cap");
+                ushort survivingUid = BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(23));
+                await client.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(survivingUid));
+                var staleDeath = await client.ReadUntil(1, 39);
+                Check(staleDeath.Body.AsSpan().StartsWith(TutorialCombatPackets.RejectedDieMonster(survivingUid)),
+                    "a surviving mob report after the victory notification receives the native rejection");
+            }
             using var report = new PacketWriter();
-            report.Byte(1); report.U16(1); report.Byte(1); report.U16(1); report.U32(0); report.Byte(95);
+            report.Byte(0); report.U16(37); report.Byte(1); report.U16(1); report.U32(0); report.Byte(95);
             report.Byte(95); report.I32(1); report.I32(0); report.Zeros(20); report.Byte(0);
+            var beforeResult = ReloadAdventurer();
+            void RewardFault(bool enable)
+            {
+                using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                db.Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = enable
+                    ? "CREATE TRIGGER fail_clear_prepare BEFORE INSERT ON native_dungeon_rounds BEGIN SELECT RAISE(ABORT,'isolated reward fault'); END"
+                    : "DROP TRIGGER fail_clear_prepare";
+                cmd.ExecuteNonQuery();
+            }
+            if (!ticketRequired) RewardFault(true);
             await client.Send(46, report.ToArray());
             var score = await client.ReadUntil(0, 34);
             Check(score.Body[6] == 95 && BinaryPrimitives.ReadUInt16LittleEndian(score.Body.AsSpan(9)) == WorldUid(client.Seen)
                 && score.Body[15] == 1, "score notification contains the selected character and saved personal record");
+            if (!ticketRequired)
+            {
+                try
+                {
+                    await Barrier(client);
+                    var afterScore = ReloadAdventurer();
+                    Check(afterScore.State.DungeonBestTimes.Single().Milliseconds == BinaryPrimitives.ReadInt32LittleEndian(score.Body.AsSpan(1))
+                        && afterScore.State.Experience == beforeResult.State.Experience
+                        && afterScore.State.Money == beforeResult.State.Money
+                        && !afterScore.State.DungeonPermissions!.ContainsKey(1)
+                        && !store.PendingDungeonRounds(adventurer.Account.Id, leveling.Character.Id).Any()
+                        && !client.Seen.Skip(started).Any(p => p.Class == 0 && p.Id == 35),
+                        "a failed reward transaction still publishes the recorded score and rolls back all reward effects");
+                }
+                finally { RewardFault(false); }
+                if (freeGoldCard)
+                {
+                    byte[] replay = report.ToArray();
+                    replay[11] = 0; // Different submitted rank after scoring.
+                    await client.Send(46, replay);
+                }
+                // For the ordinary fee case the original 15-second timer must deliver the reward unaided.
+            }
             var reward = await client.ReadUntil(0, 35);
             var pending = store.PendingDungeonRounds(adventurer.Account.Id, leveling.Character.Id).Single();
             var round = store.LoadDungeonRound(pending.RunId, archive);
             var member = round.Document.Members[0]!;
+            Check(round.Document.Result.RankPoint == 95 && client.Seen.Skip(started).Count(p => p.Class == 0 && p.Id == 34) == 1,
+                "the accepted score survives reward recovery and is sent once");
             var credit = round.Document.ExperienceCredits.Single();
             uint bonus = checked((uint)((ulong)member.Experience.Components[0] * (uint)extraExpPercent / 100));
             Check(reward.Body[16] == (extraExpPercent == 0 ? 0 : 1)
                 && member.Experience.Components[4] == bonus && BinaryPrimitives.ReadUInt32LittleEndian(reward.Body.AsSpan(17)) == bonus,
                 "native extra EXP event uses its configured percentage in the committed round and reward preview");
+            uint burningExp = ticketRequired ? member.Experience.Components[0] * 45 / 100 : 0;
+            Check(member.Experience.Components[18] == burningExp
+                && BinaryPrimitives.ReadUInt32LittleEndian(reward.Body.AsSpan(73)) == burningExp,
+                "burning fatigue uses the independent PVF tier in both the reward snapshot and NOTI35");
+            if (ticketRequired)
+            {
+                foreach (ushort threshold in new ushort[] { 2, 3 })
+                    Check(client.Seen.Any(p => p.Class == 0 && p.Id == (ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE
+                        && BinaryPrimitives.ReadUInt16LittleEndian(p.Body) == 1
+                        && BinaryPrimitives.ReadUInt16LittleEndian(p.Body.AsSpan(4)) == threshold),
+                        "admission and first-time movement publish the independently committed fatigue refill");
+            }
             Check(round.Document.Cards.Phase == 2 && credit.Requested > 0 && credit.Requested == member.Experience.Total
                 && credit.AfterExperience == store.LoadCharacter(adventurer.Account.Id, leveling.Character.Id, templates[0], archive).State.Experience
                 && BinaryPrimitives.ReadUInt32LittleEndian(reward.Body) == member.Experience.Components[0],
@@ -615,9 +968,14 @@ internal static class NativeNetworkDungeonReturnSelfTest
             Check(configuredFee > 0 && member.PaidCost == expectedFee
                 && BinaryPrimitives.ReadInt32LittleEndian(reward.Body.AsSpan(feeOffset)) == expectedFee,
                 "configured gold card fee matches the saved round and the client's preview");
+            var unlocked = await client.ReadUntil(0, 5);
+            Check(unlocked.Body.AsSpan(0, 5).SequenceEqual(new byte[] { 1, 0, 1, 0, 1 })
+                && member.UnlockedDifficulty == 1 && ReloadAdventurer().State.DungeonPermissions![1] == 1,
+                "normal clear persists Lorien permission and sends the one-dungeon update after reward preview");
             int ended = client.Seen.Count;
             await client.Send(46, report.ToArray()); await Barrier(client);
-            Check(!client.Seen.Skip(ended).Any(p => p.Class == 0 && p.Id is 34 or 35), "a repeated result cannot republish score or rewards");
+            Check(!client.Seen.Skip(ended).Any(p => p.Class == 0 && p.Id is 5 or 34 or 35),
+                "a repeated result cannot republish score, rewards or dungeon permission");
             await client.Send(69, []); await client.ReadUntil(1, 69);
             await client.Send(70, []); await client.ReadUntil(1, 70);
             await client.Send(71, [0, 1]); await client.ReadUntil(1, 71);
@@ -625,6 +983,17 @@ internal static class NativeNetworkDungeonReturnSelfTest
             await Barrier(client);
             var settled = store.LoadDungeonRound(pending.RunId, archive);
             LoadedCharacter ReloadAdventurer() => store.LoadCharacter(adventurer.Account.Id, leveling.Character.Id, templates[0], archive);
+            void SetTestLevel(int level)
+            {
+                using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                db.Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = "UPDATE characters SET level=$level WHERE id=$id";
+                cmd.Parameters.AddWithValue("$level", level);
+                cmd.Parameters.AddWithValue("$id", leveling.Character.Id);
+                Check(cmd.ExecuteNonQuery() == 1, "set isolated dungeon penalty level");
+            }
             var paidOwner = ReloadAdventurer();
             Check(settled.Settled && settled.Document.Cards.Owners[0][1] == 0 && settled.Document.Cards.Owners[1][2] == 0
                 && paidOwner.State.Money == 1500 - expectedFee + member.Normal.Gold + member.Paid.Gold,
@@ -635,21 +1004,110 @@ internal static class NativeNetworkDungeonReturnSelfTest
             Console.WriteLine($"PASS encrypted ordinary solo score, EXP, reward preview, card selection, payout and replay (free gold card={freeGoldCard}, fee={expectedFee})");
             await client.Send(33, [33,0,102,0,0]);
             Check((await client.ReadUntil(1, 33)).Body[0] == 1, "client's Lorien-clear quest event is accepted");
-            await client.Send(42, []); await client.ReadUntil(0, 24); await Barrier(client);
+            int beforeChoice = client.Seen.Count;
+            await client.Send(72, [2, 2]);
+            Check((await client.ReadUntil(1, 72)).Body.AsSpan().StartsWith(new byte[] { 1, 2, 2 }),
+                "the original client's request 2 receives its EPLP selection broadcast");
+            await client.Send(72, [1, 3]); await client.ReadUntil(1, 72);
+            await Barrier(client);
+            Check(NoReturn(client.Seen.Skip(beforeChoice)), "a menu update and command 3 leave the completed party in its room");
+            await client.Send(72, [1, 2]);
+            Check((await client.ReadUntil(1, 72)).Body.AsSpan().StartsWith(new byte[] { 1, 1, 2 }), "confirm return to town");
+            int afterChoice = client.Seen.Count;
+            await client.Send(72, [1, 2]); await client.ReadUntil(0, 24); await Barrier(client);
+            Check(!client.Seen.Skip(afterChoice).Any(packet => packet.Class == 1 && packet.Id == 72),
+                "a duplicate selection cannot restart the committed town-return timer");
             await client.Send(34, [34,0,102,0,255,255,1,0]);
             Check((await client.ReadUntil(1, 34)).Body[0] == 1, "turn in the actual quest after returning to town");
             var offers = await client.ReadUntil(0, 21);
             Check(Enumerable.Range(0, BinaryPrimitives.ReadUInt16LittleEndian(offers.Body.AsSpan(1))).Any(i =>
                 BinaryPrimitives.ReadUInt16LittleEndian(offers.Body.AsSpan(3 + i * 2)) == 103), "quest 103 is offered after quest 102 is claimed");
             var saved = store.LoadCharacter(adventurer.Account.Id, leveling.Character.Id, templates[0], archive);
-            int chargedRooms = destinations.Append((scene.StartX, scene.StartY)).Distinct().Count();
+            // The light-server fixture entered the first room once before abandoning that run.
+            int chargedRooms = destinations.Append((scene.StartX, scene.StartY)).Distinct().Count() + (ticketRequired ? 1 : 0);
             Check(saved.State.ClearedQuests[102] == 1 && saved.State.DungeonBestTimes.Any(time => time.DungeonId == 1)
                 && saved.State.UsedFatigue == leveling.State.UsedFatigue + chargedRooms
-                && saved.State.Fatigue == leveling.State.Fatigue + chargedRooms
+                && saved.State.Fatigue == leveling.State.Fatigue + chargedRooms - (ticketRequired ? 2 : 0)
                 && saved.State.LuckPoint == Math.Clamp(leveling.State.LuckPoint!.Value + NativeLuckRules.Load(archive).PointPerFatigue * chargedRooms, 0, 99999)
                 && saved.State.Area == 2, "Lorien persists quest completion, best time, and one charge per newly entered room");
             Console.WriteLine("PASS encrypted Lorien gate, fixed difficulty, room traversal, boss clear, score, town return and quest 102 turn-in");
+            if (!ticketRequired && !freeGoldCard)
+            {
+                SetTestLevel(17);
+                await client.Send(15, []); await client.ReadUntil(0, 27);
+                await client.Send(16, [1, 0, 0, 0, 0]); await client.ReadUntil(0, 29);
+                int at17 = client.Seen.Count;
+                await client.Send(42, []); await client.ReadUntil(0, 24); await Barrier(client);
+                Check(!client.Seen.Skip(at17).Any(packet => packet.Class == 0 && packet.Id == 33)
+                    && ReloadAdventurer().State.Stamina == 100, "level 17 leaves without weakness");
+                SetTestLevel(18);
+                using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                db.Open(); using var cmd = db.CreateCommand();
+                cmd.CommandText = "INSERT INTO gm_manifest(m_id,level) VALUES($gm,1)";
+                cmd.Parameters.AddWithValue("$gm", adventurer.Account.Id);
+                cmd.ExecuteNonQuery();
+                await client.Send(107, [0]);
+                await client.Send(15, []); await client.ReadUntil(0, 27);
+                await client.Send(16, [1, 0, 0, 0, 0]); await client.ReadUntil(0, 29);
+                int inGmMode = client.Seen.Count;
+                await client.Send(42, []); await client.ReadUntil(0, 24); await Barrier(client);
+                Check(!client.Seen.Skip(inGmMode).Any(packet => packet.Class == 0 && packet.Id == 33)
+                    && ReloadAdventurer().State.Stamina == 100, "level 18 with active GM mode is exempt");
+                await client.Send(107, [0]);
+                await client.Send(15, []); await client.ReadUntil(0, 27);
+                await client.Send(16, [1, 0, 0, 0, 0]); await client.ReadUntil(0, 29);
+                await client.Send(37, new byte[8]); await client.ReadUntil(1, 37);
+                await client.Send(40, [1, 0, 2, 0]); await client.ReadUntil(0, 32);
+                ushort uid = WorldUid(client.Seen);
+                await client.Send(41, [(byte)uid, (byte)(uid >> 8)]);
+                Check((await client.ReadUntil(1, 41)).Body.AsSpan().StartsWith(new byte[] { 0, 17 }), "empty wallet refuses revival");
+                cmd.CommandText = "CREATE TRIGGER fail_stamina BEFORE UPDATE OF document ON character_world_state WHEN json_extract(NEW.document,'$.Stamina')=10 BEGIN SELECT RAISE(ABORT,'isolated'); END";
+                cmd.ExecuteNonQuery();
+                try
+                {
+                    while (true)
+                    {
+                        lock (log)
+                            if (log.ToString().Contains("SOLO_GIVEUP write-retry")) break;
+                        await Task.Delay(25, cancellation);
+                    }
+                    Check(ReloadAdventurer().State.Stamina == 100, "failed penalty write leaves old stamina intact");
+                }
+                finally { cmd.CommandText = "DROP TRIGGER fail_stamina"; cmd.ExecuteNonQuery(); }
+                int failed = client.Seen.Count;
+                await client.ReadUntil(0, 24); await Barrier(client);
+                var returned = client.Seen.Skip(failed).Where(packet => packet.Class == 0).ToList();
+                int penalty = returned.FindIndex(packet => packet.Id == 33);
+                Check(penalty > returned.FindIndex(packet => packet.Id == 24) && returned[penalty].Body[0] == 10
+                    && returned.FindIndex(packet => packet.Id == 2) > penalty && returned.Count(packet => packet.Id == 33) == 1
+                    && log.ToString().Contains("reason=solo-defeat") && ReloadAdventurer().State is { Coins: 0, Stamina: 10 },
+                    "death timeout commits one weakness after town entry and before the basic info, including a transient storage failure");
+            }
         }
+        // Earlier releases saved the clear round and its member seat without a permission field.
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "UPDATE character_world_state SET document=json_remove(document,'$.DungeonPermissions') WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$id", leveling.Character.Id);
+            Check(cmd.ExecuteNonQuery() == 1, "isolated character has a legacy permission record");
+        }
+        await using var returning = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, cancellation);
+        await returning.Login(adventurer.Login);
+        await returning.Select();
+        await Barrier(returning);
+        var list = returning.Seen.Single(packet => packet.Class == 0 && packet.Id == 5);
+        var restored = store.LoadCharacter(adventurer.Account.Id, leveling.Character.Id, templates[0], archive);
+        if (!ticketRequired && !freeGoldCard)
+        {
+            var detail = returning.Seen.Single(packet => packet.Class == 0 && packet.Id == 2 && packet.Body[0] == 1);
+            Check(restored.State.Stamina == 10 && detail.Body[95] == 10, "reselected character shows persistent weakness");
+        }
+        Check(list.Body.AsSpan(0, 5).SequenceEqual(new byte[] { 1, 0, 1, 0, 1 }) && restored.State.DungeonPermissions![1] == 1,
+            "relogin restores the legacy member's normal clear from the committed round and publishes its permission");
     }
 
     private static async Task Barrier(NativeNetworkRecoverySelfTest.Client client)

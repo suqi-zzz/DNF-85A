@@ -11,11 +11,14 @@ internal sealed record LocalAccount(int Id, string Login, byte Age, byte Sex, by
     internal bool RestingUser { get; init; }
     internal int SchoolId { get; init; }
 }
-internal readonly record struct EquipmentAppearance(int Slot, int ItemId, byte Attributes, bool Amplified = false);
+internal readonly record struct EquipmentAppearance(int Slot, int ItemId, byte Attributes, bool Amplified = false,
+    uint Expansion = 0, bool FullOverlay = false);
 internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Name, byte Job, byte GrowType, byte Level)
 {
     internal IReadOnlyList<EquipmentAppearance> EquipmentView { get; init; } = [];
     internal bool NameRestricted { get; init; }
+    internal bool RenamePending { get; init; }
+    internal int LinkedCharacter { get; init; }
     internal long MercenaryFinishTime { get; init; }
     internal bool RosterGrowAvatarVisible { get; init; }
     internal int BlacklistPoints { get; init; }
@@ -31,6 +34,8 @@ internal sealed record TutorialFlagUpdate(WorldState State, bool Changed, IReadO
 internal sealed partial class LocalStore
 {
     private readonly string _connection;
+    private readonly TimeProvider _clock;
+    private readonly NativeChannelSchedule _eventSchedule;
     private readonly NativePvfHistory _pvfHistory;
     private readonly object _gate = new();
     private readonly HashSet<string> _restrictedWords = new(StringComparer.Ordinal);
@@ -38,10 +43,18 @@ internal sealed partial class LocalStore
     internal NativeMonsterRewardTable MonsterRewards { get; }
     internal NativeClearRewardEvents ClearRewardEvents { get; }
     internal bool WeekendFatigueEvent { get; }
+    internal bool UnlimitedFatigueEvent { get; }
+    internal bool DungeonMonsterEvent { get; }
+    internal int MonsterTableRatio { get; }
+    internal bool SecretShopEvent { get; }
     internal int MaximumFatigueFactor { get; }
     internal int? SchoolMatchParameter { get; }
-    internal LocalStore(string path)
+    internal LocalStore(string path, TimeProvider? clock = null, NativeChannelSchedule? schedule = null)
     {
+        _clock = clock ?? TimeProvider.System;
+        string guildRules=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!,"cfg","guild_attendance.tbl");
+        _guildAttendancePath=File.Exists(guildRules) ? guildRules : Path.Combine(AppContext.BaseDirectory,"cfg","guild_attendance.tbl");
+        _eventSchedule = schedule ?? NativeChannelSchedule.Load(Path.GetDirectoryName(Path.GetFullPath(path))!);
         _pvfHistory = new(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, "Pvf", "History"));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         _connection = new SqliteConnectionStringBuilder { DataSource = path, ForeignKeys = true }.ToString();
@@ -79,7 +92,20 @@ internal sealed partial class LocalStore
               age INTEGER NOT NULL, sex INTEGER NOT NULL, slot_limit INTEGER NOT NULL DEFAULT 18,
               created_utc INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS allow_proxy_user(m_id INTEGER PRIMARY KEY REFERENCES accounts(id));
+            CREATE TABLE IF NOT EXISTS account_cargo(m_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+                capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 56),
+                money INTEGER NOT NULL CHECK(money BETWEEN 0 AND 2147483647)) STRICT;
+            CREATE TABLE IF NOT EXISTS account_cargo_items(m_id INTEGER NOT NULL REFERENCES account_cargo(m_id),
+                slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 55), document TEXT NOT NULL, PRIMARY KEY(m_id,slot)) STRICT;
             CREATE TABLE IF NOT EXISTS member_login(m_id INTEGER PRIMARY KEY REFERENCES accounts(id), school_id INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE TABLE IF NOT EXISTS member_avatar_coin(m_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+                avatar_coin INTEGER NOT NULL CHECK(avatar_coin BETWEEN 0 AND 4294967295)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_kiri_purchases(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),archive TEXT NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_attendance_fatigue(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+                event_day INTEGER NOT NULL, used INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS event_ingame_history(m_id INTEGER NOT NULL REFERENCES accounts(id),
+                type INTEGER NOT NULL, history_1 INTEGER NOT NULL, history_2 INTEGER NOT NULL,
+                PRIMARY KEY(m_id,type)) STRICT;
             CREATE TABLE IF NOT EXISTS login_common(m_id INTEGER PRIMARY KEY REFERENCES accounts(id),
               inform_notice BLOB NOT NULL CHECK(length(inform_notice)=16)) STRICT;
             CREATE TABLE IF NOT EXISTS member_punish_info(
@@ -93,7 +119,84 @@ internal sealed partial class LocalStore
               max_count INTEGER NOT NULL CHECK(max_count BETWEEN 0 AND 4294967295),
               sell_count INTEGER NOT NULL CHECK(sell_count BETWEEN 0 AND 4294967295)) STRICT;
             CREATE TABLE IF NOT EXISTS slang_list(slang TEXT PRIMARY KEY NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_private_store_goods(
+                character_id INTEGER NOT NULL REFERENCES characters(id), slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 13),
+                price INTEGER NOT NULL CHECK(price>=0), item TEXT NOT NULL, mail_name BLOB NOT NULL, mail_text BLOB NOT NULL,
+                PRIMARY KEY(character_id,slot)) STRICT;
             CREATE TABLE IF NOT EXISTS slang_list_name(slang TEXT PRIMARY KEY NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_marble_entry(character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                day INTEGER NOT NULL,used INTEGER NOT NULL CHECK(used BETWEEN 0 AND 255)) STRICT;
+            CREATE TABLE IF NOT EXISTS limited_shop_manager(
+                server_id INTEGER NOT NULL, ipg_no INTEGER NOT NULL, item_no INTEGER NOT NULL, item_cnt INTEGER NOT NULL CHECK(item_cnt BETWEEN 1 AND 65535),
+                cera_price INTEGER NOT NULL DEFAULT 0 CHECK(cera_price>=0), gold_price INTEGER NOT NULL DEFAULT 0 CHECK(gold_price>=0),
+                avatar_period_type INTEGER NOT NULL DEFAULT 0, total_cnt INTEGER NOT NULL CHECK(total_cnt>=-1),
+                sell_cnt INTEGER NOT NULL DEFAULT 0 CHECK(sell_cnt>=0), restrict_no INTEGER NOT NULL DEFAULT 0,
+                start_time INTEGER NOT NULL, end_time INTEGER NOT NULL,npc_idx INTEGER NOT NULL DEFAULT 0,
+                cond_charac_job INTEGER NOT NULL DEFAULT -1,cond_lev_begin INTEGER NOT NULL DEFAULT 0,cond_lev_end INTEGER NOT NULL DEFAULT 0,
+                cond_acc_create_time_begin INTEGER NOT NULL DEFAULT 0,cond_acc_create_time_end INTEGER NOT NULL DEFAULT 0,
+                cond_cha_create_time_begin INTEGER NOT NULL DEFAULT 0,cond_cha_create_time_end INTEGER NOT NULL DEFAULT 0,
+                status_flag INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(server_id,ipg_no)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_fair_pvp_skill(character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                document TEXT NOT NULL CHECK(json_valid(document))) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild(id INTEGER PRIMARY KEY, name BLOB NOT NULL UNIQUE,
+                address TEXT NOT NULL, master INTEGER NOT NULL UNIQUE REFERENCES characters(id), created_utc INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_departure(character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                guild_id INTEGER NOT NULL, departed_utc INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_expired(id INTEGER PRIMARY KEY,name BLOB NOT NULL,address TEXT NOT NULL,
+                master INTEGER NOT NULL,created_utc INTEGER NOT NULL,expired_utc INTEGER NOT NULL,level INTEGER NOT NULL,
+                fund INTEGER NOT NULL,experience INTEGER NOT NULL,skill_points INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS death_tower_best(
+                dungeon INTEGER NOT NULL, character_id INTEGER NOT NULL REFERENCES characters(id),
+                name BLOB NOT NULL, job INTEGER NOT NULL, growth INTEGER NOT NULL,
+                stage INTEGER NOT NULL, elapsed INTEGER NOT NULL,
+                PRIMARY KEY(dungeon,character_id)) STRICT;
+            CREATE UNIQUE INDEX IF NOT EXISTS native_guild_address ON native_guild(address COLLATE NOCASE) WHERE address<>'';
+            CREATE TABLE IF NOT EXISTS native_guild_member(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+                guild_id INTEGER NOT NULL REFERENCES native_guild(id), joined_utc INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_grade(character_id INTEGER PRIMARY KEY REFERENCES native_guild_member(character_id) ON DELETE CASCADE,
+                grade INTEGER NOT NULL CHECK(grade BETWEEN 0 AND 255 AND grade<>1)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_member_memo(character_id INTEGER PRIMARY KEY REFERENCES native_guild_member(character_id) ON DELETE CASCADE,
+                memo BLOB NOT NULL CHECK(length(memo)<=20)) STRICT;
+            CREATE VIEW IF NOT EXISTS native_guild_roles AS
+                SELECT m.character_id,m.guild_id,CASE WHEN g.master=m.character_id THEN 1 ELSE COALESCE(r.grade,0) END AS grade
+                FROM native_guild_member m JOIN native_guild g ON g.id=m.guild_id LEFT JOIN native_guild_grade r USING(character_id);
+            CREATE TABLE IF NOT EXISTS native_guild_application(character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                guild_id INTEGER NOT NULL REFERENCES native_guild(id), memo BLOB NOT NULL, created_utc INTEGER NOT NULL) STRICT;
+            CREATE INDEX IF NOT EXISTS native_guild_applications_by_guild ON native_guild_application(guild_id,created_utc);
+            CREATE TRIGGER IF NOT EXISTS native_guild_clear_application AFTER INSERT ON native_guild_member
+                BEGIN DELETE FROM native_guild_application WHERE character_id=NEW.character_id; END;
+            CREATE TABLE IF NOT EXISTS member_relations(
+                upper_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+                lower_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                lower_level INTEGER NOT NULL CHECK(lower_level BETWEEN 1 AND 255),
+                experience INTEGER NOT NULL DEFAULT 0 CHECK(experience>=0),
+                joined_utc INTEGER NOT NULL,
+                UNIQUE(upper_id,lower_id)) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_member_relations_upper ON member_relations(upper_id,lower_id);
+            CREATE TABLE IF NOT EXISTS member_relation_dates(
+                character_id INTEGER PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+                joined INTEGER NOT NULL DEFAULT 0,
+                departed INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_finance(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id),
+                fund INTEGER NOT NULL DEFAULT 0 CHECK(fund>=0), level INTEGER NOT NULL DEFAULT 1) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_progress(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id),
+                experience INTEGER NOT NULL DEFAULT 0 CHECK(experience>=0), skill_points INTEGER NOT NULL DEFAULT 0 CHECK(skill_points>=0)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_profile(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id) ON DELETE CASCADE,
+                guild_points INTEGER NOT NULL DEFAULT 0, rank INTEGER NOT NULL DEFAULT 0 CHECK(rank BETWEEN 0 AND 255),
+                message BLOB NOT NULL DEFAULT X'' CHECK(length(message)<=100),
+                power_side INTEGER NOT NULL DEFAULT 0 CHECK(power_side BETWEEN 0 AND 255),
+                power_join_count INTEGER NOT NULL DEFAULT 0 CHECK(power_join_count BETWEEN 0 AND 255)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_skill(guild_id INTEGER NOT NULL REFERENCES native_guild(id) ON DELETE CASCADE,
+                skill_id INTEGER NOT NULL, level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 255),
+                PRIMARY KEY(guild_id,skill_id)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_attendance(guild_id INTEGER NOT NULL REFERENCES native_guild(id) ON DELETE CASCADE,
+                character_id INTEGER NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(guild_id,day,character_id)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_last_play(character_id INTEGER PRIMARY KEY REFERENCES native_guild_member(character_id) ON DELETE CASCADE,
+                logout_utc INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_memo(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL REFERENCES native_guild(id), author INTEGER NOT NULL REFERENCES characters(id),
+                name BLOB NOT NULL, job INTEGER NOT NULL, text BLOB NOT NULL, created_utc INTEGER NOT NULL) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_native_guild_memo ON native_guild_memo(guild_id,id);
             CREATE TABLE IF NOT EXISTS account_game_etc_options(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
               option BLOB NOT NULL CHECK(length(option)=76));
             CREATE TABLE IF NOT EXISTS account_quick_chat_options(account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
@@ -110,10 +213,27 @@ internal sealed partial class LocalStore
             CREATE TABLE IF NOT EXISTS character_items(id INTEGER PRIMARY KEY AUTOINCREMENT,
               character_id INTEGER NOT NULL REFERENCES characters(id), location TEXT NOT NULL, slot INTEGER NOT NULL,
               item_id INTEGER NOT NULL, count INTEGER NOT NULL, UNIQUE(character_id,location,slot));
+            CREATE TABLE IF NOT EXISTS creature_item_ids(ui_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                charac_no INTEGER NOT NULL REFERENCES characters(id)) STRICT;
+            CREATE TABLE IF NOT EXISTS avatar_item_ids(ui_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_id INTEGER NOT NULL REFERENCES characters(id)) STRICT;
             CREATE TABLE IF NOT EXISTS character_deletions(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               original_slot INTEGER NOT NULL, deleted_utc INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS character_pending_rename(character_id INTEGER PRIMARY KEY REFERENCES characters(id));
+            CREATE TABLE IF NOT EXISTS character_links(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+                partner INTEGER NOT NULL UNIQUE REFERENCES characters(id), CHECK(character_id<>partner));
+            CREATE TABLE IF NOT EXISTS character_striker(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
+                partner INTEGER NOT NULL REFERENCES characters(id), skill INTEGER NOT NULL, CHECK(character_id<>partner));
+            CREATE TABLE IF NOT EXISTS native_pvp_buddies(first_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+                second_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE, CHECK(first_id<second_id), PRIMARY KEY(first_id,second_id)) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_pvp_buddy_second ON native_pvp_buddies(second_id);
+            CREATE TABLE IF NOT EXISTS charac_friends(charac_no INTEGER NOT NULL REFERENCES characters(id),
+              friend_no INTEGER NOT NULL REFERENCES characters(id), PRIMARY KEY(charac_no,friend_no),
+              CHECK(charac_no<>friend_no)) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_charac_friends_target ON charac_friends(friend_no);
             CREATE TABLE IF NOT EXISTS character_world_state(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               format TEXT NOT NULL, document TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS charac_tower_despair_apc(charac_no INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS character_pvp_result(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               result BLOB NOT NULL CHECK(length(result)=132)) STRICT;
             CREATE TABLE IF NOT EXISTS integrated_match_pvp_score_0828(
@@ -139,6 +259,9 @@ internal sealed partial class LocalStore
             CREATE TABLE IF NOT EXISTS charac_link_bonus(charac_no INTEGER PRIMARY KEY REFERENCES characters(id),
               mercenary_start_time INTEGER NOT NULL DEFAULT 0, mercenary_finish_time INTEGER NOT NULL DEFAULT 0,
               mercenary_area INTEGER NOT NULL DEFAULT -1, mercenary_period INTEGER NOT NULL DEFAULT -1) STRICT;
+            CREATE TABLE IF NOT EXISTS native_mercenary_snapshot(
+              charac_no INTEGER PRIMARY KEY REFERENCES characters(id), pvf_hash TEXT NOT NULL,
+              level INTEGER NOT NULL, avatar INTEGER NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS character_view_options(character_id INTEGER PRIMARY KEY REFERENCES characters(id),
               grow_avatar_visible INTEGER NOT NULL CHECK(grow_avatar_visible IN (0,1)));
             CREATE TABLE IF NOT EXISTS character_tutorial_rewards(character_id INTEGER NOT NULL REFERENCES characters(id),
@@ -171,8 +294,13 @@ internal sealed partial class LocalStore
         var ceraParameter = LoadEventParameter(db, migration, 17);
         CeraBonusRate = ceraParameter is > 1000 ? 0 : ceraParameter;
         ClearRewardEvents = new(LoadEventParameter(db, migration, 16).HasValue,
-            LoadEventParameter(db, migration, 19).HasValue, LoadEventParameter(db, migration, 3) ?? 0);
+            LoadEventParameter(db, migration, 19).HasValue, LoadEventParameter(db, migration, 3) ?? 0,
+            LoadEventParameter(db, migration, 15).HasValue);
         WeekendFatigueEvent = LoadEventParameter(db, migration, 87).HasValue;
+        UnlimitedFatigueEvent = LoadEventParameter(db, migration, 1).HasValue;
+        DungeonMonsterEvent = LoadEventParameter(db, migration, 36).HasValue;
+        MonsterTableRatio = LoadEventParameter(db,migration,7) ?? 1;
+        SecretShopEvent = LoadEventParameter(db, migration, 58).HasValue;
         SchoolMatchParameter = LoadEventParameter(db, migration, 9);
         MaximumFatigueFactor = LoadEventParameter(db, migration, 2) ?? 100;
         NativeMonsterRewardTable.CreateLocalTable(db, migration, seedA21Values: !hasMonsterRewardTable);
@@ -320,8 +448,11 @@ internal sealed partial class LocalStore
             SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,
                    COALESCE(i.slot,e.value->>'Slot') AS equip_slot,COALESCE(i.item_id,e.value->>'ItemId'),
                    COALESCE(v.grow_avatar_visible,0),COALESCE(m.mercenary_finish_time,0),COALESCE(e.value->>'Attributes',0),
-                   COALESCE(e.value->>'AmplifyType',0)<>0
+                   COALESCE(e.value->>'AmplifyType',0)<>0, r.character_id IS NOT NULL, COALESCE(link.partner,0),
+                   COALESCE(e.value->>'$.Avatar.Expansion',0),COALESCE(e.value->>'$.Avatar.FullOverlay',0)
             FROM characters c
+            LEFT JOIN character_pending_rename r ON r.character_id=c.id
+            LEFT JOIN character_links link ON link.character_id=c.id
             LEFT JOIN character_world_state w ON w.character_id=c.id AND w.format='native85-world-v1'
               AND typeof(w.document)='text' AND json_valid(w.document)
             LEFT JOIN character_items i ON w.character_id IS NULL AND i.character_id=c.id
@@ -346,9 +477,10 @@ internal sealed partial class LocalStore
                 result.Add(new LocalCharacter(characterId, reader.GetInt32(1), reader.GetInt32(2),
                     name, reader.GetByte(4), reader.GetByte(5), reader.GetByte(6))
                     { EquipmentView = appearance, NameRestricted = HasRestrictedWord(name), RosterGrowAvatarVisible = reader.GetBoolean(9),
-                        MercenaryFinishTime = reader.GetInt64(10) });
+                        MercenaryFinishTime = reader.GetInt64(10), RenamePending = reader.GetBoolean(13), LinkedCharacter = reader.GetInt32(14) });
             }
-            if (!reader.IsDBNull(7)) appearance.Add(new(reader.GetInt32(7), reader.GetInt32(8), reader.GetByte(11), reader.GetBoolean(12)));
+            if (!reader.IsDBNull(7)) appearance.Add(new(reader.GetInt32(7), reader.GetInt32(8), reader.GetByte(11), reader.GetBoolean(12),
+                checked((uint)reader.GetInt64(15)),reader.GetBoolean(16)));
         }
         return result;
     }
@@ -529,6 +661,21 @@ internal sealed partial class LocalStore
     // Latin1 provides a lossless one-byte key. Match each native UTF-8 byte substring
     // exactly, even for an existing role whose original wire bytes cannot be decoded.
     private bool HasRestrictedWord(byte[] name) => HasRestrictedWord(name, _restrictedWords);
+    internal bool HasRestrictedPartyTitle(byte[] title) => HasRestrictedWord(title, _mailWords);
+    internal void FilterChat(byte[] bytes)
+    {
+        if (_mailWords.Count == 0) return;
+        var text = Encoding.Latin1.GetString(bytes);
+        var lookup = _mailWords.GetAlternateLookup<ReadOnlySpan<char>>();
+        for (int start = 0; start < bytes.Length; start++)
+            for (int length = 1; length <= Math.Min(50, bytes.Length - start); length++)
+                if (lookup.Contains(text.AsSpan(start, length)))
+                {
+                    bytes.AsSpan(start, length).Fill((byte)'*');
+                    start += length - 1;
+                    break;
+                }
+    }
     private static bool HasRestrictedWord(byte[] bytes, HashSet<string> words)
     {
         if (words.Count == 0) return false;
@@ -566,6 +713,14 @@ internal sealed partial class LocalStore
             command.CommandText = "UPDATE characters SET slot=-id WHERE id=$id AND account_id=$account AND slot>=0";
             if (command.ExecuteNonQuery() != 1) return 21;
             command.CommandText = "DELETE FROM charac_black_list WHERE charac_no=$id; DELETE FROM charac_black_info WHERE charac_no=$id";
+            command.ExecuteNonQuery();
+            command.CommandText = "DELETE FROM character_links WHERE character_id=$id OR partner=$id";
+            command.ExecuteNonQuery();
+            command.CommandText = "DELETE FROM character_striker WHERE character_id=$id OR partner=$id";
+            command.ExecuteNonQuery();
+            command.CommandText = "DELETE FROM member_relations WHERE upper_id=$id OR lower_id=$id";
+            command.ExecuteNonQuery();
+            command.CommandText = "DELETE FROM member_relation_dates WHERE character_id=$id";
             command.ExecuteNonQuery();
             transaction.Commit(); return 0;
         }

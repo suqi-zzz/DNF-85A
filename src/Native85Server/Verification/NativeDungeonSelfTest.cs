@@ -25,6 +25,20 @@ internal static class NativeDungeonSelfTest
             && worlds.AtArea(towns, 17, 0) == null && worlds.Maps[1].HasDungeon(1500) && !worlds.Maps[1].HasDungeon(3),
             "actual town dungeon gates resolve their own world map and membership");
         var catalog = NativeDungeonCatalog.For(archive); var lorien = catalog.Get(1);
+        VerifyChampionRooms(archive, fixture, worlds, towns, catalog);
+        VerifyBossRoomHunts(archive, fixture, worlds, towns, catalog);
+        var rollingStone = catalog.Get(130);
+        var saintHorn = fixture with { Character = fixture.Character with { Level = 4 },
+            State = fixture.State with { Village = 17, Area = 2 } };
+        Check(NativeSoloDungeon.CheckEntry(archive, saintHorn, rollingStone, 0) == 0,
+            "Rolling Stone admits a character above its displayed recommended range at the actual Saint Horn gate");
+        foreach (var layout in rollingStone.SoloMazeCandidates(saintHorn, 0))
+        {
+            var scene = NativeDungeonSceneLoader.Load(archive, saintHorn.Character.Job, rollingStone, layout,
+                layout.Starts[0], layout.Bosses[0]);
+            var room = new TutorialRun(scene, 1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive)).Current;
+            Check(WorldPackets.TutorialMap(scene, room).Length > 17, "Rolling Stone start room serializes its native map");
+        }
         var lorienOwner = fixture with { State = fixture.State with { Village = 1, Area = 2 } };
         Check(NativeSoloDungeon.CheckEntry(archive, lorienOwner, lorien, 0) == 0
             && NativeSoloDungeon.CheckEntry(archive, lorienOwner with { State = lorienOwner.State with { Area = 0 } }, lorien, 0) == 8
@@ -111,7 +125,9 @@ internal static class NativeDungeonSelfTest
             if (start.X != 0) Move(0, 0);
             for (int y = 1; y <= boss.Y; y++) Move(0, y);
             if (boss.X != 0) Move(boss.X, boss.Y);
-            Check(run.TryComplete() && !run.TryComplete(), "a real boss-room clear is emitted once for every selected endpoint");
+            Check(run.RecordDeath(50, 12000) && run.DefeatDue == 22000, "solo member falls before the clear notification");
+            Check(run.TryComplete() && !run.TryComplete() && run.DefeatDue == null && run.CanRevive(51),
+                "late victory cancels the fail timer, preserves the fallen member and publishes one boss-room clear");
             if (!cardRoundVerified)
             {
                 NativeDungeonCardSelfTest.Run(archive, run, fixture);
@@ -178,6 +194,138 @@ internal static class NativeDungeonSelfTest
         Console.WriteLine("PASS 普通副本多入口/Boss候选、完整加载计时、结算字段与隔离最佳时间持久化/回滚；未开放普通领奖业务");
     }
 
+    private static void VerifyBossRoomHunts(NativePvfArchive archive, LoadedCharacter owner, NativeWorldMapCatalog worlds,
+        NativeTownCatalog towns, NativeDungeonCatalog catalog)
+    {
+        foreach (int id in new[] { 35, 37 })
+        {
+            var dungeon = catalog.Get(id);
+            var gate = (from town in towns.Towns.Values from area in town.Areas.Values
+                where worlds.AtArea(towns, town.Id, area.Id)?.HasDungeon(id) == true
+                select (Village: town.Id, Area: area.Id)).First();
+            var adventurer = owner with { Character = owner.Character with { Level = (byte)dungeon.MinimumRequiredLevel },
+                State = owner.State with { Village = gate.Village, Area = gate.Area } };
+            Check(NativeSoloDungeon.CheckEntry(archive, adventurer, dungeon, 0) == 0, $"admit dungeon {id} with its boss room hunts");
+            foreach (var maze in dungeon.Mazes)
+            {
+                var start = maze.Starts[0]; var boss = maze.Bosses[0];
+                var scene = NativeDungeonSceneLoader.Load(archive, owner.Character.Job, dungeon, maze, start, boss);
+                var run = new TutorialRun(scene, 1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+                var visited = new HashSet<(int, int)>();
+                var killed = new Dictionary<int, int>();
+                bool reachedBoss = false;
+                void Explore()
+                {
+                    var cell = (X: run.Current.X, Y: run.Current.Y);
+                    visited.Add(cell);
+                    _ = WorldPackets.TutorialMap(scene, run.Current);
+                    var actors = run.Current.Monsters.Values.ToArray();
+                    Clear(run);
+                    foreach (var actor in actors) killed[actor.Id] = killed.GetValueOrDefault(actor.Id) + 1;
+                    bool open = dungeon.BossRoomHunts.All(h => killed.GetValueOrDefault(h.Monster) >= h.Required);
+                    var bossMove = new TutorialMoveMapRequest((byte)boss.X, (byte)boss.Y, 0);
+                    if (!open) Check(run.ValidateMove(bossMove) == 7, "boss door returns its native missing-condition error");
+                    else if (run.ValidateMove(bossMove) == 0)
+                    {
+                        Check(run.Move(bossMove) == 0 && WorldPackets.TutorialMap(scene, run.Current).Length > 17,
+                            "the completed seal objectives allow the real boss room to load");
+                        reachedBoss = true;
+                        return;
+                    }
+                    foreach (var step in new[] { (1, 0), (0, 1), (-1, 0), (0, -1) })
+                    {
+                        var next = (X: cell.X + step.Item1, Y: cell.Y + step.Item2);
+                        if (next == boss || visited.Contains(next) || maze.Grids.GetValueOrDefault(next) == 0) continue;
+                        if (run.Move(new((byte)next.X, (byte)next.Y, 0)) != 0) continue;
+                        Explore();
+                        if (reachedBoss) return;
+                        Check(run.Move(new((byte)cell.X, (byte)cell.Y, 0)) == 0 && run.FinishLoading(),
+                            "revisit a cleared room without respawning seal monsters");
+                    }
+                    // A branch may have killed the final seal since this room was first visited.
+                    if (run.ValidateMove(bossMove) == 0)
+                    {
+                        Check(run.Move(bossMove) == 0, "return through the now-open boss door");
+                        reachedBoss = true;
+                    }
+                }
+                Explore();
+                if (!reachedBoss)
+                {
+                    // Retrace cleared rooms after collecting a seal on a different branch.
+                    visited.Clear();
+                    Explore();
+                }
+                Check(reachedBoss && dungeon.BossRoomHunts.Count == (id == 35 ? 4 : 1)
+                    && dungeon.BossRoomHunts.All(h => killed.GetValueOrDefault(h.Monster) >= h.Required),
+                    $"all real PVF seal objectives and the boss room for dungeon {id} maze {maze.Index}");
+            }
+        }
+        Console.WriteLine("PASS ordinary Dark Elf Cemetery and Shadow Maze seal hunts, gate refusal, room revisits and boss entry");
+    }
+
+    private static void VerifyChampionRooms(NativePvfArchive archive, LoadedCharacter owner, NativeWorldMapCatalog worlds,
+        NativeTownCatalog towns, NativeDungeonCatalog catalog)
+    {
+        var dungeon = catalog.Get(3);
+        var (village, area) = (from town in towns.Towns.Values from entry in town.Areas.Values
+            where worlds.AtArea(towns, town.Id, entry.Id)?.HasDungeon(dungeon.Id) == true
+            select (town.Id, entry.Id)).First();
+        var character = owner with { Character = owner.Character with { Level = checked((byte)dungeon.MinimumRequiredLevel) },
+            State = owner.State with { Village = village, Area = area } };
+        Check(dungeon.Champions[0] > 0 && NativeSoloDungeon.CheckEntry(archive, character, dungeon, 0) == 0,
+            "ordinary Mirkwood admits a character at its real world gate with a positive champion rate");
+        var maze = dungeon.SoloMazeCandidates(character, 0).First();
+        var scene = NativeDungeonSceneLoader.Load(archive, character.Character.Job, dungeon, maze, maze.Starts[0], maze.Bosses[0],
+            NativeMapCatalog.For(archive));
+        var run = new TutorialRun(scene, 1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+        Check(WorldPackets.TutorialMap(scene, run.Current).Length > 17 && run.Current.EnemiesRemaining > 0,
+            "Mirkwood's initial map publishes its real monster roster");
+        foreach (int dungeonId in new[] { 8, 11 })
+        {
+            var eventDungeon = catalog.Get(dungeonId);
+            var gate = (from candidateTown in towns.Towns.Values from entry in candidateTown.Areas.Values
+                where worlds.AtArea(towns, candidateTown.Id, entry.Id)?.HasDungeon(dungeonId) == true
+                select (Village: candidateTown.Id, Area: entry.Id)).First();
+            var adventurer = owner with { Character = owner.Character with { Level = checked((byte)eventDungeon.MinimumRequiredLevel) },
+                State = owner.State with { Village = gate.Village, Area = gate.Area } };
+            Check(eventDungeon.EventMonsters.Count > 0 && NativeSoloDungeon.CheckEntry(archive, adventurer, eventDungeon, 0) == 0,
+                $"native dungeon {dungeonId} can be selected at its own gate with an event monster section");
+            var eventMaze = eventDungeon.SoloMazeCandidates(adventurer, 0).First();
+            var inactive = NativeDungeonSceneLoader.Load(archive, adventurer.Character.Job, eventDungeon, eventMaze,
+                eventMaze.Starts[0], eventMaze.Bosses[0]);
+            var entered = new TutorialRun(inactive, 1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+            Check(inactive.EventMonsters.Count == 0 && WorldPackets.TutorialMap(inactive, entered.Current).Length > 17,
+                $"inactive event publishes an ordinary initial room in dungeon {dungeonId}");
+        }
+
+        var normal = new TutorialMonster(1, 1, 0, 100, 0);
+        var named = normal with { Id = 50000, SpawnOrder = 1 };
+        var boss = normal with { Id = 2, Kind = 3, SpawnOrder = 2 };
+        var box = normal with { Id = 1, Kind = 1, SpawnOrder = 0, SpecialObjectIndex = 4 };
+        var scripted = normal with { Kind = 2, SpawnOrder = 3 };
+        var source = new[] { normal, named, boss, scripted, box };
+        Dictionary<ushort, TutorialMonster> Roster() => source.Select((m, i) => (Uid: (ushort)(i + 1), m)).ToDictionary(x => x.Uid, x => x.m);
+        var fixedRoom = Roster();
+        TutorialRun.PromoteChampions(fixedRoom, new(0, true), 1000, 2, 2, new NativeLibcRandom(5));
+        Check(fixedRoom[1] == normal, "fixed champion rooms suppress the random addition");
+        TutorialRun.PromoteChampions(fixedRoom, new(9, true), 0, 2, 2, new NativeLibcRandom(5));
+        Check(fixedRoom[1].Kind == 1 && fixedRoom[2] == named && fixedRoom[3] == boss && fixedRoom[4] == scripted && fixedRoom[5] == box,
+            "fixed count only promotes eligible ordinary monsters and stops at roster exhaustion");
+        var drawn = Roster();
+        TutorialRun.PromoteChampions(drawn, new(0, false), 100, 2, 2, new NativeLibcRandom(5));
+        Check(drawn[1].Kind == 1, "positive PVF rate makes a separate random promotion");
+        int mapId = run.Current.MapId;
+        var testScene = scene with { Monsters = new Dictionary<int, TutorialMonster[]> { [mapId] = source } };
+        var room = new TutorialRoom(0, 0, mapId, 7, 10, drawn);
+        byte[] packet = WorldPackets.TutorialMap(testScene, room);
+        Check(packet[17 + 13] == 1 && packet[17 + 4 * 16 + 14] == 1 && packet[17 + 4 * 16 + 15] == 4
+            && room.EnemiesRemaining == 4, "START_MAP carries the promoted kind and special-object index");
+        foreach (ushort uid in new ushort[] { 1, 2, 3, 4 }) drawn.Remove(uid);
+        Check(room.Cleared && room.Monsters.Single().Value == box, "an untriggered object monster does not hold the room door closed");
+        Console.WriteLine("PASS normal champion admission and spawn, native START_MAP ranks and optional object clear");
+    }
+
     private static void VerifyBossCheckReader()
     {
         byte[] prefix = [1, 0, 0x3F, 0x8D, 0x78, 0x56, 0x34, 0x12];
@@ -212,9 +360,8 @@ internal static class NativeDungeonSelfTest
             var bosses = run.Current.Monsters.Where(pair => pair.Value.Team == 100
                 && NativeDungeonKillStatistics.MonsterRole(pair.Value.Kind) == 3).ToArray();
             Check(bosses.Length != 0, $"job {job}: actual PVF boss-room fixture contains a boss");
-            var first = new TutorialBossCheckRequest(1, bosses[0].Key, 0);
-            Check(!run.CheckBossDeath(first).Accepted && !run.CheckBossDeath(new(1, ushort.MaxValue, 0)).Accepted,
-                $"job {job}: a live boss or foreign UID cannot be confirmed");
+            Check(!run.CheckBossDeath(new(1, ushort.MaxValue, 0)).Accepted && run.BossResolutionDue == null,
+                $"job {job}: a foreign UID cannot start boss cleanup");
             foreach (var boss in bosses)
                 Check(run.TryKill(new(boss.Key, 0, 0, 0, 0, 0, 0, 0), out _),
                     $"job {job}: preserve real boss-death authority");
@@ -240,15 +387,17 @@ internal static class NativeDungeonSelfTest
             Monsters = new Dictionary<int, TutorialMonster[]> { [map] = [bossTemplate, bossTemplate] }
         };
         var multiple = new TutorialRun(twoBosses, 2000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+        Check(!multiple.CheckBossDeath(new(1, 2000, 0)).Accepted, "boss checks wait for the current room to load");
         multiple.FinishLoading();
         Check(multiple.TryKill(new(2000, 0, 0, 0, 0, 0, 0, 0), out _), "synthetic multi-boss fixture records its first actual death");
         var initial = multiple.CheckBossDeath(new(ushort.MaxValue, 2000, 0));
         Check(initial.Accepted && !initial.Depleted && !multiple.CheckBossDeath(new(1, 2000, 0)).Accepted
-            && !multiple.CheckBossDeath(new(1, 2001, 0)).Accepted,
-            "0xffff is audit-only; first boss acknowledgment neither depletes another live boss nor permits replay");
-        Check(multiple.TryKill(new(2001, 0, 0, 0, 0, 0, 0, 0), out _)
-            && multiple.CheckBossDeath(new(1, 2001, 0)) == new TutorialBossCheckResult(true, true),
-            "only the last actual pending boss confirmation marks the native order depleted");
+            && multiple.BossResolutionDue == null, "the first of two bosses does not arm cleanup");
+        Check(multiple.CheckBossDeath(new(1, 2001, 0)) == new TutorialBossCheckResult(true, true)
+            && multiple.BossResolutionDue.HasValue && multiple.Current.Monsters.ContainsKey(2001),
+            "a matching confirmation before CMD39 arms cleanup without immediately removing the boss");
+        Check(multiple.TryKill(new(2001, 0, 0, 0, 0, 0, 0, 0), out _) && multiple.TryComplete()
+            && multiple.BossResolutionDue == null, "a clear during the grace period cancels the old room timer");
         Console.WriteLine("PASS native CMD117 reported-word/UID ownership, pre-clear boss confirmation and replay across all 12 jobs; multi-boss depletion and 0xffff audit semantics");
     }
 

@@ -27,10 +27,17 @@ internal sealed class NativeItemFactory
     internal WorldItem CreateDefault(NativeItemDefinition definition, int count, int slot, int? addInfo = null)
         => CreateDefaultCore(definition, count, slot, true, addInfo);
 
+    internal WorldItem CreateRandomOptionEquipment(NativeItemDefinition definition,int slot,NativeEquipmentOptions? options)
+    {
+        if(!definition.RandomOption || definition.Stackable || definition.InventoryCategory!=1)
+            throw new InvalidDataException("随机词条装备原型不匹配。");
+        return CreateDefaultCore(definition,1,slot,true,null,true) with { RandomOptions=options };
+    }
+
     // Native creation precedes inventory preflight. A pending oversized stack
     // remains an insertion attempt; it must never enter an owned WorldState.
-    internal WorldItem CreateDefaultForInventoryAttempt(NativeItemDefinition definition, int count)
-        => CreateDefaultCore(definition, count, 0, false);
+    internal WorldItem CreateDefaultForInventoryAttempt(NativeItemDefinition definition, int count, int? addInfo = null)
+        => CreateDefaultCore(definition, count, 0, false, addInfo);
 
     internal NativeMonsterStackableCreation CreateMonsterStackable(
         NativeItemDefinition definition, int count, int slot = 0)
@@ -58,6 +65,19 @@ internal sealed class NativeItemFactory
             NativeEquipmentUpgradeRules.For(archive, amplified: true), _random.GetRandInt);
         int randomValue = _random.GetRandInt(100);
         return item with { Durability = DamagedEndurance(definition.Durability, damagedEquipmentRatio, randomValue) };
+    }
+
+    internal WorldItem CreateFarmingEquipment(NativeItemDefinition definition,int level,NativePvfArchive archive,
+        NativeItemFarmingRules farming,NativeMonsterGeneratorRandom upgradeRandom)
+    {
+        var item=definition.RandomOption ? CreateRandomOptionEquipment(definition,0,null) : CreateDefault(definition,1,0);
+        item=NativeAmplificationCatalog.For(archive).GenerateDropOption(definition,item,NativeEquipmentUpgradeRules.For(archive,true),_random.GetRandInt);
+        int durability=DamagedEndurance(definition.Durability,farming.DamagedEquipmentRatio,_random.GetRandInt(100));
+        int levelDifference=level-definition.Grade;
+        int quality=farming.GenerateEquipmentGrade(levelDifference,limit=>upgradeRandom.Draw(0,limit));
+        int upgrade=definition.CanNormalUpgrade && item.AmplifyType==0 ?
+            farming.GenerateUpgrade(definition.Rarity,levelDifference,limit=>upgradeRandom.Draw(0,limit)) : 0;
+        return item with {AdditionalInfo=quality,Durability=durability,Attributes=(byte)(Math.Max(0,upgrade)&31)};
     }
 
     internal WorldItem CreateMonsterEquipment(NativeItemDefinition definition, int rarity,
@@ -97,12 +117,12 @@ internal sealed class NativeItemFactory
     }
 
     private WorldItem CreateDefaultCore(NativeItemDefinition definition, int count, int slot, bool enforceStackLimit,
-        int? addInfo = null)
+        int? addInfo = null, bool allowRandomOption=false)
     {
         if (count <= 0 || enforceStackLimit && count > definition.StackLimit || !definition.Stackable && count != 1)
             throw new InvalidDataException("原生物品创建数量与类型不符。");
         if (definition.InventoryCategory is 5 or 6 or 8
-            || definition.InventoryCategory == 7 && definition.StackableType != "[feed]" || definition.RandomOption)
+            || definition.InventoryCategory == 7 && !definition.IsSupportedCreatureSupply || definition.RandomOption && !allowRandomOption)
             throw new InvalidDataException("该物品须由独立宠物、时装或随机词条创建 owner 处理。");
         lock (_gate)
         {

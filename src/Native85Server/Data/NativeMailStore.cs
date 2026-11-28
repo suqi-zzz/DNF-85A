@@ -32,6 +32,9 @@ internal sealed record NativeMailClaimResult(LoadedCharacter Loaded, byte Error,
 {
     internal NativeMailIssue? AttachmentIssue { get; init; }
     internal int? CreatureSlot { get; init; }
+    internal int? AvatarSlot { get; init; }
+    internal uint? AvatarCoins { get; init; }
+    internal bool SkillStyleActivated { get; init; }
 }
 internal sealed record NativeMultiMailResult(LoadedCharacter Loaded, byte Error, NativeMailRecipient? Receiver,
     IReadOnlyList<(byte Space, short Slot)> ChangedSlots);
@@ -157,9 +160,12 @@ internal sealed partial class LocalStore
             try
             {
                 item = JsonSerializer.Deserialize<WorldItem>(row.GetString(6));
-                if (item == null || item.ItemId <= 0 || item.Count <= 0 || item.StackLimit <= 0 || item.Count > item.StackLimit
+                if (item == null || item.ItemId <= 0 || item.Count <= 0 || item.StackLimit <= 0
+                    || (item.Location == "cashshop" ? item.Count > ushort.MaxValue || item.Slot != 0 : item.Count > item.StackLimit)
                     || !item.Stackable && item.Count != 1 || item.Durability is < 0 or > ushort.MaxValue
-                    || item.Slot < 0 || item.Location is not ("mail" or "main" or "equipment" or "creature")
+                    || item.Slot < 0 || item.Location is not ("mail" or "main" or "equipment" or "creature" or "cashshop" or "avatar")
+                    || (item.Avatar != null) != (item.Location == "avatar")
+                    || item.Location == "avatar" && (item.Stackable || item.AdditionalInfo <= 0 || item.Avatar?.Sockets is not { Length: 30 })
                     || item.Location == "creature" && (!item.Stackable || item.Identity != null)
                     || item.Identity is { Sequence: > 0xEA5F })
                     throw new InvalidDataException("附件物品字段不完整或无效。");
@@ -400,9 +406,10 @@ internal sealed partial class LocalStore
         var items = loaded.State.Items.ToList();
         if (hasItem)
         {
-            if (request.Space is not (0 or 7)) return Reject(23);
+            if (request.Space is not (0 or 1 or 7)) return Reject(23);
             bool creature = request.Space == 7;
-            string location = creature ? "creature" : "main";
+            bool avatar = request.Space == 1;
+            string location = avatar ? "avatar" : creature ? "creature" : "main";
             var source = items.SingleOrDefault(item => item.Location == location && item.Slot == request.Slot);
             if (source == null || source.ItemId != request.ItemId) return Reject(17);
             if (source.UnlockAtUtc.HasValue) return Reject(213);
@@ -416,14 +423,26 @@ internal sealed partial class LocalStore
             int count = source.Stackable ? request.AddInfo : 1;
             if (count <= 0 || count > source.Count || source.Identity != null && count != source.Count)
                 return Reject(17);
-            if (creature && (definition.StackableType != "[feed]" || !source.Stackable || source.Identity != null ||
+            if (creature && (!definition.IsSupportedCreatureSupply || !source.Stackable || source.Identity != null ||
                 count > definition.StackLimit)) return Reject(23);
-            attachment = source with { Count = count, Location = creature ? "creature" : "mail", Slot = 0 };
-            if (!creature && ResolveMailAttachmentStorage(attachment, definition, loaded.State.InventoryCapacity, out var reason) == null)
+            if (avatar && (definition.Avatar == null || source.Avatar is not { ExpiresUtc: 0, Sockets.Length: 30 } ||
+                source.AdditionalInfo <= 0)) return Reject(17);
+            attachment = source with { Count = count, Location = avatar || creature ? location : "mail", Slot = 0 };
+            if (!avatar && !creature && !CanStoreMailAttachment(attachment, definition, loaded.State.InventoryCapacity, out var reason))
                 return Reject(23) with { AttachmentIssue = new(0, receiver.Character.Id, "attachment-storage", reason) };
             items.Remove(source); if (source.Count > count) items.Add(source with { Count = source.Count - count });
         }
         if (request.Money > NativeGoldLimits.Load(archive).AtLevel(receiver.Character.Level)) return Reject(14);
+        if (attachment?.Avatar != null)
+        {
+            using var transfer = db.CreateCommand();
+            transfer.Transaction = tx;
+            transfer.CommandText = "UPDATE avatar_item_ids SET character_id=$to WHERE ui_id=$item AND character_id=$from";
+            transfer.Parameters.AddWithValue("$to", receiver.Character.Id);
+            transfer.Parameters.AddWithValue("$item", attachment.AdditionalInfo);
+            transfer.Parameters.AddWithValue("$from", characterId);
+            if (transfer.ExecuteNonQuery() != 1) return Reject(17);
+        }
         var updated = loaded.State with { Money = checked((int)(loaded.State.Money - debit)), Items = items.ToArray() };
         ValidateWorldState(loaded.Character, updated);
         int postalId = InsertMail(db, tx, receiver.Character.Id, characterId, loaded.Character.Name,
@@ -481,7 +500,9 @@ internal sealed partial class LocalStore
             if (row.AttachmentIssue != null) return Reject(21) with { AttachmentIssue = row.AttachmentIssue };
             if (row.Money != 0 && row.Money > NativeGoldLimits.Load(archive).AtLevel(loaded.Character.Level) - loaded.State.Money) return Reject(10);
             var updated = loaded.State with { Money = checked(loaded.State.Money + row.Money) }; var slots = new List<int>();
-            int? creatureSlot = null;
+            int? creatureSlot = null, avatarSlot = null;
+            bool skillStyleActivated = false;
+            uint? avatarCoins = null;
             if (row.Item is { ItemId: 1 } coin)
             {
                 if (coin is not { Location: "mail", Durability: 2, Stackable: true, Slot: 0,
@@ -492,26 +513,55 @@ internal sealed partial class LocalStore
                 updated = updated.CreditPaidCoins(coin.Count);
                 slots.Add(1);
             }
+            else if (row.Item is { } pottery && pottery.ItemId == NativeCeraCatalog.For(archive).AvatarCoinItem)
+            {
+                avatarCoins = AddAvatarCoins(db, tx, accountId, pottery.WireAddInfo);
+            }
             else if (row.Item is { } attachment)
             {
                 var definition = ResolveMailAttachmentDefinition(archive, attachment.ItemId, row.Id, characterId, out var issue);
                 if (definition == null) return Reject(21) with { AttachmentIssue = issue };
-                if (attachment.Location == "creature")
+                if (attachment.ItemId == 821 && attachment.Location != "creature"
+                    && definition.StackableType is not ("[booster random]" or "[booster selection]"))
                 {
-                    if (definition.StackableType != "[feed]" || HasConflictingItemKind(updated.Items, definition))
+                    if (!attachment.Stackable || !definition.Stackable || NativeCeraCatalog.For(archive).PremiumItems.Contains(attachment.ItemId))
+                        return Reject(21);
+                    updated = NativeCharacterSkillGrants.For(archive).ActivateSkillStyle(loaded with { State = updated }, template);
+                    skillStyleActivated = true;
+                }
+                else if (attachment.Location == "avatar")
+                {
+                    if (definition.Avatar == null || attachment.Avatar == null ||
+                        updated.Items.Any(i => i.Avatar != null && i.AdditionalInfo == attachment.AdditionalInfo)) return Reject(21);
+                    using var ownerCheck = db.CreateCommand();
+                    ownerCheck.Transaction = tx;
+                    ownerCheck.CommandText = "SELECT 1 FROM avatar_item_ids WHERE ui_id=$key AND character_id=$owner";
+                    ownerCheck.Parameters.AddWithValue("$key", attachment.AdditionalInfo);
+                    ownerCheck.Parameters.AddWithValue("$owner", characterId);
+                    if (ownerCheck.ExecuteScalar() == null) return Reject(21);
+                    int slot = Enumerable.Range(0,105).FirstOrDefault(s => !updated.Items.Any(i => i.Location == "avatar" && i.Slot == s), -1);
+                    if (slot < 0) return Reject(4);
+                    updated = updated with { Items = [..updated.Items, attachment with { Slot = slot }] };
+                    avatarSlot = slot;
+                }
+                else if (attachment.Location == "creature")
+                {
+                    if (!definition.IsSupportedCreatureSupply || HasConflictingItemKind(updated.Items, definition))
                         return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage",
                             $"宠物邮件物品 {attachment.ItemId} 与当前物品类型不符。") };
-                    if (!TryInsertCreatureFeed(updated, attachment, definition, out updated, out int slot)) return Reject(4);
+                    if (!TryInsertCreatureSupply(updated, attachment, definition, out updated, out int slot)) return Reject(4);
                     creatureSlot = slot;
                 }
                 else
                 {
-                    var storage = ResolveMailAttachmentStorage(attachment, definition, updated.InventoryCapacity, out var reason);
-                    if (storage == null) return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage", reason) };
+                    if (!CanStoreMailAttachment(attachment, definition, updated.InventoryCapacity, out var reason))
+                        return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage", reason) };
                     if (HasConflictingItemKind(updated.Items, definition))
                         return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage",
                             $"背包中已存物品 {attachment.ItemId} 的堆叠类型与当前 PVF 冲突。") };
-                    if (!TryInsertMailAttachment(updated, attachment, definition, storage.ToArray(), out updated, slots)) return Reject(4);
+                    if (!TryInsertPreparedItems(updated, [attachment], NativeItemCatalog.For(archive), out var inserted)) return Reject(4);
+                    updated = inserted.State;
+                    slots.AddRange(inserted.Changed.Select(change => change.Slot));
                 }
             }
             ValidateWorldState(loaded.Character, updated); SaveWorldAndItems(db, tx, characterId, updated);
@@ -519,7 +569,8 @@ internal sealed partial class LocalStore
             cmd.Parameters.RemoveAt("$now");
             if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("邮件领取事务发生并发冲突。");
             tx.Commit(); if (row.Money != 0) slots.Insert(0, 0);
-            return new(loaded with { State = updated }, 0, slots) { CreatureSlot = creatureSlot };
+            return new(loaded with { State = updated }, 0, slots)
+                { CreatureSlot = creatureSlot, AvatarSlot = avatarSlot, SkillStyleActivated = skillStyleActivated, AvatarCoins = avatarCoins };
         }
     }
     private static NativeItemDefinition? ResolveMailAttachmentDefinition(NativePvfArchive archive, int itemId,
@@ -536,52 +587,26 @@ internal sealed partial class LocalStore
             return null;
         }
     }
-    private static IEnumerable<int>? ResolveMailAttachmentStorage(WorldItem attachment, NativeItemDefinition definition,
+    private static bool CanStoreMailAttachment(WorldItem attachment, NativeItemDefinition definition,
         ushort inventoryCapacity, out string reason)
     {
         if (attachment.Stackable != definition.Stackable || definition.RandomOption
             || attachment.Identity != null && attachment.Count > definition.StackLimit)
         {
             reason = $"物品 {attachment.ItemId} 的附件类型或实例数量与当前 PVF 冲突。";
-            return null;
+            return false;
         }
         try
         {
             reason = "";
-            return definition.StorageSlots(inventoryCapacity);
+            _ = definition.StorageSlots(inventoryCapacity);
+            return true;
         }
         catch (InvalidDataException error)
         {
             reason = error.Message;
-            return null;
+            return false;
         }
-    }
-    private static bool TryInsertMailAttachment(WorldState state, WorldItem attachment, NativeItemDefinition definition,
-        int[] slots, out WorldState updated, List<int> changed)
-    {
-        updated = state;
-        var items = state.Items.ToList();
-        int remaining = attachment.Count;
-        while (remaining > 0)
-        {
-            int at = definition.Stackable ? items.FindIndex(item => item.Location == "main" && slots.Contains(item.Slot)
-                && item.CanStackWith(attachment) && item.Count < definition.StackLimit) : -1;
-            if (at >= 0)
-            {
-                int take = Math.Min(remaining, definition.StackLimit - items[at].Count);
-                items[at] = items[at] with { Count = items[at].Count + take, StackLimit = definition.StackLimit };
-                remaining -= take; changed.Add(items[at].Slot);
-            }
-            else
-            {
-                int empty = slots.FirstOrDefault(slot => !items.Any(item => item.Location == "main" && item.Slot == slot), -1);
-                if (empty < 0) return false;
-                int take = Math.Min(remaining, definition.StackLimit);
-                items.Add(attachment with { Location = "main", Slot = empty, Count = take, StackLimit = definition.StackLimit });
-                remaining -= take; changed.Add(empty);
-            }
-        }
-        updated = state with { Items = items.ToArray() }; return true;
     }
     internal byte ChangeMailLetter(int accountId, int characterId, uint id, ushort stat, long now)
     {

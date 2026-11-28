@@ -17,7 +17,7 @@ internal static class NativeDungeonRecoverySelfTest
     {
         public TutorialScene Scene => Completed.Scene;
         public NativeDungeonClock Clock => Completed.Clock;
-        public bool ClearNotificationSent => Completed.ClearNotificationSent;
+        public bool CanReportResult => Completed.CanReportResult;
     }
 
     internal static void Run(NativePvfArchive source, TutorialRun completed, string directory, CharacterTemplate template)

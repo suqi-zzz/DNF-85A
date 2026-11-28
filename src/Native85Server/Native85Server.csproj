@@ -15,6 +15,8 @@
     <None Include="..\..\artifacts\dproto85\tss\dp_comm_config;..\..\artifacts\dproto85\tss\dp_comm_config_head;..\..\artifacts\dproto85\tss\dp_code_config"
           Condition="Exists('..\..\artifacts\dproto85\session.exe')" Link="Data\dproto85\tss\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Update="cfg\siroco*.cfg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="cfg\member_*.tbl" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="cfg\guild_attendance.tbl" CopyToOutputDirectory="PreserveNewest" />
     <None Update="cfg\auction-taiwan.xml" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="cfg\auction-category-ranges.json" LogicalName="auction-category-ranges.json" />
   </ItemGroup>

@@ -18,7 +18,7 @@ internal sealed partial class LocalStore
             // These are the native dispatcher's item identities, not configurable
             // quantities. The item definition, page and stack rules come from PVF.
             if (request.ItemId != 2660294) return Reject(22);
-            if (request.Amount == 0 || request.Tree == 1 || loaded.State.SkillTreeIndex == 1) return Reject(19);
+            if (request.Amount == 0 || !loaded.State.MatchesSkillTree(request.Tree)) return Reject(19);
             var definition = NativeItemCatalog.For(archive).Get(request.ItemId);
             if (!definition.Stackable) throw new InvalidDataException("原生技能退款道具不再是堆叠物品。");
             var page = definition.StorageSlots(loaded.State.InventoryCapacity).Where(slot => slot >= 9).ToHashSet();

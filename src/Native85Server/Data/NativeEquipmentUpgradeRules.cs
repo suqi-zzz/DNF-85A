@@ -113,6 +113,14 @@ internal sealed class NativeEquipmentUpgradeRules
     internal List<WorldItem> DisjointRewards(NativePvfArchive archive, NativeItemDefinition equipment,
         int equipmentGrade, int upgrade, Func<int, int> draw)
     {
+        var output = DisassembleEquipment(archive, equipment, equipmentGrade, draw);
+        AddFailureBonus(output, archive, equipment, equipmentGrade, upgrade);
+        return output;
+    }
+
+    internal List<WorldItem> DisassembleEquipment(NativePvfArchive archive, NativeItemDefinition equipment,
+        int equipmentGrade, Func<int, int> draw)
+    {
         if (equipment.Rarity is < 0 or >= 6) throw new InvalidDataException("装备稀有度超出分解表范围。");
         var rules = NativeTownEconomyRules.For(archive);
         var output = new List<WorldItem>();
@@ -143,7 +151,6 @@ internal sealed class NativeEquipmentUpgradeRules
                 NativeItemCatalog.For(archive).Get(extraId).StackLimit));
         }
 
-        AddFailureBonus(output, archive, equipment, equipmentGrade, upgrade);
         return output;
     }
 

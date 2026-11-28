@@ -4,6 +4,8 @@ namespace Native85Server.Data;
 
 internal sealed record QuestTarget(int Job, int GrowType, int Awakening);
 internal sealed record NativeQuestClearReward(int DungeonId, int Difficulty, int ItemId, int Attempts, int Threshold, int Reserved);
+internal sealed record NativeQuestMonsterReward(int MonsterId, int EnemyType, int DungeonId, int Difficulty,
+    int ItemId, int Attempts, int Rate, int Maximum);
 internal sealed record NativeQuestRewardItem(int ItemId, int Count, int Job = 12, int GrowType = -1)
 {
     internal bool Matches(LocalCharacter character) => Job == 12 || Job == character.Job
@@ -12,10 +14,13 @@ internal sealed record NativeQuestRewardItem(int ItemId, int Count, int Job = 12
 internal sealed record NativeQuestDefinition(int Id, string Resource, int Grade, int MinimumLevel, int MaximumLevel,
     bool Exposed, QuestTarget[] Targets, int[][] Prerequisites, int[] ExcludedQuests, string TriggerType,
     int TriggerSubtype, int[] Conditions, int[] GivenItems, int[] RewardData, int PvpRank, int QuestType,
-    bool CannotGiveUp, bool RequiresExternalEligibility, string Difficulty, int GoldMultiple, int QuestPoint, int QuestPiece,
-    string RewardType, bool IgnoreLevelPenalty, bool Event, bool HasComplexReward)
+    bool CannotGiveUp, bool RequiresExternalEligibility, byte Difficulty, int GoldMultiple, int QuestPoint, int QuestPiece,
+    string RewardType, bool IgnoreLevelPenalty, bool Event, NativeQuestMail? Mail)
 {
     internal int NpcIndex { get; init; }
+    internal int[] AchievementCounts { get; init; } = [];
+    internal NativeQuestMail? AchievementMail { get; init; }
+    internal int? EquipmentSlotReward { get; init; }
     internal byte BelongToWinningPower { get; init; } = byte.MaxValue;
     internal bool HasUrgentException { get; init; }
     // Class-advance markers. A quest carrying any of these belongs to a growth
@@ -37,6 +42,8 @@ internal sealed record NativeQuestDefinition(int Id, string Resource, int Grade,
     internal int[] ReplacementQuests { get; init; } = [];
     internal bool AnyReplacementQuest { get; init; }
     internal NativeQuestClearReward[] ClearRewards { get; init; } = [];
+    internal NativeQuestMonsterReward[] MonsterRewards { get; init; } = [];
+    internal NativeQuestMonsterReward[]? LightMonsterRewards { get; init; }
     internal bool HasClearReward(int dungeonId, int difficulty) => ClearRewards.Any(reward => reward.DungeonId == dungeonId
         && (reward.Difficulty == -1 || reward.Difficulty == difficulty));
     internal IReadOnlyList<NativeQuestRewardItem> RewardsFor(LoadedCharacter loaded)
@@ -49,6 +56,7 @@ internal sealed record NativeQuestDefinition(int Id, string Resource, int Grade,
     internal bool Repeatable => Grade is 4 or 8;
     internal bool ChecksOwnedItemIndex =>
         TriggerSubtype == -1 && (TriggerType is "[get item check index]" or "[get item]");
+    internal bool ReportsPvpAction => TriggerType=="[pvp quest]" && TriggerSubtype is 1 or 2 or 3 or 6;
     internal int InitialTrigger()
     {
         if (TriggerType is "[hunt monster]" or "[hunt enemy]")
@@ -105,10 +113,17 @@ internal sealed record NativeQuestDefinition(int Id, string Resource, int Grade,
         return jobMatched && JobChangeQuest is 10 or 20;
     }
     private bool MeetsNativeConditions(LoadedCharacter loaded)
+        => Exposed && QuestType is not (1 or 2) && !RequiresExternalEligibility && MeetsCharacterConditions(loaded);
+
+    internal bool CanSendMail(LoadedCharacter loaded)
+        => Mail != null && Grade != 1 && (uint)Id < loaded.State.ClearedQuests.Length
+            && loaded.State.ClearedQuests[Id] == 0 && MeetsCharacterConditions(loaded);
+
+    private bool MeetsCharacterConditions(LoadedCharacter loaded)
     {
         var character = loaded.Character; var state = loaded.State;
         bool Cleared(int id) => id > 0 && id < state.ClearedQuests.Length && state.ClearedQuests[id] == 1;
-        return Exposed && QuestType is not (1 or 2) && !RequiresExternalEligibility && PvpRank <= 0
+        return PvpRank <= character.PvpRecord.Grade
             && (!RequiresExpertJob || (RequiredExpertType == -1 || RequiredExpertType == state.ExpertJobType)
                 && ExpertJobs!.Level(character.Level, state.ExpertJobType, state.ExpertJobExperience) >= RequiredExpertLevel)
             && character.Level >= MinimumLevel && character.Level <= MaximumLevel
@@ -125,6 +140,7 @@ internal sealed class NativeQuestCatalog
     private readonly NativeQuestDefinition[] _offers;
     private readonly NativeQuestDefinition[] _urgent;
     private readonly NativeQuestDefinition[] _daily;
+    internal IReadOnlyList<NativeQuestDefinition> LevelMailQuests { get; }
 
     private NativeQuestCatalog(IReadOnlyDictionary<int, NativeQuestDefinition> quests,
         NativeQuestDefinition[] loadOrder)
@@ -137,9 +153,17 @@ internal sealed class NativeQuestCatalog
         _offers = selectorGrades.SelectMany(grade => byGrade[grade]).ToArray();
         _urgent = byGrade[8].ToArray();
         _daily = byGrade[3].ToArray();
+        LevelMailQuests = loadOrder.Where(q => q.Mail is { Timing: 0 }).ToArray();
     }
     internal IReadOnlyDictionary<int, NativeQuestDefinition> Quests => _quests;
     internal NativeQuestDefinition? Find(int id) => _quests.GetValueOrDefault(id);
+    internal WorldState ResetQuestPoints(WorldState state)
+    {
+        var completed = Quests.Values.Where(q => q.Grade == 0 && q.NpcIndex != 0
+            && (uint)q.Id < state.ClearedQuests.Length && state.ClearedQuests[q.Id] == 1).ToArray();
+        return state with { QuestShopPurchases = [], QuestPoints = completed.Sum(q => Math.Max(0,q.QuestPoint)),
+            QuestPieces = completed.Sum(q => Math.Max(0,q.QuestPiece)) };
+    }
     internal byte[] ResetDailyCompletions(byte[] completion)
     {
         byte[] result = completion;
@@ -173,9 +197,20 @@ internal sealed class NativeQuestCatalog
     }
 
     internal static NativeQuestCatalog Load(NativePvfArchive archive) => Catalogs.GetValue(archive, LoadCore);
+    internal void ValidateMonsterRewards(NativeItemCatalog items, bool lightRealm)
+    {
+        foreach (var quest in _quests.Values)
+        {
+            var rewards = lightRealm ? quest.LightMonsterRewards ?? quest.MonsterRewards : quest.MonsterRewards;
+            foreach (var reward in rewards)
+                if (items.Get(reward.ItemId).StackableType != "[quest]")
+                    throw new InvalidDataException($"任务击杀奖励须为任务物品：{quest.Resource} {reward.ItemId}");
+        }
+    }
     private static NativeQuestCatalog LoadCore(NativePvfArchive archive)
     {
         static int Job(string value) => NativeJobIds.FromTag(value);
+        bool lightRealm = NativePvfResources.ReadServerParameters(archive).LightGroups.Contains(ChannelCatalog.ActiveServerGroup);
         var index = NativeCharacterInitialData.Index(archive, "n_quest/quest.lst");
         var quests = new Dictionary<int, NativeQuestDefinition>();
         var loadOrder = new List<NativeQuestDefinition>(index.Count);
@@ -184,12 +219,31 @@ internal sealed class NativeQuestCatalog
             string resource = ("n_quest/" + relative).Replace('\\', '/');
             var tokens = archive.Tokens(resource);
             var blocks = new Dictionary<string, List<ScriptToken[]>>();
+            NativeQuestMonsterReward[] monsterRewards = [];
+            NativeQuestMonsterReward[]? lightMonsterRewards = null;
             for (int at = 0; at < tokens.Count; at++)
             {
                 if (tokens[at].Type != 5 || tokens[at].Text is not { } tag) continue;
                 int end = at + 1; while (end < tokens.Count && tokens[end].Type != 5) end++;
                 if (!blocks.TryGetValue(tag, out var rows)) blocks.Add(tag, rows = []);
-                rows.Add(tokens.Skip(at + 1).Take(end - at - 1).ToArray()); at = end - 1;
+                var fields = tokens.Skip(at + 1).Take(end - at - 1).ToArray();
+                rows.Add(fields); at = end - 1;
+                if (tag is "[monster reward item]" or "[enemy reward item]" or "[light monster reward item]" or "[light enemy reward item]")
+                {
+                    bool enemy = tag.Contains("enemy", StringComparison.Ordinal);
+                    int width = enemy ? 8 : 7;
+                    if (fields.Length % width != 0) throw new InvalidDataException($"任务击杀物品记录截断：{resource} {tag}");
+                    var rewards = new NativeQuestMonsterReward[fields.Length / width];
+                    for (int row = 0, pos = 0; row < rewards.Length; row++)
+                    {
+                        int Next() => fields[pos++].ScanInt(tag);
+                        var reward = new NativeQuestMonsterReward(Next(), enemy ? Next() : 1, Next(), Next(),
+                            Next(), Next(), Next(), Next());
+                        rewards[row] = reward;
+                    }
+                    if (tag.StartsWith("[light ", StringComparison.Ordinal)) lightMonsterRewards = rewards;
+                    else monsterRewards = rewards;
+                }
             }
             ScriptToken[] Row(string tag) => blocks.TryGetValue(tag, out var rows) ? rows[^1] : [];
             int ReadNumber(ScriptToken token) => token.Type switch
@@ -200,6 +254,15 @@ internal sealed class NativeQuestCatalog
             };
             int Int(string tag, int fallback) => Row(tag) is [var first, ..] ? ReadNumber(first) : fallback;
             string Text(string tag, string fallback) => Row(tag).FirstOrDefault(token => token.Type == 7)?.Text ?? fallback;
+            byte difficultyKey = 0;
+            if (blocks.TryGetValue("[difficulty]", out var difficultyRows))
+                foreach (var row in difficultyRows)
+                {
+                    if (row.Length == 0) continue;
+                    int difficultyAt = 0;
+                    byte key = NativeScriptStrings.ReadFirstByte(archive, row, ref difficultyAt, resource);
+                    if (key != 0) difficultyKey = key is >= (byte)'a' and <= (byte)'z' ? (byte)(key - 32) : key;
+                }
             int[] NumberList(ScriptToken[] row) =>
                 row.TakeWhile(token => token.Type is 2 or 4).Select(ReadNumber).ToArray();
             bool HasUrgentException()
@@ -260,7 +323,8 @@ internal sealed class NativeQuestCatalog
             var singleTarget = new QuestTarget(Job(Text("[job]", "[all]")), Int("[grow type]", -1), Int("[awakening type]", -1));
             if ((targets.Count == 0 || singleTarget.Job != NativeJobIds.AllTag || singleTarget.GrowType != -1)
                 && !targets.Contains(singleTarget)) targets.Add(singleTarget);
-            var levels = Row("[level]").Take(2).Select(ReadNumber).ToArray();
+            string RealmTag(string standard, string light) => lightRealm && blocks.ContainsKey(light) ? light : standard;
+            var levels = Row(RealmTag("[level]", "[light level]")).Take(2).Select(ReadNumber).ToArray();
             if (levels.Length != 0 && levels.Length != 2) throw new InvalidDataException($"任务等级范围截断：{relative}");
             var prerequisites = blocks.GetValueOrDefault("[pre required quest]", []).Select(NumberList)
                 .Where(row => row.Length != 0).ToArray();
@@ -297,15 +361,18 @@ internal sealed class NativeQuestCatalog
                 throw new InvalidDataException($"任务副职业条件需要类型和等级：{relative}");
             var definition = new NativeQuestDefinition(id, resource, grade,
                 levels.Length == 0 ? 0 : levels[0], levels.Length == 0 ? 0 : levels[1],
-                Int("[exposed by npc]", 1) == 1, targets.ToArray(), prerequisites, NumberList(Row("[collision quest]")),
-                Text("[type]", "[seeking]"), Int("[sub type]", 0), NumberList(Row("[int data]")), NumberList(Row("[depend give item]")),
+                Int(RealmTag("[exposed by npc]", "[light exposed by npc]"), 1) == 1, targets.ToArray(), prerequisites, NumberList(Row("[collision quest]")),
+                Text("[type]", "[seeking]"), Int("[sub type]", 0), NumberList(Row(RealmTag("[int data]", "[light int data]"))), NumberList(Row("[depend give item]")),
                 Row("[reward int data]").Where(token => token.Type is 2 or 4).Select(ReadNumber).ToArray(), Int("[PVP RANK]", 0), Int("[quest type]", 3), Int("[cant giveup]", 0) != 0,
                 grade == 1 || blocks.ContainsKey("[schedule]"),
-                Text("[difficulty]", ""), Int("[gold multiple]", 100), Int("[quest point]", 0), Int("[quest piece]", 0),
+                difficultyKey, Int("[gold multiple]", 100), Int("[quest point]", 0), Int("[quest piece]", 0),
                 rewardType, Int("[ignore quest level 4 exp]", 0) != 0, Int("[event]", 0) == 1,
-                blocks.ContainsKey("[light reward int data]") || Int("[mail time]", 0) != 0)
+                NativeQuestMail.Read(archive, resource, unchecked((sbyte)Int("[mail time]", -1)), Row))
             {
                 NpcIndex = Int("[npc index]", 0),
+                EquipmentSlotReward = rewardType == "[slot expansion]" ? Int("[reward int data]", 0) : null,
+                AchievementCounts = grade == 7 ? NumberList(Row("[check count]")) : [],
+                AchievementMail = grade == 7 ? NativeAchievement.ReadMail(archive,resource,Row("[send postal]")) : null,
                 RequiredExpertType = expert.Length == 0 ? 0 : expert[0],
                 RequiredExpertLevel = expert.Length == 0 ? -1 : expert[1],
                 ExpertJobs = expert.Length == 0 ? null : NativeExpertJobCatalog.For(archive),
@@ -314,6 +381,7 @@ internal sealed class NativeQuestCatalog
                 RewardItems = basicRewards, SelectableRewards = selectableRewards, ReplacementRewards = replacements,
                 ReplacementQuests = replacementQuests, AnyReplacementQuest = anyReplacement, ClearRewards = clearRewards.ToArray(),
                 JobChangeQuest = Int("[job change quest]", 0), CreatureKind = Int("[creature kind]", 0),
+                MonsterRewards = monsterRewards, LightMonsterRewards = lightMonsterRewards,
                 CreatureLevel = Int("[creature level]", 0)
             };
             quests.Add(id, definition);

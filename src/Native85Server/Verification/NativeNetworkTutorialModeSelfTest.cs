@@ -14,6 +14,7 @@ internal static class NativeNetworkTutorialModeSelfTest
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         using var log = new StringWriter();
+        string ReadLog() { lock (log) return log.ToString(); }
         await using var host = new ServerHost(archive, directory, log,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
 
@@ -41,13 +42,16 @@ internal static class NativeNetworkTutorialModeSelfTest
             try { startMap = await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP); }
             catch (Exception error) when (error is OperationCanceledException or IOException or InvalidDataException or SocketException)
             {
-                throw new InvalidDataException($"Initial tutorial CMD16 mode4 did not start job {job}; packets={string.Join(',', client.Seen.Select(packet => $"{packet.Class}/{packet.Id}"))}; log={log}", error);
+                throw new InvalidDataException($"Initial tutorial CMD16 mode4 did not start job {job}; packets={string.Join(',', client.Seen.Select(packet => $"{packet.Class}/{packet.Id}"))}; log={ReadLog()}", error);
             }
+            await client.Send(439, []);
+            Check((await client.ReadUntil(1, 439)).Body[0] == 1, "session processed the map start");
+            string trace = ReadLog();
             Check(startMap.Body.Length != 0
                 && client.Seen.Any(packet => packet.Class == 0 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_DUNGEON_INFO)
                 && client.Seen.Any(packet => packet.Class == 0 && packet.Id == (ushort)NotificationType.ENUM_NOTIPACKET_USER_FATIGUE_ACCELERATION_STATE)
-                && log.ToString().Contains($"normalized initial mode=4")
-                && log.ToString().Contains($"TUTORIAL_DUNGEON started uid={account.Id}"),
+                && trace.Contains($"normalized initial mode=4 uid={account.Id} job={job} ")
+                && trace.Contains($"TUTORIAL_DUNGEON started uid={account.Id} "),
                 $"encrypted first-run CMD16 mode4 normalizes and starts the matching dedicated tutorial for job {job}");
         }
 
