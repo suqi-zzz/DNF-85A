@@ -6,7 +6,7 @@
 
 ## 下载和启动
 
-1. 在 GitHub Actions 的 **Build Windows server** 中打开最近一次成功的 `main` 构建，登录 GitHub 并下载 **DNF-85A-Server-win-x64**。也可按下节从源码构建。[构建页面](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
+1. 从 **Releases** 下载 `DNF-85A-Server-win-x64.zip`。要使用最新提交的构建，可登录 GitHub，在 **Build Windows server** 中打开最近成功的 `main` 任务并下载同名产物。[下载发布包](https://github.com/suqi-zzz/DNF-85A/releases/latest) · [查看自动构建](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
 2. 将解压出的 `Server` 整个文件夹与客户端的 `Run` 放到同一个可写目录。路径可以包含中文或空格。
 
    ```text
@@ -23,7 +23,7 @@
    ```
 
 3. 双击 `Server\start-server.cmd`。保持窗口打开，等 `Server\logs\server.log` 出现 `READY native85-only`。服务端默认读取同级 `Run\Script.pvf`。若提供 `Server\Data\Pvf\Script.pvf`，会优先使用该文件，请保持双端资源一致。
-4. 双击 `Server\start-client.cmd`，进入客户端选频道、建角或继续游玩。启动器使用 `127.0.0.1:7001`（或本地配置的频道目录端口）和默认账号 `local85`。绑定到另一个本地账号时，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
+4. 双击 `Server\start-client.cmd`，进入客户端选频道、建角或继续游玩。启动器使用 `127.0.0.1:7001`（或本地配置的频道目录端口）和默认账号 `codex85`。使用另一个本地账号时，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
 
 Windows x64 构建包包含运行所需的 .NET 和 SQLite 组件。用包启动时无需安装 .NET SDK、PowerShell 7、Python 或数据库服务。第一次运行会创建 `Server\Data\native85.db`。迁移或升级前，在服务端窗口按 **Ctrl+C** 停服并备份整个 `Server\Data`，其中包括存档、可选配置和历史结算所用的资源快照。
 

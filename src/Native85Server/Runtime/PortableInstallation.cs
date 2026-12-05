@@ -39,7 +39,7 @@ internal static class PortableInstallation
             string workingDirectory = Path.GetDirectoryName(image)!;
             if (!File.Exists(Path.Combine(workingDirectory, "Script.pvf")))
                 throw new FileNotFoundException($"客户端目录缺少 Script.pvf：{workingDirectory}");
-            string account = args.Length > 2 ? args[2] : "local85";
+            string account = args.Length > 2 ? args[2] : "codex85";
             if (account.Length is < 1 or > 20
                 || account.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-' && c != '_'))
                 throw new ArgumentException("本地账号须为 1 至 20 位英文字母、数字、连字符或下划线。");
