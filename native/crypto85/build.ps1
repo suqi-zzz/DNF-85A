@@ -18,6 +18,7 @@ $output = New-Item -Type Directory -Path ([IO.Path]::GetFullPath($OutputDirector
 $scratch = New-Item -Type Directory -Path (Join-Path $output.FullName ([guid]::NewGuid().ToString('N')))
 $savedTmp = $env:TMP
 $savedTemp = $env:TEMP
+$savedPath = $env:PATH
 try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'native85_cipher.cpp'), (Join-Path $PSScriptRoot 'infra') -Destination $scratch.FullName -Recurse
     Push-Location -LiteralPath $scratch.FullName
@@ -28,6 +29,8 @@ try {
         # Relative source, output and scratch paths also work with MinGW's narrow-path tools.
         $env:TMP = '.'
         $env:TEMP = '.'
+        # MSYS2's compiler workers load their support DLLs from the toolchain's bin directory.
+        $env:PATH = (Split-Path -Parent $compilerPath) + ';' + $savedPath
         & $compilerPath -std=c++11 -O2 -shared -static -static-libgcc -static-libstdc++ -I. '-Wl,--no-insert-timestamp' @sources -o native85_cipher.dll
         if ($LASTEXITCODE -ne 0) { throw "Native cipher build failed with exit code $LASTEXITCODE." }
     }
@@ -37,6 +40,7 @@ try {
 finally {
     $env:TMP = $savedTmp
     $env:TEMP = $savedTemp
+    $env:PATH = $savedPath
     $resolvedScratch = (Resolve-Path -LiteralPath $scratch.FullName).ProviderPath
     if ((Split-Path -Parent $resolvedScratch) -eq $output.FullName -and (Split-Path -Leaf $resolvedScratch) -eq $scratch.Name) {
         Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
