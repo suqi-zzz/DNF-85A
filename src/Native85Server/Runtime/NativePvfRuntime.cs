@@ -22,6 +22,7 @@ internal sealed class NativePvfRuntime : IDisposable
     private const int MaximumRetiredGenerations = 32;
     private readonly object _gate = new();
     private readonly string _source;
+    private readonly IReadOnlyList<ChannelDefinition> _channels;
     private readonly bool _forceContentHash;
     private readonly Action<NativePvfResources> _closeResources;
     private readonly Action? _candidateParsedForTest;
@@ -44,9 +45,10 @@ internal sealed class NativePvfRuntime : IDisposable
     }
     internal NativePvfRuntime(string source, bool forceContentHashForTest = false,
         Action<NativePvfResources>? closeResourcesForTest = null, Action? candidateParsedForTest = null,
-        string? snapshotTempRootForTest = null)
+        string? snapshotTempRootForTest = null, IReadOnlyList<ChannelDefinition>? channels = null)
     {
         _source = System.IO.Path.GetFullPath(source);
+        _channels = channels ?? LocalChannelTable.Channels;
         _forceContentHash = forceContentHashForTest;
         _closeResources = closeResourcesForTest ?? (static resources => resources.Dispose());
         _candidateParsedForTest = candidateParsedForTest;
@@ -107,7 +109,7 @@ internal sealed class NativePvfRuntime : IDisposable
                     if (ReadRevision(true).ContentHash != latest.ContentHash)
                         throw new InvalidDataException("PVF 正在写入，待保存完成后重试该请求。");
                     ParseAttemptCount++;
-                    try { candidate = new(snapshot, checked(_nextGeneration + 1)); }
+                    try { candidate = new(snapshot, checked(_nextGeneration + 1), _channels); }
                     catch (InvalidDataException invalid)
                     {
                         // Only errors from parsing verified bytes describe this
@@ -203,9 +205,7 @@ internal sealed class NativePvfRuntime : IDisposable
         SafeFileHandle handle = file.SafeFileHandle;
         if (GetFileType(handle) != 1 // FILE_TYPE_DISK
             || !GetFileInformationByHandleEx(handle, 0, out FileBasicInfo basic, checked((uint)Marshal.SizeOf<FileBasicInfo>()))
-            || basic.ChangeTime <= 0 || (basic.FileAttributes & 0x10) != 0 // FILE_ATTRIBUTE_DIRECTORY
-            || !GetFileInformationByHandleEx(handle, 18, out FileIdInfo identity, checked((uint)Marshal.SizeOf<FileIdInfo>()))
-            || identity.FileIdLow == 0 && identity.FileIdHigh == 0)
+            || basic.ChangeTime <= 0 || (basic.FileAttributes & 0x10) != 0) // FILE_ATTRIBUTE_DIRECTORY
             return null;
 
         // Resolve junctions/mapped paths from the open handle. A drive letter
@@ -233,8 +233,17 @@ internal sealed class NativePvfRuntime : IDisposable
         string fileSystemName = new(fileSystem, 0, nameLength);
         // FAT and other filesystems may synthesize ChangeTime from an ordinary
         // timestamp. Only use the independent change record on NTFS/ReFS.
-        if (!fileSystemName.Equals("NTFS", StringComparison.OrdinalIgnoreCase)
-            && !fileSystemName.Equals("ReFS", StringComparison.OrdinalIgnoreCase)) return null;
+        bool ntfs = fileSystemName.Equals("NTFS", StringComparison.OrdinalIgnoreCase);
+        if (!ntfs && !fileSystemName.Equals("ReFS", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!GetFileInformationByHandleEx(handle, 18, out FileIdInfo identity, checked((uint)Marshal.SizeOf<FileIdInfo>())))
+        {
+            // Older NTFS drivers expose a 64-bit file index. ReFS requires the full 128-bit ID.
+            if (!ntfs || !GetFileInformationByHandle(handle, out var info)) return null;
+            identity.VolumeSerialNumber = info.VolumeSerialNumber;
+            identity.FileIdLow = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            identity.FileIdHigh = 0;
+        }
+        if (identity.FileIdLow == 0 && identity.FileIdHigh == 0) return null;
         return new(identity.VolumeSerialNumber, identity.FileIdLow, identity.FileIdHigh,
             file.Length, basic.CreationTime, basic.LastWriteTime, basic.ChangeTime, basic.FileAttributes);
     }
@@ -255,6 +264,16 @@ internal sealed class NativePvfRuntime : IDisposable
         public ulong FileIdLow;
         public ulong FileIdHigh;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, AccessTime, WriteTime;
+        public uint VolumeSerialNumber, SizeHigh, SizeLow, LinkCount, FileIndexHigh, FileIndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation information);
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int informationClass,

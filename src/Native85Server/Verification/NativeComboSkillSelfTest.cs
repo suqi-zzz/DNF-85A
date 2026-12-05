@@ -26,7 +26,9 @@ internal static class NativeComboSkillSelfTest
             [points]=NativePvfFixture.ChangeToken(source,points,table[first+11*55],7654),
             [channels]=NativePvfFixture.ChangeToken(source,channels,channelTokens[environment],15)
         });
-        using var settings=new NativePvfResources(path,1);
+        using var fixtureArchive = new NativePvfArchive(path);
+        var fixtureChannels = ChannelCatalog.Enabled(fixtureArchive);
+        using var settings = new NativePvfResources(path, 1, fixtureChannels);
         string database=Path.Combine(directory,"native85.db");
         var store=new LocalStore(database);
         var account=store.Login("fair-dedicated",20,1);
@@ -41,7 +43,7 @@ internal static class NativeComboSkillSelfTest
         byte[] record=new byte[132];record[20]=11;cmd.Parameters.AddWithValue("$rec",record);cmd.ExecuteNonQuery();
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(45));
         using var log=File.CreateText(Path.Combine(directory,"fair-skill-session.log"));log.AutoFlush=true;
-        await using var host=new ServerHost(settings.Archive,directory,log);
+        await using var host=new ServerHost(settings.Archive,directory,log, channelsForTest: fixtureChannels);
         var channel=settings.Channels.First(c=>c.ChannelId==11);
         Check(channel.IsPvpSkillTreeChannel);
         async Task<Client> Login()

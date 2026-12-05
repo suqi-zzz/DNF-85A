@@ -94,18 +94,17 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeIndependentDropCatalog IndependentDrops => NativeIndependentDropCatalog.For(Archive);
     internal NativeClearRewardGenerator CreateClearRewardGenerator(Runtime.INativeRewardRandom random) =>
         new(ClearRewards, Luck, ItemDrops, random);
-    internal byte[] ChannelScript { get; }
     internal long Generation { get; }
     internal uint LoginScriptVersion { get; }
     internal IReadOnlySet<int> LightServerGroups { get; }
-    internal NativePvfResources(string snapshotPath, long generation)
+    internal NativePvfResources(string snapshotPath, long generation, IReadOnlyList<ChannelDefinition>? channels = null)
     {
         Generation = generation;
         Archive = new(snapshotPath);
         try
         {
             (LoginScriptVersion, LightServerGroups) = ReadServerParameters(Archive);
-            Channels = ChannelCatalog.Enabled(Archive);
+            Channels = channels ?? LocalChannelTable.Channels;
             WarRooms = new(Archive, Channels, LightServerGroups);
             AvatarDisassembly = new(Archive);
             PvpChannels = new NativePvpChannelRules(Archive);
@@ -115,7 +114,6 @@ internal sealed class NativePvfResources : IDisposable
             CharacterManage = new NativeCharacterManageRules(Archive);
             Mercenaries = new NativeMercenaryRules(Archive);
             Acceleration = NativeFatigueAcceleration.For(Archive);
-            if (Channels.Count == 0) throw new InvalidDataException("PVF 没有当前希罗克大区的频道。");
             Templates = CharacterTemplates.Load(Archive);
             NativeCharacterSkillGrants.For(Archive).ValidateJobs(Templates.Keys);
             Tutorial = NativeTutorial.Load(Archive, 11, Maps);
@@ -211,7 +209,6 @@ internal sealed class NativePvfResources : IDisposable
             EquipmentUpgrade = NativeEquipmentUpgradeRules.For(Archive);
             _ = NativeEquipmentUpgradeRules.For(Archive, amplified: true);
             Amplification = NativeAmplificationCatalog.For(Archive);
-            ChannelScript = global::Native85Server.Data.ChannelScript.Export(Archive, ChannelCatalog.ActiveServerGroup);
         }
         catch (FileNotFoundException error)
         {

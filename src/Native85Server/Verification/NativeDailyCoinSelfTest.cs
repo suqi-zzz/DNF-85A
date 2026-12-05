@@ -120,6 +120,46 @@ internal static class NativeDailyCoinSelfTest
             store.LoadCharacter(account.Id,sibling.Id,template,published).State is {OrdinaryCoins:3,DailyCoinClosed:true} &&
             Load() is {OrdinaryCoins:3,DailyCoinClosed:true},"independent sibling allowance");
         Console.WriteLine($"PASS event 4 tiers, event 13 hours, live type-9 coin bonus, expiry, cross-window replay and transaction retry; PVF {published.ContentHash}");
+        published.Dispose();
+        var revisions=new Dictionary<string,byte[]>{[machine]=data};
+        var weekly=NativePvfFixture.ChangeToken(source,premium,rows[coin+1],4);
+        weekly=NativePvfFixture.AppendIntegerSection(weekly,NativePvfFixture.StringIndex(source,"[type]"),9);
+        revisions[premium]=NativePvfFixture.AppendIntegerSection(weekly,NativePvfFixture.EnsureString(source,revisions,"[apply date]"),1);
+        NativePvfFixture.Write(source,next,revisions);
+        File.Move(next,live,true);
+        cmd.CommandText="UPDATE native_account_contracts SET end_utc=$extended WHERE account_id=$account AND realm=0 AND type=9";
+        cmd.Parameters.AddWithValue("$extended",day.AddDays(4).ToUnixTimeSeconds());
+        Check(cmd.ExecuteNonQuery()==1,"extend isolated contract for weekday check");
+        clock.Advance(6*3600000L);await Barrier(); // Sunday 18:00, then offline until Monday noon.
+        await client.Send(207,[]);Check((await client.ReadUntil(1,207)).Body.AsSpan().StartsWith(new byte[]{1,0}),"Sunday excludes Monday's four bonus coins");
+        await client.Send(7,[]);await client.ReadUntil(1,7);
+        clock.Advance(18*3600000L);await client.Select((byte)sibling.Slot);await Barrier();
+        await client.Send(207,[]);Check((await client.ReadUntil(1,207)).Body.AsSpan().StartsWith(new byte[]{1,4}),"Monday noon selection enables four bonus coins");
+        using var monday=new NativePvfArchive(live);
+        Check(store.LoadCharacter(account.Id,sibling.Id,template,monday).State is {OrdinaryCoins:7,DailyCoinClosed:true} &&
+            Load().OrdinaryCoins==3,"Monday bonus persisted only on the selected character");
+        Console.WriteLine($"PASS weekday-limited premium: Sunday +0, Monday noon reselect +4, saved 7; PVF {monday.ContentHash}");
+        clock.Advance(11*3600000L+60000L);await Barrier(); // Monday 23:01, after the evening refresh.
+        var evening=store.LoadCharacter(account.Id,sibling.Id,template,monday).State;
+        Check(evening.DailyCoinResetUtc==day.AddDays(2).AddHours(10).ToUnixTimeSeconds(),"Monday evening reset");
+        cmd.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Coins',0) WHERE character_id=$sibling";
+        cmd.Parameters.AddWithValue("$sibling",sibling.Id);Check(cmd.ExecuteNonQuery()==1,"seed spent balance after evening reset");
+        await client.Send(7,[]);await client.ReadUntil(1,7);
+        clock.Advance(3600000L);await client.Select((byte)sibling.Slot);await Barrier();
+        var overnight=store.LoadCharacter(account.Id,sibling.Id,template,monday).State;
+        Check(overnight.DailyCoinResetUtc==evening.DailyCoinResetUtc && overnight.DailyCoinClosed,
+            $"00:01 selection after 23:01 logout should preserve evening reset {evening.DailyCoinResetUtc}, got {overnight.DailyCoinResetUtc}");
+        await client.Send(207,[]);Check((await client.ReadUntil(1,207)).Body.AsSpan().StartsWith(new byte[]{1,0}) &&
+            store.LoadCharacter(account.Id,sibling.Id,template,monday).State.OrdinaryCoins==0,"no extra overnight grant");
+        clock.Advance((23*60-1)*60000L);await Barrier(); // Tuesday 23:00 exactly.
+        await client.Send(207,[]);Check((await client.ReadUntil(1,207)).Body.AsSpan().StartsWith(new byte[]{1,3}),"regular Tuesday allowance");
+        Check(cmd.ExecuteNonQuery()==1,"seed spent balance before boundary logout");
+        await client.Send(7,[]);await client.ReadUntil(1,7);
+        clock.Advance(3600000L);await client.Select((byte)sibling.Slot);await Barrier();
+        await client.Send(207,[]);Check((await client.ReadUntil(1,207)).Body.AsSpan().StartsWith(new byte[]{1,3}) &&
+            store.LoadCharacter(account.Id,sibling.Id,template,monday).State is {OrdinaryCoins:3,DailyCoinClosed:true},
+            "previous logout at exactly 23:00 qualifies on midnight selection");
+        Console.WriteLine("PASS event 13 offline selection: previous exit at 23:01 preserves closed claim, exactly 23:00 qualifies");
         Console.WriteLine("PASS daily ordinary coin, vending event coin, paid coin, three revivals and durable claim flag");
     }
     private static void Check(bool ok,string why){if(!ok)throw new InvalidDataException("Daily coin: "+why);}

@@ -16,6 +16,15 @@ internal sealed record DailyCoinResult(LoadedCharacter Owner,int Granted,int Mis
 
 internal sealed partial class LocalStore
 {
+    internal void RecordWorldExit(int characterId)
+    {
+        using var db=Open();using var cmd=db.CreateCommand();
+        cmd.CommandText="UPDATE character_world_state SET document=json_set(document,'$.LastWorldExitUtc',$now) WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$now",_clock.GetUtcNow().ToUnixTimeSeconds());
+        cmd.Parameters.AddWithValue("$id",characterId);
+        if(cmd.ExecuteNonQuery()!=1)throw new InvalidDataException($"保存离开世界时间失败：角色 {characterId} 缺少世界状态。");
+    }
+
     internal DailyCoinResult DailyCoins(LocalCharacter role,NativePvfResources resources,DailyCoinAction action)
     {
         lock(_gate)
@@ -35,7 +44,18 @@ internal sealed partial class LocalStore
                     (product.ApplyWeekdays.Length==0 || product.ApplyWeekdays.Contains((int)local.DayOfWeek)))
                     bonus=checked(bonus+product.AdvantageCoins);
             if(action!=DailyCoinAction.Claim && (state.DailyCoinResetUtc==null || state.DailyCoinResetUtc<window.Last))
-                state=state with {DailyCoinResetUtc=window.Last,DailyCoinClosed=state.OrdinaryCoins>=checked(levelQuota+bonus)};
+            {
+                bool due=true;
+                if(action==DailyCoinAction.Select)
+                {
+                    using var previous=db.CreateCommand();previous.Transaction=tx;
+                    previous.CommandText="SELECT json_extract(document,'$.LastWorldExitUtc') FROM character_world_state WHERE character_id=$id";
+                    previous.Parameters.AddWithValue("$id",role.Id);
+                    var lastExit=previous.ExecuteScalar();
+                    due=lastExit is DBNull || (long)lastExit!<=window.Last;
+                }
+                if(due)state=state with {DailyCoinResetUtc=window.Last,DailyCoinClosed=state.OrdinaryCoins>=checked(levelQuota+bonus)};
+            }
             int granted=0;
             if(action==DailyCoinAction.Claim && !state.DailyCoinClosed)
             {

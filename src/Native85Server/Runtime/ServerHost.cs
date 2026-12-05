@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using Native85Server.Data;
@@ -28,8 +29,6 @@ internal sealed class ServerHost : IAsyncDisposable
     private readonly NativeWorldSessions _worldSessions;
     private readonly object _clearFlowGate = new();
     private readonly WorldUidAllocator _worldUids = new();
-    // Reconciliation publishes a new set after all binds. Readers never mutate it.
-    private HashSet<int> _readyChannelPorts = [];
     private readonly object _lifecycle = new();
     private readonly CancellationTokenSource _stop = new();
     private Task? _runTask;
@@ -43,7 +42,8 @@ internal sealed class ServerHost : IAsyncDisposable
     internal ServerHost(NativePvfArchive archive, string dataDirectory, TextWriter log, TimeProvider? time = null,
         Func<NativePvfArchive, NativeTutorialMonsterDropGenerator>? tutorialDropGenerator = null,
         Func<NativePvfArchive, byte, TutorialScene>? tutorialSceneFactoryForTest = null,
-        int? tutorialStartMapForTest = null, int? checkoutResetHour = null, string? snapshotTempRootForTest = null)
+        int? tutorialStartMapForTest = null, int? checkoutResetHour = null, string? snapshotTempRootForTest = null,
+        IReadOnlyList<ChannelDefinition>? channelsForTest = null)
     {
         _log = log;
         _time = time ?? TimeProvider.System;
@@ -58,7 +58,7 @@ internal sealed class ServerHost : IAsyncDisposable
         _tutorialDropGenerator = tutorialDropGenerator ?? NativeTutorialMonsterDropGenerator.For;
         _tutorialSceneFactoryForTest = tutorialSceneFactoryForTest;
         _tutorialStartMapForTest = tutorialStartMapForTest;
-        _pvf = new(archive.Path, snapshotTempRootForTest: snapshotTempRootForTest);
+        _pvf = new(archive.Path, snapshotTempRootForTest: snapshotTempRootForTest, channels: channelsForTest);
         try
         {
         using var settingsLease = _pvf.Acquire();
@@ -119,34 +119,11 @@ internal sealed class ServerHost : IAsyncDisposable
             var removed = active[port]; removed.Stop.Cancel(); removed.Listener.Stop(); removed.Stop.Dispose();
             active.Remove(port);
         }
-        void Reconcile(IReadOnlyList<ChannelDefinition> channels)
-        {
-            var wanted = channels.Select(channel => channel.Port).ToHashSet();
-            if (wanted.Contains(ChannelPort))
-                throw new InvalidDataException($"频道目录和游戏频道使用了相同的 TCP 端口 {ChannelPort}。");
-            var added = new List<int>();
-            try
-            {
-                foreach (var channel in channels)
-                {
-                    if (active.ContainsKey(channel.Port)) continue;
-                    Add(channel.Port, channel);
-                    added.Add(channel.Port);
-                }
-                linked.Token.ThrowIfCancellationRequested();
-            }
-            catch
-            {
-                foreach (int port in added) Remove(port);
-                throw;
-            }
-            Volatile.Write(ref _readyChannelPorts, wanted);
-            foreach (int port in active.Keys.Where(port => port != ChannelPort && !wanted.Contains(port)).ToArray())
-                Remove(port);
-        }
         try
         {
-            Reconcile(_channels);
+            if (_channels.Any(channel => channel.Port == ChannelPort))
+                throw new InvalidDataException($"频道目录和游戏频道使用了相同的 TCP 端口 {ChannelPort}。");
+            foreach (var channel in _channels) Add(channel.Port, channel);
             Add(ChannelPort, null);
             Log($"READY native85-only groups={_channels.Select(c => c.ServerGroup).Distinct().Count()} channels={_channels.Count} {_startupInfo} channel-port={ChannelPort} sdk-configured={_dprotoDirectory != null} channel-ip={_channelSchedule.DirectoryEndpoint.Address}");
             foreach (var group in _channels.GroupBy(c => c.ServerGroup))
@@ -161,9 +138,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     using var lease = _pvf.Acquire(); var settings = lease.Resources;
                     if (generation != settings.Generation)
                     {
-                        Reconcile(settings.Channels);
                         generation = settings.Generation;
-                        Log($"PVF_ACTIVE generation={generation} channels={settings.Channels.Count} tutorial-maps={settings.Tutorial.Monsters.Count}");
+                        Log($"PVF_ACTIVE generation={generation} channels={settings.Channels.Count} tutorial-maps={settings.Tutorial.Monsters.Count} revision-check={(_pvf.UsesLocalFileIdentityCache ? "file-id" : "full-hash")}");
                     }
                 }
                 catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or SocketException)
@@ -217,7 +193,6 @@ internal sealed class ServerHost : IAsyncDisposable
         }
         finally
         {
-            Volatile.Write(ref _readyChannelPorts, []);
             try { await linked.CancelAsync(); }
             finally
             {
@@ -278,23 +253,15 @@ internal sealed class ServerHost : IAsyncDisposable
             int length = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(2)));
             if (length is < 11 or > 65536) throw new InvalidDataException("频道帧长度无效。");
             byte[] body = new byte[length - 11]; await stream.ReadExactlyAsync(body, token);
-            using var settingsLease = _pvf.Acquire();
-            var settings = settingsLease.Resources;
-            if (header[1] is 1 or 9)
-            {
-                var ready = Volatile.Read(ref _readyChannelPorts);
-                if (settings.Channels.Any(channel => !ready.Contains(channel.Port)))
-                    throw new IOException("当前 PVF 的频道监听尚未全部就绪。");
-            }
             byte[] response;
             switch (header[1])
             {
                 case 11: response = wire.ConnectReply(body); break;
-                case 9: response = wire.Reply(10, settings.ChannelScript, true); break;
+                case 9: response = wire.Reply(10, LocalChannelTable.Script, true); break;
                 case 1:
                     using (var list = new PacketWriter())
                     {
-                        var groups = settings.Channels.GroupBy(c => c.ServerGroup).ToArray();
+                        var groups = _channels.GroupBy(c => c.ServerGroup).ToArray();
                         list.I32(groups.Length);
                         foreach (var group in groups)
                         {
@@ -332,7 +299,7 @@ internal sealed class ServerHost : IAsyncDisposable
         using var sessionResources = new NativePvfSession(_pvf);
         NativePvfResources settings = helloLease.Resources;
         channel = settings.Channels.SingleOrDefault(value => value.ServerGroup == channel.ServerGroup && value.ChannelId == channel.ChannelId)
-            ?? throw new InvalidDataException("该频道已从当前原生 PVF 中移除。");
+            ?? throw new InvalidDataException("该频道未在本地服务端启用。");
         if (channelEnvironmentOverrideForTest is int testEnvironment)
             channel = channel with { Environment = testEnvironment };
         using var fairSkillSession=new NativeFairSkillSession(channel.IsPvpSkillTreeChannel);
@@ -559,10 +526,15 @@ internal sealed class ServerHost : IAsyncDisposable
         }
         async Task Send(byte cls, ushort code, byte[] body)
         {
+            long sendStarted = Stopwatch.GetTimestamp();
             byte[]? wrapped = sdk == null ? null : await sdk.Wrap(cls, code, body);
             byte[] frame = wrapped == null ? wire.Encode(cls, code, body) :
                 wire.EncodeSdkNotification(NotificationType.ENUM_NOTIPACKET_DPROTO, wrapped);
+            long encoded = Stopwatch.GetTimestamp();
             await stream.WriteAsync(frame, token);
+            long sent = Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(sendStarted, sent).TotalSeconds >= 1)
+                Log($"SLOW_SEND session={id} class={cls} id={code} encode-sdk-ms={Stopwatch.GetElapsedTime(sendStarted, encoded).TotalMilliseconds:F0} write-ms={Stopwatch.GetElapsedTime(encoded, sent).TotalMilliseconds:F0}");
             string head = cls == 0 && code is (ushort)NotificationType.ENUM_NOTIPACKET_USER_STATE
                 or (ushort)NotificationType.ENUM_NOTIPACKET_DUNGEON_INFO
                 or (ushort)NotificationType.ENUM_NOTIPACKET_USER_FATIGUE_ACCELERATION_STATE
@@ -1807,6 +1779,10 @@ internal sealed class ServerHost : IAsyncDisposable
                 continue;
             }
             var header = incoming.Frame.Header; byte[] encrypted = incoming.Frame.Encrypted;
+            long dispatchStarted = Stopwatch.GetTimestamp();
+            var queued = Stopwatch.GetElapsedTime(incoming.Frame.ReceivedAt, dispatchStarted);
+            if (queued.TotalSeconds >= 1)
+                Log($"SLOW_DISPATCH session={id} id={header.Type} seq={header.Sequence} after-read-ms={queued.TotalMilliseconds:F0}");
             byte[] body = header.Type == (ushort)CommandType.ENUM_CMDPACKET_DPROTO ? encrypted : wire.Decode(header, encrypted);
             Log($"RECV session={id} class={header.PacketClass} id={header.Type} body={body.Length} seq={header.Sequence}");
             if (account != null && sdk != null && header.PacketClass == 1 &&
@@ -1821,7 +1797,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     (inner.Length > ClientPacketHeader.Size && (byte)GameWire.Crc(inner.AsSpan(11)) != (byte)header.Checksum))
                     throw new InvalidDataException("SDK 返回的内部命令包头或校验无效。");
                 body = inner[ClientPacketHeader.Size..];
-                Log($"DPROTO command={header.Type} seq={header.Sequence} body={body.Length}");
+                Log($"DPROTO command={header.Type} seq={header.Sequence} body={body.Length} session={id} transport-seq={incoming.Frame.Header.Sequence}");
             }
             if (header.Type is 15 or 16 or 143)
                 Log($"WORLD_REQUEST session={id} id={header.Type} body={Convert.ToHexString(body)}");
@@ -1835,12 +1811,11 @@ internal sealed class ServerHost : IAsyncDisposable
                 ? previous + unchecked((short)(transportSequence - (ushort)previous))
                 : transportSequence;
             highestRequestSequence = Math.Max(highestRequestSequence ?? requestSequence, requestSequence);
+            long acquireStarted = Stopwatch.GetTimestamp();
             using var settingsLease = sessionResources.Acquire();
+            if (header.Type is 16 or 36 or 37 or 45 or 183)
+                Log($"REQUEST_READY session={id} id={header.Type} seq={transportSequence} after-read-ms={queued.TotalMilliseconds:F0} decode-sdk-ms={Stopwatch.GetElapsedTime(dispatchStarted, acquireStarted).TotalMilliseconds:F0} pvf-ms={Stopwatch.GetElapsedTime(acquireStarted).TotalMilliseconds:F0}");
             settings = settingsLease.Resources;
-            channel = settings.Channels.SingleOrDefault(value => value.ServerGroup == channel.ServerGroup && value.ChannelId == channel.ChannelId)
-                ?? throw new InvalidDataException("该频道已从更新后的原生 PVF 中移除。");
-            if (channelEnvironmentOverrideForTest is int activeTestEnvironment)
-                channel = channel with { Environment = activeTestEnvironment };
             selectedAuthority.UpdateChannelType(channel.IsPvp);
             if(fairSkillSession.SetMode(channel.IsPvpSkillTreeChannel) && activeCharacter!=null)
             {
@@ -3456,9 +3431,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     var schoolRows = new List<(int Channel, int Members, int TeamSize)>();
                     if (account.SchoolId != 0)
                     {
-                        var ready = Volatile.Read(ref _readyChannelPorts);
                         foreach (var schoolChannel in settings.Channels.Where(c => c.ServerGroup == channel.ServerGroup
-                            && c.Environment == 9 && ready.Contains(c.Port)).OrderBy(c => c.ChannelId))
+                            && c.Environment == 9).OrderBy(c => c.ChannelId))
                         {
                             int team = 2; // CLeagueMatch static initializer
                             if (_store.SchoolMatchParameter is int param && (param & 255) == schoolChannel.ChannelId)

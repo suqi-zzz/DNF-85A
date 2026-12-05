@@ -505,7 +505,7 @@ internal sealed partial class LocalStore
         using var command = db.CreateCommand(); command.Transaction = transaction;
         command.Parameters.AddWithValue("$id", characterId);
         command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(state));
-        command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id AND format='native85-world-v1'";
+        command.CommandText = UpdateWorldDocumentSql;
         if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("物品世界状态事务写入失败。");
     }
 

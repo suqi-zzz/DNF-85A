@@ -397,7 +397,7 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$id", characterId); command.Parameters.AddWithValue("$account", accountId);
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("教程升级角色事务竞争失败。");
             command.Parameters.Clear();
-            command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+            command.CommandText = UpdateWorldDocumentSql;
             command.Parameters.AddWithValue("$id", characterId);
             command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(upgraded));
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("教程升级世界状态事务失败。");

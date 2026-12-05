@@ -10,8 +10,6 @@ if ($env:DNF85_TEST_RUNTIME) {
         throw '隔离运行目录须位于工作区 _tmp 内。'
     }
     $sessionDirectory=$runtime
-    # The optional local client helper supports the installed runtime session.
-    $NoClientCompat=$true
 }
 $stateFile=Join-Path $sessionDirectory 'native-session.json'
 $state=if(Test-Path -LiteralPath $stateFile){Get-Content -Raw -LiteralPath $stateFile|ConvertFrom-Json}else{[pscustomobject]@{serverPid=0;clientPid=0;testControl='user-manual'}}
@@ -24,7 +22,6 @@ if ($ClientPath) {
     if (!(Test-Path -LiteralPath (Join-Path $image.DirectoryName 'Script.pvf') -PathType Leaf)) { throw '请指定包含 Script.pvf 的客户端目录内的主程序。' }
     $gamePath=$image.FullName
     $Client=$true
-    $NoClientCompat=$true
 }
 if ($Client -and !(Test-Path -LiteralPath $gamePath -PathType Leaf)) {
     throw "未找到客户端：$gamePath。请指定 -ClientPath 或 DNF85_CLIENT_PATH。"
@@ -92,31 +89,11 @@ if($Client){
     $state|Add-Member -NotePropertyName clientImage -NotePropertyValue $gamePath -Force
     $state|Add-Member -NotePropertyName clientStartTicks -NotePropertyValue $gameProcess.StartTime.ToUniversalTime().Ticks -Force
     Save-State
-    if(!$NoClientCompat){
-        $compatOut=Join-Path $sessionDirectory 'native-client-compat-stdout.log'
-        $compatErr=Join-Path $sessionDirectory 'native-client-compat-stderr.log'
-        $compatArgs='"'+(Join-Path $PSScriptRoot 'native_client_compat.py')+'" --state "'+$stateFile+'"'
-        if (Select-String -LiteralPath $logFile.FullName -Pattern 'READY native85-only .* sdk-configured=True' -Quiet) {
-            $compatArgs += ' --native-server-dproto'
-        }
-        $compatProcess=Start-Process -FilePath (Get-Command python).Source -ArgumentList $compatArgs -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $compatOut -RedirectStandardError $compatErr -PassThru
-        $state|Add-Member -NotePropertyName compatPid -NotePropertyValue $compatProcess.Id -Force
-        $state|Add-Member -NotePropertyName compatStartTicks -NotePropertyValue $compatProcess.StartTime.ToUniversalTime().Ticks -Force
-        Save-State
-        $compatReady=$false
-        for($i=0;$i -lt 30;$i++){
-            if($compatProcess.HasExited){throw ('本地角色列表兼容层启动失败：'+(Get-Content -Raw -LiteralPath $compatErr))}
-            $compatLog=Get-Content -Raw -LiteralPath $compatOut -ErrorAction SilentlyContinue
-            if($compatLog -match '"ready": true'){$compatReady=$true;break}
-            Start-Sleep -Milliseconds 250
-        }
-        if(!$compatReady){throw '本地角色列表兼容层未就绪；请检查日志'}
-    }
     try {
         $origin = & (Join-Path $PSScriptRoot 'get-client-origin.ps1') -ImagePath $gameProcess.Path -ClientProcessId $gameProcess.Id -ServerPvf (Join-Path $runtime 'Data\Pvf\Script.pvf')
         $origin | Add-Member -NotePropertyName clientPid -NotePropertyValue $gameProcess.Id
         $origin | Add-Member -NotePropertyName time -NotePropertyValue (Get-Date -Format o)
-        $origin | Add-Member -NotePropertyName clientCompatRequested -NotePropertyValue (!$NoClientCompat)
+        $origin | Add-Member -NotePropertyName clientCompatRequested -NotePropertyValue $false
         $origin | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $sessionDirectory "client-origin-$($gameProcess.Id).json") -Encoding utf8
     }
     catch { Write-Warning "本次客户端来源未核实：$_" }

@@ -121,7 +121,7 @@ internal static class NativeProtocolSelfTest
             using (var login = new PacketWriter())
             {
                 login.U32(0);
-                login.Ascii("1?127.0.0.1?7001?wire-foundation?0?1?0?0?20?1?0?0?0?0?0?47316030");
+                login.Ascii($"1?127.0.0.1?{host.ChannelPort}?wire-foundation?0?1?0?0?20?1?0?0?0?0?0?47316030");
                 login.Ascii(""); login.Ascii(""); login.Byte(0); login.U32(8); login.Zeros(8);
                 login.U32(20080418); login.U32(0); login.Byte(1); login.U32(0); login.Byte(0);
                 byte[] loginFields = login.ToArray();

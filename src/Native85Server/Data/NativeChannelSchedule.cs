@@ -6,7 +6,8 @@ namespace Native85Server.Data;
 internal sealed record NativeChannelSchedule(int ResetHour)
 {
     internal IReadOnlyList<IPEndPoint> StunEndpoints { get; init; } = [];
-    internal IPEndPoint DirectoryEndpoint { get; private init; } = new(IPAddress.Loopback, 7001);
+    private static IPEndPoint OriginalEndpoint() => new(IPAddress.Parse("127.0.0.2"), 7101);
+    internal IPEndPoint DirectoryEndpoint { get; private init; } = OriginalEndpoint();
     internal static NativeChannelSchedule Load(string dataDirectory)
     {
         string path = Path.Combine(dataDirectory, "cfg", "siroco.cfg");
@@ -48,7 +49,7 @@ internal sealed record NativeChannelSchedule(int ResetHour)
     {
         string path = Path.Combine(dataDirectory, "cfg", "channel.cfg");
         if (!File.Exists(path)) path = Path.Combine(AppContext.BaseDirectory, "cfg", "channel.cfg");
-        if (!File.Exists(path)) return new(IPAddress.Loopback, 7001); // Installations predating channel.cfg.
+        if (!File.Exists(path)) return OriginalEndpoint();
         bool server = true;
         string? host = null, portText = null;
         foreach (string raw in File.ReadLines(path))

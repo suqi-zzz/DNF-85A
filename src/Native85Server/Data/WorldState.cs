@@ -360,6 +360,13 @@ internal sealed partial class LocalStore
         return FairChannelView(db,transaction,character,state,archive);
     }
 
+    // Session timing is saved independently of gameplay, including when a gameplay transaction rewrites the document.
+    private const string UpdateWorldDocumentSql = """
+        UPDATE character_world_state
+        SET document=json_patch($document,json_object('LastWorldExitUtc',json_extract(document,'$.LastWorldExitUtc')))
+        WHERE character_id=$id AND format='native85-world-v1'
+        """;
+
     private static bool InsertWorldDocument(SqliteConnection db, SqliteTransaction transaction, int characterId, WorldState state)
     {
         using var command = db.CreateCommand();

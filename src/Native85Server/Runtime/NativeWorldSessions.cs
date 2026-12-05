@@ -232,6 +232,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
             if (_binding == null) return;
             LeaveMatching();
             _excludedManagers=[];
+            bool leftWorld;
             lock (owner._worldGate)
             {
                 owner.LeaveRecruitment(_binding);
@@ -242,7 +243,8 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                 owner.LeaveEnchant(_binding,true);
                 owner.ReleaseGuildInvitations(_binding.SelectionId);
                 owner.ForgetMentorRequests(_binding.SelectionId);
-                if (owner._inWorld.Remove(_binding.SelectionId, out var departing))
+                leftWorld=owner._inWorld.Remove(_binding.SelectionId, out var departing);
+                if (departing!=null)
                 {
                     owner.PublishFriendPresence(departing, false);
                     owner.PublishPvpBuddyPresence(departing,false);
@@ -259,9 +261,16 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                             view.Member.Queue.TryWrite(new NativeMatchingPublication(view.Member.SelectionId, NotificationType.ENUM_NOTIPACKET_USER_LEAVE, body));
                 }
             }
-            ((ICollection<KeyValuePair<int, Binding>>)owner._accounts).Remove(new(_account, _binding));
-            _binding = null; _account = 0;
-            _townChat = new();
+            try
+            {
+                if(leftWorld) owner.RecordWorldExit(_binding.CharacterId);
+            }
+            finally
+            {
+                ((ICollection<KeyValuePair<int, Binding>>)owner._accounts).Remove(new(_account, _binding));
+                _binding = null; _account = 0;
+                _townChat = new();
+            }
         }
         public void Dispose() => Clear();
     }
@@ -284,6 +293,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
     }
 
     private void LogGuildLogoutError(Exception ex) => log?.Invoke($"GUILD_LOGOUT {ex.Message}");
+    private void RecordWorldExit(int characterId) => store?.RecordWorldExit(characterId);
 
     internal Dictionary<int, byte> GuildChannels(int group, int guild)
     {

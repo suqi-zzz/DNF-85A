@@ -10,23 +10,27 @@
     <NativeCipherSource>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', '..', 'native', 'crypto85'))</NativeCipherSource>
     <DprotoDirectory Condition="'$(DprotoDirectory)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', '..', 'artifacts', 'dproto85'))</DprotoDirectory>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(PublishSingleFile)' == 'true'">
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishReadyToRunComposite>false</PublishReadyToRunComposite>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
     <NativeCipherInput Include="$(NativeCipherSource)**\*.cpp;$(NativeCipherSource)**\*.h;$(NativeCipherSource)**\*.inc;$(NativeCipherSource)build.ps1" />
     <None Include="$(NativeCipherDirectory)native85_cipher.dll" Link="native85_cipher.dll"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="..\..\start-server.cmd;..\..\start-client.cmd" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\start-server.cmd;..\..\start-client.cmd" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <None Include="$(DprotoDirectory)/session.exe;$(DprotoDirectory)/libantisvrimport.dll"
-          Condition="Exists('$(DprotoDirectory)')" Link="Data/dproto85/%(Filename)%(Extension)"
+          Condition="Exists('$(DprotoDirectory)')" Link="Data/dproto85/%(Filename)%(Extension)" ExcludeFromSingleFile="true"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(DprotoDirectory)/tss/dp_comm_config;$(DprotoDirectory)/tss/dp_comm_config_head;$(DprotoDirectory)/tss/dp_code_config"
-          Condition="Exists('$(DprotoDirectory)')" Link="Data/dproto85/tss/%(Filename)%(Extension)"
+          Condition="Exists('$(DprotoDirectory)')" Link="Data/dproto85/tss/%(Filename)%(Extension)" ExcludeFromSingleFile="true"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Update="cfg\*.cfg" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="cfg\member_*.tbl" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="cfg\guild_attendance.tbl" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="cfg\auction-taiwan.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="cfg\*.cfg;cfg\member_*.tbl;cfg\guild_attendance.tbl;cfg\auction-taiwan.xml"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <EmbeddedResource Include="cfg\auction-category-ranges.json" LogicalName="auction-category-ranges.json" />
   </ItemGroup>
   <Target Name="BuildNativeCipher" BeforeTargets="PrepareForBuild" Inputs="@(NativeCipherInput)" Outputs="$(NativeCipherDirectory)native85_cipher.dll">

@@ -139,7 +139,7 @@ jobs:
               exit 1
             fi
           done
-          (cd release && zip -qr "$asset" Server)
+          (cd release && zip -qr "$asset" Server Run/dbghelp.dll Run/db_ghelp.dll Run/DNFServer.dll Run/DNFServer.ini)
           if [[ -z "$existing" ]]; then
             gh release create "$tag" --draft --title "DNF 85A 服务端 $tag" --notes-file "$notes" --target "$GITHUB_SHA"
           else

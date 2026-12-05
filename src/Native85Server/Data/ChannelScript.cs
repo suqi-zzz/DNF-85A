@@ -14,11 +14,11 @@ internal static class ChannelScript
         {
             var token = tokens[at++];
             if (token.Type != 5) throw new InvalidDataException("频道脚本缺少段落标签。");
-            if (token.Text == "[server]" && (at >= tokens.Count || tokens[at].Type != 2))
+            if (token.Text == "[server]" && at >= tokens.Count)
                 throw new InvalidDataException("频道脚本缺少大区编号。");
-            if (token.Text == "[server]" && serverGroup.HasValue && tokens[at].Integer != serverGroup.Value)
+            int group = token.Text == "[server]" ? tokens[at++].ScanInt("etc/channel_info.etc [server]") : 0;
+            if (token.Text == "[server]" && serverGroup.HasValue && group != serverGroup.Value)
             {
-                at++;
                 while (at < tokens.Count && tokens[at].Type != 5) at++;
                 if (at < tokens.Count && tokens[at].Text == "[/server]") at++;
                 continue;
@@ -26,21 +26,11 @@ internal static class ChannelScript
             text.AppendLine().AppendLine(token.Text);
             if (token.Text == "[server]")
             {
-                text.AppendLine(tokens[at++].Integer.ToString(CultureInfo.InvariantCulture));
+                text.AppendLine(group.ToString(CultureInfo.InvariantCulture));
                 while (at < tokens.Count && tokens[at].Type != 5)
                 {
-                    if (tokens.Count - at < 16) throw new InvalidDataException("频道行被截断。");
-                    text.Append(tokens[at].Integer).Append('\t')
-                        .Append('`').Append('<').Append(tokens[at + 1].Integer).Append("::")
-                        .Append(tokens[at + 2].Text).Append(">`\t")
-                        .Append(tokens[at + 3].Integer).Append("\t`")
-                        .Append(tokens[at + 4].Text).Append("`\t").Append(tokens[at + 5].Integer);
-                    for (int i = 6; i < 16; i++)
-                        text.Append('\t').Append(tokens[at + i].Float.ToString("0.0######", CultureInfo.InvariantCulture));
-                    // This client's text importer consumes an additional
-                    // description string after ten floats (0x4647A7).
-                    text.AppendLine("\t``");
-                    at += 16;
+                    var channel = ChannelCatalog.ReadRow(tokens, ref at, group, out int? table);
+                    AppendRow(text, channel, table);
                 }
             }
             else
@@ -59,6 +49,22 @@ internal static class ChannelScript
                 }
             }
         }
-        return Encoding.UTF8.GetBytes(text.ToString().Replace("\r\n", "\n"));
+        // Literal names use the Taiwan client's narrow-string code page (0x1432B80).
+        return Encoding.GetEncoding(950).GetBytes(text.ToString().Replace("\r\n", "\n"));
+    }
+
+    internal static void AppendRow(StringBuilder text, ChannelDefinition channel, int? table)
+    {
+        text.Append(channel.ChannelId).Append("\t`");
+        if (table.HasValue) text.Append('<').Append(table.Value).Append("::");
+        text.Append(channel.NameKey);
+        if (table.HasValue) text.Append('>');
+        text.Append("`\t").Append(channel.Environment).Append("\t`")
+            .Append(channel.DungeonGroup).Append("`\t").Append(channel.ExperienceBonus);
+        foreach (float modifier in channel.Modifiers)
+            text.Append('\t').Append(modifier.ToString("0.0######", CultureInfo.InvariantCulture));
+        // This client's text importer consumes an additional
+        // description string after ten floats (0x4647A7).
+        text.Append("\t``\n");
     }
 }

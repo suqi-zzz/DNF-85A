@@ -400,7 +400,7 @@ internal static class NativeDungeonRecoverySelfTest
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(database)! };
         if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(Program).Assembly.Location);
+            start.ArgumentList.Add(Path.GetFullPath(Environment.GetCommandLineArgs()[0]));
         start.ArgumentList.Add("--recover-dungeon-clears"); start.ArgumentList.Add(database);
         using var process = Process.Start(start) ?? throw new InvalidDataException("cannot start isolated recovery child");
         Console.WriteLine($"SELFTEST_RECOVERY_PROCESS pid={process.Id} database={database}");

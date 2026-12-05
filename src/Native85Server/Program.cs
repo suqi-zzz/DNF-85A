@@ -78,7 +78,7 @@ internal static class Program
                 ? PortableInstallation.FindArchive() ?? throw new FileNotFoundException("未找到 Script.pvf。请检查同级 Run 或 Server/Data/Pvf。")
                 : args.Length > 1 ? Path.GetFullPath(args[1]) : DefaultArchive();
             using var archive = new NativePvfArchive(path);
-            var channels = ChannelCatalog.Load(archive);
+            var channels = args[0] is "--inspect-pvf" or "--selftest" ? ChannelCatalog.Load(archive) : LocalChannelTable.Channels;
             Console.WriteLine($"原生 PVF：{path}");
             Console.WriteLine($"GUID={archive.Guid} version={archive.Version} files={archive.Entries.Count} bytes={archive.Length}");
             foreach (var group in channels.GroupBy(c => c.ServerGroup))
@@ -983,9 +983,9 @@ internal static class Program
             && channels.All(c => c.Port is > 7001 and <= 65535 && ChannelCatalog.GroupName(c.ServerGroup).Length < 20)
             && channels.Any(c => c.ServerGroup == 3 && c.ChannelId == 52 && c.Environment == 13),
             "三个服务器组全部 98 频道及 PvP 端口无冲突");
-        var enabledChannels = ChannelCatalog.Enabled(archive);
-        string enabledScript = Encoding.UTF8.GetString(ChannelScript.Export(archive, ChannelCatalog.ActiveServerGroup));
-        Require(enabledChannels.Count == 36 && enabledChannels.All(channel => channel.ServerGroup == 3)
+        var enabledChannels = LocalChannelTable.Channels;
+        string enabledScript = Encoding.ASCII.GetString(LocalChannelTable.Script);
+        Require(enabledChannels.Count == 21 && enabledChannels.All(channel => channel.ChannelId != 10) && enabledChannels.All(channel => channel.ServerGroup == 3)
             && enabledScript.Contains("[server]\n3\n") && !enabledScript.Contains("[server]\n1\n")
             && !enabledScript.Contains("[server]\n2\n"), "运行频道和脚本只发布真实希罗克大区");
         var templates = CharacterTemplates.Load(archive);

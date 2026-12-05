@@ -1,10 +1,11 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Native85Server.Data;
 using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
-internal sealed record NativeRawGameFrame(ClientPacketHeader Header, byte[] Encrypted);
+internal sealed record NativeRawGameFrame(ClientPacketHeader Header, byte[] Encrypted, long ReceivedAt);
 internal sealed record NativeGameInput(NativeRawGameFrame? Frame, NativeDungeonPublication? Publication);
 
 /// <summary>One outstanding raw TCP read survives timer/publication wakeups.
@@ -24,7 +25,7 @@ internal sealed class NativeGameInbox(Stream stream, CancellationToken token, Ti
         byte[] bytes = new byte[ClientPacketHeader.Size]; await stream.ReadExactlyAsync(bytes, _stop.Token);
         var header = ClientPacketHeader.Read(bytes);
         byte[] encrypted = new byte[header.Length - ClientPacketHeader.Size]; await stream.ReadExactlyAsync(encrypted, _stop.Token);
-        return new(header, encrypted);
+        return new(header, encrypted, Stopwatch.GetTimestamp());
     }
     internal async Task<NativeGameInput> Next(TimeSpan? tickDelay)
     {

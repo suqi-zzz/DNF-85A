@@ -635,7 +635,7 @@ internal sealed partial class LocalStore
             {
                 command.Parameters.Clear();
                 command.Transaction = transaction;
-                command.CommandText = "UPDATE character_world_state SET document=$document WHERE character_id=$id";
+                command.CommandText = UpdateWorldDocumentSql;
                 command.Parameters.AddWithValue("$id", characterId);
                 command.Parameters.AddWithValue("$document", JsonSerializer.Serialize(updated));
                 if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("Tutorial progress persistence failed.");

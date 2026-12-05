@@ -39,9 +39,9 @@ internal static class ChannelCatalog
                 string? tag = tokens[at++].Text;
                 if (tag == "[server]")
                 {
-                    if (at >= tokens.Count || tokens[at].Type != 2)
+                    if (at >= tokens.Count)
                         throw new InvalidDataException("85A 频道服务器组缺少编号。");
-                    group = tokens[at++].Integer;
+                    group = tokens[at++].ScanInt("etc/channel_info.etc [server]");
                     if (group <= 0 || group > 255) throw new InvalidDataException("85A 服务器组编号越界。");
                 }
                 else if (tag == "[dungeon]")
@@ -68,19 +68,11 @@ internal static class ChannelCatalog
                 continue;
             }
             if (group == 0) { at++; continue; }
-            if (at + 16 > tokens.Count) throw new InvalidDataException("85A 频道行被截断。");
-            byte[] expected = [2, 9, 10, 2, 7, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
-            for (int i = 0; i < expected.Length; i++)
-                if (tokens[at + i].Type != expected[i])
-                    throw new InvalidDataException($"85A 频道行字段类型不符：token={at + i}");
-            int id = tokens[at].Integer;
+            var channel = ReadRow(tokens, ref at, group, out _);
+            int id = channel.ChannelId;
             if (id < 0 || id > 255 || !identities.Add((group, id)))
                 throw new InvalidDataException("85A 频道编号越界或重复。");
-            var modifiers = new float[10];
-            for (int i = 0; i < modifiers.Length; i++) modifiers[i] = tokens[at + 6 + i].Float;
-            string groupName = tokens[at + 4].Text!;
-            var channel = new ChannelDefinition(group, id, tokens[at + 2].Text!,
-                tokens[at + 3].Integer, groupName, tokens[at + 5].Integer, modifiers);
+            string groupName = channel.DungeonGroup;
             if (groupName != "[none]")
             {
                 if (!dungeonGroups.TryGetValue(groupName, out var ids))
@@ -88,9 +80,31 @@ internal static class ChannelCatalog
                 channel = channel with { BonusDungeons = ids };
             }
             channels.Add(channel);
-            at += 16;
         }
         if (channels.Count == 0) throw new InvalidDataException("原生 85A PVF 中没有频道定义。");
         return channels;
+    }
+
+    internal static ChannelDefinition ReadRow(IReadOnlyList<ScriptToken> tokens, ref int at, int group, out int? nameTable)
+    {
+        int id = tokens[at].ScanInt($"[server] {group} 频道编号 token={at}");
+        at++;
+        string row = $"etc/channel_info.etc [server] {group} 频道 {id}";
+        nameTable = null;
+        if (at < tokens.Count && tokens[at].Type == 9) nameTable = tokens[at++].Integer;
+        if (at >= tokens.Count || tokens[at].Type != (nameTable.HasValue ? 10 : 7))
+            throw new InvalidDataException($"{row} 名称缺少{(nameTable.HasValue ? "文本引用键" : "字符串或文本引用")}，token={at}。");
+        string name = tokens[at++].Text!;
+        if (tokens.Count - at < 13) throw new InvalidDataException($"{row} 缺少类型、地下城组、经验加成或十项比例。");
+        int environment = tokens[at++].ScanInt($"频道 {group}/{id} 类型");
+        if (tokens[at] is not { Type: 7, Text: string dungeonGroup })
+            throw new InvalidDataException($"{row} 缺少地下城组字符串，token={at}。");
+        at++;
+        int bonus = tokens[at++].ScanInt($"频道 {group}/{id} 经验加成");
+        var modifiers = new float[10];
+        for (int i = 0; i < modifiers.Length; i++)
+            modifiers[i] = tokens[at++].ScanFloat($"频道 {group}/{id} 比例 {i + 1}");
+        if (at < tokens.Count && tokens[at] is { Type: 7, Text: "" }) at++;
+        return new(group, id, name, environment, dungeonGroup, bonus, modifiers);
     }
 }

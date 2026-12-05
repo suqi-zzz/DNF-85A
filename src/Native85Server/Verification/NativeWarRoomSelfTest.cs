@@ -29,7 +29,9 @@ internal static class NativeWarRoomSelfTest
             [channelFile] = NativePvfFixture.ChangeToken(source,channelFile,tokens[weightIndex],BitConverter.SingleToUInt32Bits(0.5f)),
             [warFile] = NativePvfFixture.ChangeAfter(source,warFile,"[counter]",1,2)
         });
-        using var resources = new NativePvfResources(fixture, 1);
+        using var fixtureArchive = new NativePvfArchive(fixture);
+        var fixtureChannels = ChannelCatalog.Enabled(fixtureArchive);
+        using var resources = new NativePvfResources(fixture, 1, fixtureChannels);
         var channel = resources.Channels.Single(c => c.ChannelId == 11);
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         var account = store.Login("war-rooms",20,1);
@@ -38,7 +40,7 @@ internal static class NativeWarRoomSelfTest
         using var log = new StringWriter();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var clock=new Clock();
-        await using var host = new ServerHost(resources.Archive, directory, log, clock);
+        await using var host = new ServerHost(resources.Archive, directory, log, clock, channelsForTest: fixtureChannels);
         if (seats)
         {
             var players = new List<NativeNetworkRecoverySelfTest.Client>();

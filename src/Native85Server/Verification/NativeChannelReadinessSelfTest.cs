@@ -17,32 +17,51 @@ internal static class NativeChannelReadinessSelfTest
         string staged = Path.Combine(directory, "updated.pvf");
         File.Copy(source.Path, live);
         const string resource = "etc/channel_info.etc";
-        var existing = ChannelCatalog.Enabled(source);
+        var existing = LocalChannelTable.Channels;
+        var rawChannels = ChannelCatalog.Enabled(source);
         var exported = System.Text.Encoding.UTF8.GetString(ChannelScript.Export(source, ChannelCatalog.ActiveServerGroup))
             .Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var serverTags = exported.Where(line => line is "[server]" or "[/server]").ToArray();
         Check(serverTags.SequenceEqual(new[] {"[server]", "[/server]"}) &&
             exported[Array.IndexOf(exported, "[server]") + 1] == ChannelCatalog.ActiveServerGroup.ToString(),
             "realm filtering removes the complete excluded sections and retains a balanced Siroco section");
-        int[] newIds = Enumerable.Range(1, 255).Except(existing.Select(channel => channel.ChannelId)).Take(2).ToArray();
+        int[] newIds = Enumerable.Range(1, 255).Except(rawChannels.Select(channel => channel.ChannelId)).Take(2).ToArray();
         var tokens = source.Tokens(resource);
         int firstRow = Enumerable.Range(0, tokens.Count - 1).Single(index => tokens[index].Text == "[server]"
             && tokens[index + 1].Integer == ChannelCatalog.ActiveServerGroup) + 2;
-        int firstNewPort = (existing[0] with { ChannelId = newIds[0] }).Port;
-        int secondNewPort = (existing[1] with { ChannelId = newIds[1] }).Port;
         byte[] settings = NativePvfFixture.ChangeToken(source, resource, tokens[firstRow], (uint)newIds[0]);
-        settings = NativePvfFixture.ChangeToken(source, resource, tokens[firstRow + 16], (uint)newIds[1], settings);
+        int nextRow = firstRow;
+        ChannelCatalog.ReadRow(tokens, ref nextRow, ChannelCatalog.ActiveServerGroup, out int? nameTable);
+        NativePvfFixture.ChangeToken(source, resource, tokens[nextRow], (uint)newIds[1], settings);
+        const string literalName = "測試頻道";
+        var replacements = new Dictionary<string,byte[]>();
+        int tail = firstRow + (nameTable.HasValue ? 3 : 2);
+        // The first two war-room modes have no dungeon; mode 2 has a real destination.
+        NativePvfFixture.ChangeTokenType(source, resource, tokens[tail + 5], 2, 1, settings);
+        using var edited = new MemoryStream();
+        using var rowWriter = new BinaryWriter(edited);
+        edited.Write(settings.AsSpan(0, tokens[firstRow + 1].SourceOffset));
+        rowWriter.Write((byte)7); rowWriter.Write(NativePvfFixture.EnsureString(source, replacements, literalName));
+        edited.Write(settings.AsSpan(tokens[tail].SourceOffset, 13 * 5));
+        rowWriter.Write((byte)7); rowWriter.Write(NativePvfFixture.EnsureString(source, replacements, ""));
+        edited.Write(settings.AsSpan(tokens[nextRow].SourceOffset));
+        replacements[resource] = edited.ToArray();
         const string serverParameter = "etc/serverparameter.etc";
         var parameters = source.Tokens(serverParameter);
         int lastVersion = Enumerable.Range(0, parameters.Count)
             .Last(i => parameters[i].Type == 5 && parameters[i].Text == "[script version]") + 1;
         uint originalVersion = parameters[lastVersion].Raw;
         uint updatedVersion = originalVersion ^ 1;
-        NativePvfFixture.Write(source, staged, new Dictionary<string, byte[]>
+        replacements[serverParameter] = NativePvfFixture.ChangeToken(source, serverParameter, parameters[lastVersion], updatedVersion);
+        NativePvfFixture.Write(source, staged, replacements);
+        using (var updated = new NativePvfArchive(staged))
         {
-            [resource] = settings,
-            [serverParameter] = NativePvfFixture.ChangeToken(source, serverParameter, parameters[lastVersion], updatedVersion)
-        });
+            var rows = ChannelCatalog.Enabled(updated);
+            var weights = rawChannels[0].Modifiers.ToArray();
+            weights[2] = 1f;
+            Check(rows.Count == rawChannels.Count && rows[0].NameKey == literalName && rows[0].Modifiers.SequenceEqual(weights) &&
+                rows[1].NameKey == rawChannels[1].NameKey, "literal channel name, numeric grid and next row retain their fields");
+        }
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         using var log = new ShutdownLog();
@@ -56,45 +75,45 @@ internal static class NativeChannelReadinessSelfTest
             "this_ip=127.0.0.1\nthis_tcp_port=7001\n[SERVER]\nthis_ip '127.0.0.2'\nthis_tcp_port '7101' // VM directory\n[bridge]\nthis_tcp_port=65536\n");
         Check(NativeChannelSchedule.Load(directory).DirectoryEndpoint.Equals(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 7101)),
             "the original local client can select its configured loopback alias and directory port");
-        File.WriteAllText(Path.Combine(cfg, $"siroco{existing[2].ChannelId}.cfg"), "max_user_num = 237");
+        var populationChannel = existing.Single(c => c.ChannelId == 12);
+        File.WriteAllText(Path.Combine(cfg, $"siroco{populationChannel.ChannelId}.cfg"), "max_user_num = 237");
         await using var stun = new NativeStunService(Enumerable.Repeat(new IPEndPoint(IPAddress.Loopback, 0), 3).ToArray());
         await VerifyStun(stun, deadline.Token);
         await using var host = new ServerHost(archive, directory, log,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots")) { Stun = stun };
         archive.Dispose();
         var listeners = new ConcurrentDictionary<int, TcpListener>();
-        var firstStagedListener = new TaskCompletionSource<TcpListener>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var shutdownBindEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseShutdownBind = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        int allowSecondPort = 0;
-        int holdOriginalPort = 0;
-        Task serving = host.Run(deadline.Token, logicalPort =>
+        TcpListener Bind(int port)
         {
-            if (logicalPort == secondNewPort && Volatile.Read(ref allowSecondPort) == 0)
-                throw new SocketException((int)SocketError.AddressAlreadyInUse);
-            if (logicalPort == existing[0].Port && Volatile.Read(ref holdOriginalPort) != 0)
-            {
-                shutdownBindEntered.TrySetResult();
-                releaseShutdownBind.Task.Wait(deadline.Token);
-            }
             var listener = new TcpListener(IPAddress.Loopback, 0);
-            listeners[logicalPort] = listener;
-            if (logicalPort == firstNewPort) firstStagedListener.TrySetResult(listener);
+            listeners[port] = listener;
             return listener;
-        });
+        }
+        try
+        {
+            await host.Run(deadline.Token, port => port == existing[1].Port
+                ? throw new SocketException((int)SocketError.AddressAlreadyInUse) : Bind(port));
+            throw new InvalidDataException("启动时应拒绝已占用的游戏端口。");
+        }
+        catch (SocketException error) when (error.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            Check(!listeners.ContainsKey(host.ChannelPort) && Port(listeners[existing[0].Port]) == 0,
+                "failed startup releases earlier binds before advertising the directory");
+        }
+        Task serving = host.Run(deadline.Token, Bind);
         try
         {
             await WaitForLog("PVF_ACTIVE generation=1 ");
             Check(host.ChannelPort == 7101, "directory listener uses the server section of the native channel.cfg");
             int discoveryPort = Port(listeners[host.ChannelPort]);
             Check(await ReplyType(discoveryPort, 1) == 3, "baseline list is served after startup binds");
-            await using (var counter = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token))
+            await using (var counter = await NativeNetworkRecoverySelfTest.Client.Connect(host, populationChannel, deadline.Token))
             {
                 await counter.Login(account.Login);
                 Check(counter.Seen.Single(p => p.Class == 0 && p.Id == 416).Body[0] == 0,
                     "fresh account receives an empty notice list before selection");
                 var before = await ReadPopulation(discoveryPort, deadline.Token);
-                Check(before[11] == (1000, 0) && before[existing[2].ChannelId] == (237, 0),
+                Check(before[11] == (1000, 0) && before[populationChannel.ChannelId] == (237, 0),
                     "directory uses the VM capacity and local per-channel override, and excludes unselected users");
                 await counter.Select();
                 var selection = counter.Seen.Single(p => p.Class == 1 && p.Id == 4);
@@ -126,12 +145,12 @@ internal static class NativeChannelReadinessSelfTest
                     await counter.Send(475, mark.ToArray());
                     Check((await counter.ReadUntil(1,475)).Body[0] == 1, "notice acknowledgement is replay safe");
                 }
-                Check((await ReadPopulation(discoveryPort, deadline.Token))[existing[2].ChannelId] == (237, 1),
+                Check((await ReadPopulation(discoveryPort, deadline.Token))[populationChannel.ChannelId] == (237, 1),
                     "directory includes the selected character in its own channel");
             }
-            Check((await ReadPopulation(discoveryPort, deadline.Token))[existing[2].ChannelId] == (237, 0),
+            Check((await ReadPopulation(discoveryPort, deadline.Token))[populationChannel.ChannelId] == (237, 0),
                 "disconnect removes the character from the published population");
-            await using (var returning = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token))
+            await using (var returning = await NativeNetworkRecoverySelfTest.Client.Connect(host, populationChannel, deadline.Token))
             {
                 await returning.Login(account.Login);
                 var loginSequence = returning.Seen.Select(p => (p.Class, p.Id)).ToList();
@@ -144,7 +163,7 @@ internal static class NativeChannelReadinessSelfTest
                 Check(returning.Seen.Single(p => p.Class == 0 && p.Id == 440).Body.AsSpan().StartsWith(new byte[] { 1,64 }),
                     "reselection restores the character's own notice independently of account notices");
             }
-            await using var signedIn = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token);
+            await using var signedIn = await NativeNetworkRecoverySelfTest.Client.Connect(host, populationChannel, deadline.Token);
             VerifyAdvertisedStun(signedIn.Seen.Single(packet => packet.Class == 0 && packet.Id == 1).Body, stun);
             Check((await signedIn.LoginWithScriptVersion("baseline-pvf", originalVersion)).Body[0] == 1,
                 "baseline login accepts the original script version");
@@ -154,18 +173,21 @@ internal static class NativeChannelReadinessSelfTest
             Check(auctionStatus.Length == 2 && auctionStatus[0].Body.AsSpan().StartsWith(new byte[] { 0,1 }) &&
                 auctionStatus[1].Body.AsSpan().StartsWith(new byte[] { 1,0 }) && signedIn.Seen[^1].Class == 1 &&
                 signedIn.Seen[^1].Id == 1, "gold and point auction availability precede the login acknowledgement");
-            await using var pendingLogin = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token);
+            await using var pendingLogin = await NativeNetworkRecoverySelfTest.Client.Connect(host, populationChannel, deadline.Token);
+            var originalScript = await ReadDirectory(discoveryPort, 9, deadline.Token);
+            var originalList = await ReadDirectory(discoveryPort, 1, deadline.Token);
+            var originalListeners = listeners.ToArray();
+            int[] expectedIds = [1, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 52, 53, 54, 55, 56];
+            Check((await ReadPopulation(discoveryPort, deadline.Token)).Keys.SequenceEqual(expectedIds)
+                && listeners.Keys.Order().SequenceEqual(expectedIds.Select(id => 30000 + id).Append(host.ChannelPort).Order()),
+                "the directory binds and advertises exactly the 21 installed channels");
             File.Move(staged, live, true);
-            string bindError = new SocketException((int)SocketError.AddressAlreadyInUse).Message;
-            await WaitForLog("PVF_UPDATE rejected reason=" + bindError);
-            var rolledBack = await firstStagedListener.Task.WaitAsync(deadline.Token);
-            Check(Port(rolledBack) == 0 && Port(listeners[existing[0].Port]) != 0,
-                "partial bind closes the staged listener and keeps the existing ones");
-            Check(await ReplyType(discoveryPort, 1) == null && await ReplyType(discoveryPort, 9) == null,
-                "both discovery responses withhold the candidate while a required listener cannot bind");
-            await WaitForLog("当前 PVF 的频道监听尚未全部就绪");
-            Volatile.Write(ref allowSecondPort, 1);
             await WaitForLog("PVF_ACTIVE generation=2 ");
+            var updatedList = await ReadDirectory(discoveryPort, 1, deadline.Token);
+            var updatedScript = await ReadDirectory(discoveryPort, 9, deadline.Token);
+            Check(originalList.SequenceEqual(updatedList) && originalScript.SequenceEqual(updatedScript)
+                && originalListeners.All(pair => listeners[pair.Key] == pair.Value),
+                "editing PVF channel identities, name and weights keeps both directory replies and all listeners");
             var mismatch = await pendingLogin.LoginWithScriptVersion("outdated-pvf", originalVersion);
             Check(mismatch.Body.AsSpan(0, 2).SequenceEqual(new byte[] { 0, 23 }),
                 "a greeting before PVF replacement and login after it returns the native version error");
@@ -173,17 +195,11 @@ internal static class NativeChannelReadinessSelfTest
             await signedIn.Send(439, []);
             Check((await signedIn.ReadUntil(1, 439)).Body[0] == 1,
                 "an authenticated connection remains usable after the login script version changes");
-            await using (var updatedLogin = await NativeNetworkRecoverySelfTest.Client.Connect(host, existing[2], deadline.Token))
+            await using (var updatedLogin = await NativeNetworkRecoverySelfTest.Client.Connect(host, populationChannel, deadline.Token))
             {
                 Check((await updatedLogin.LoginWithScriptVersion("updated-pvf", updatedVersion)).Body[0] == 1,
                     "login accepts the last script version in the published server parameters");
             }
-            Check(Port(listeners[firstNewPort]) != 0 && Port(listeners[secondNewPort]) != 0
-                && Port(listeners[existing[0].Port]) == 0 && Port(listeners[existing[1].Port]) == 0,
-                "successful retry binds both new listeners and closes removed listeners");
-            Check(await ReplyType(discoveryPort, 1) == 3 && await ReplyType(discoveryPort, 9) == 10,
-                "both discovery responses are available once every configured listener is ready");
-
             using var idle = new TcpClient();
             await idle.ConnectAsync(IPAddress.Loopback, discoveryPort, deadline.Token);
             using NetworkStream idleStream = idle.GetStream();
@@ -220,24 +236,14 @@ internal static class NativeChannelReadinessSelfTest
             }
 
 
-            File.Copy(source.Path, staged);
-            Volatile.Write(ref holdOriginalPort, 1);
-            File.Move(staged, live, true);
-            await shutdownBindEntered.Task.WaitAsync(deadline.Token);
             Task disposal = host.DisposeAsync().AsTask();
             try
             {
-                Check(!disposal.IsCompleted, "disposal waits for an in-flight listener reconciliation");
-                releaseShutdownBind.TrySetResult();
                 await log.DisconnectReached.Task.WaitAsync(deadline.Token);
                 Check(!disposal.IsCompleted && !serving.IsCompleted,
                     "shutdown waits for an accepted connection to finish its cleanup");
             }
-            finally
-            {
-                releaseShutdownBind.TrySetResult();
-                log.ReleaseDisconnect.TrySetResult();
-            }
+            finally { log.ReleaseDisconnect.TrySetResult(); }
             await disposal.WaitAsync(deadline.Token);
             Check(serving.IsCompleted && listeners.Values.All(listener => Port(listener) == 0),
                 "disposal completes after the listener task and all owned sockets close");
@@ -250,9 +256,8 @@ internal static class NativeChannelReadinessSelfTest
             try { await serving; }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
         }
-        Console.WriteLine("PASS loopback listener publication, bind failure rollback and discovery retry after PVF replacement");
+        Console.WriteLine("PASS fixed Siroco directory and listeners across PVF replacement; partial startup bind rollback");
         Console.WriteLine("PASS encrypted login uses the published PVF script version and rejects stale clients with error 23");
-        Console.WriteLine("PASS loopback listener disposal waits for an interrupted PVF listener reconciliation");
         Console.WriteLine("PASS loopback shutdown drains an accepted idle connection before disposing resources");
 
         async Task WaitForLog(string marker)
@@ -285,7 +290,7 @@ internal static class NativeChannelReadinessSelfTest
 
     private static int Port(TcpListener listener) => ((IPEndPoint)listener.LocalEndpoint).Port;
 
-    private static async Task<Dictionary<int,(int Capacity,int Online)>> ReadPopulation(int port, CancellationToken token)
+    private static async Task<byte[]> ReadDirectory(int port, byte request, CancellationToken token)
     {
         using var socket = new TcpClient();
         await socket.ConnectAsync(IPAddress.Loopback, port, token);
@@ -302,14 +307,19 @@ internal static class NativeChannelReadinessSelfTest
             return payload;
         }
         var greeting = await Exchange(11,new byte[32]);
-        var encrypted = await Exchange(1,[]);
+        var encrypted = await Exchange(request,[]);
         using var compressed = new MemoryStream(encrypted);
         using var zlib = new System.IO.Compression.ZLibStream(compressed,System.IO.Compression.CompressionMode.Decompress);
         using var buffer = new MemoryStream();
         await zlib.CopyToAsync(buffer,token);
         using var aes = System.Security.Cryptography.Aes.Create();
         aes.Key = greeting.AsSpan(4,16).ToArray();
-        var reader = new PacketReader(aes.DecryptEcb(buffer.ToArray(),System.Security.Cryptography.PaddingMode.None));
+        return aes.DecryptEcb(buffer.ToArray(),System.Security.Cryptography.PaddingMode.None);
+    }
+
+    private static async Task<Dictionary<int,(int Capacity,int Online)>> ReadPopulation(int port, CancellationToken token)
+    {
+        var reader = new PacketReader(await ReadDirectory(port, 1, token));
         Check(reader.I32() == 1, "only one active realm");
         reader.Bytes(20);
         int count = reader.I32();

@@ -1,48 +1,55 @@
-# DNF 85A 本地模拟服务端
+# DNF 85A 台服本地模拟服务端
 
-这是一个独立的 Windows 本地服务端，面向《地下城与勇士》台服 85A 配套客户端。它用 C# 和 .NET 10 实现频道、角色、城镇、任务、背包、战斗和结算，用 SQLite 保存本地进度，并从 85A 的 `Script.pvf` 读取游戏配置。部分多人玩法和历史活动仍在验证中。服务端监听本机回环地址，适合单机游玩和离线验证。
+在 Windows x64 上用配套的台服 85A（0828）客户端单机游玩。服务端从 `Script.pvf` 读取任务、道具和副本等配置，用 SQLite 保存账号和角色。已接入频道、建角、初始任务、城镇服务和副本结算，部分多人玩法与历史活动仍在验证中。
 
-项目提供服务端源码和构建包。请自行准备台服 85A 客户端、同版本 `Script.pvf`，以及该客户端版本所需的本地连接组件。普通台服客户端的角色列表和任务消息还需要服务端会话 SDK。v1.0.0 的 ZIP 漏装了这组文件，若使用此版，请先将配套服务端的完整 `Data\dproto85` 复制到 `Server\Data\dproto85`，再启动服务端。就绪日志应显示 `sdk-configured=True`。
+## 下载并启动
 
-## 下载和启动
+1. 准备好台服 85A（0828）客户端。打开游戏根目录，应能看到 `Run\DNF.exe`、`Run\Script.pvf` 和原有游戏资源。发行包只提供服务端和客户端所需的增量组件；首次安装需自备完整客户端。
+2. 关闭游戏。下载发布页 **Assets** 中的 **DNF-85A-Server-win-x64-版本号.zip**，将 ZIP 内的 `Server` 和 `Run` **一起解压到游戏根目录**，允许合并文件夹并替换同名文件。若要保留原版客户端，先备份 `Run\dbghelp.dll` 和已有的同名组件。[下载最新发布包](https://github.com/suqi-zzz/DNF-85A/releases/latest)
+3. 双击 `Server\start-server.cmd`，保持窗口打开。服务就绪时 `Server\logs\server.log` 会出现 `READY native85-only`、`channel-port=7101` 和 `sdk-configured=True`。
+4. 双击 `Server\start-client.cmd`，选择频道，创建或选择角色。默认本地账号为 `codex85`。要换账号，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
 
-1. 下载名称带版本号的 `DNF-85A-Server-win-x64-v1.0.x.zip`。包内的 `Server\VERSION.txt` 标明版本，`Server\CHANGELOG.txt` 和发布页列出相对上一发布版的修复与变更。[下载发布包](https://github.com/suqi-zzz/DNF-85A/releases/latest)
-2. 将解压出的 `Server` 整个文件夹与客户端的 `Run` 放到同一个可写目录。路径可以包含中文或空格。
+解压合并后的目录如下。中文路径和空格均可使用。
 
-   ```text
-   DNF/
-   ├─ Server/
-   │  ├─ start-server.cmd
-   │  ├─ start-client.cmd
-   │  ├─ Native85Server.exe
-   │  └─ cfg/
-   └─ Run/
-      ├─ DNF.exe
-      ├─ Script.pvf
-      └─ 客户端的其他配套文件
-   ```
+```text
+游戏根目录/
+├─ Server/
+│  ├─ Native85Server.exe
+│  ├─ start-server.cmd、start-client.cmd
+│  ├─ VERSION.txt、CHANGELOG.txt
+│  ├─ cfg/
+│  └─ Data/dproto85/
+└─ Run/
+   ├─ DNF.exe、Script.pvf 和原有游戏资源
+   ├─ dbghelp.dll
+   ├─ db_ghelp.dll
+   ├─ DNFServer.dll
+   └─ DNFServer.ini
+```
 
-3. 双击 `Server\start-server.cmd`。保持窗口打开，等 `Server\logs\server.log` 出现 `READY native85-only`。服务端默认读取同级 `Run\Script.pvf`。若提供 `Server\Data\Pvf\Script.pvf`，会优先使用该文件，请保持双端资源一致。
-4. 双击 `Server\start-client.cmd`，进入客户端选频道、建角或继续游玩。启动器使用 `127.0.0.1:7001`（或本地配置的频道目录端口）和默认账号 `codex85`。使用另一个本地账号时，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
+从 v1.0.2 起，随包的客户端组件提供汉化字体、输入法及本地频道解析。默认将 `start.dnf.tw` 指向 `127.0.0.2`，保留原端口 **7101**，无需编辑 Windows hosts。希罗克开放 **1、6、11–24、52–56** 共 21 线。10 线龙之路已关闭。更换 PVF 时，任务、道具、副本等业务配置仍支持热更新。
 
-Windows x64 构建包包含运行所需的 .NET 和 SQLite 组件。用包启动时无需安装 .NET SDK、PowerShell 7、Python 或数据库服务。第一次运行会创建 `Server\Data\native85.db`。迁移或升级前，在服务端窗口按 **Ctrl+C** 停服并备份整个 `Server\Data`，其中包括存档、可选配置和历史结算所用的资源快照。
+## 存档与升级
 
-## 从源码一键构建
+在服务端窗口按 **Ctrl+C** 停服，备份整个 `Server\Data`，再解压新版。这个目录包含 `native85.db`、自定义配置和待结算副本使用的历史 PVF。旧多 DLL 版想换成干净目录时，可先改名保留整个旧 `Server`，解压新版，再迁回存档、历史 PVF 和自己的配置，保留新版随包的 `Data\dproto85`。继续使用原来的账号才能看到原角色。
 
-- 构建电脑需要 Windows x64、**.NET 10 SDK** 和 **x64 MinGW-w64 GCC**（例如 MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-gcc`）。请把 `dotnet.exe` 和 `g++.exe` 所在目录加入 `PATH`，再打开终端。也可把环境变量 `NativeCompiler` 指向本机的 x64 `g++.exe`。[.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) · [MSYS2](https://www.msys2.org/)
-- 下载源码 ZIP 或克隆本仓库后，双击根目录的 `build.bat`。脚本自动还原 NuGet 包、从源码编译本机加密 DLL、发布自包含程序，并检查 DLL、SQLite 和配置能否加载。把输出 **`artifacts\package\Server`** 整个文件夹复制到 `Run` 旁边；本地构建会标记为 `local`。
-- 没有本地构建环境时，登录 GitHub，在工作流页面选择 **Run workflow**。任务成功后下载构建产物。首版为 `v1.0.0`，后续版本使用 `v1.0.<运行号>`。`main` 的服务端源码、原生加密适配器或随包启动脚本相对上一个发布版有变化时，构建成功后自动发布。PR 和手动构建提供临时构建产物。[Windows 工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
+服务端默认读取同级 `Run\Script.pvf`。如果放了 `Server\Data\Pvf\Script.pvf`，它会优先读取该副本。使用自定义 PVF 时请核对两端实际使用的版本。每次升级的差异见发布页和包内 `Server\CHANGELOG.txt`。
 
-开发时可以在 Visual Studio 打开 `DNF 85A.slnx`，或在根目录运行 `dotnet build -c Release`。只检查已发布目录能否加载依赖，可运行 `Native85Server.exe --check-runtime`。本机加密适配器位于 `native/crypto85`，服务端主工程位于 `src/Native85Server`。
+## 从源码构建
 
-从 v1.0.1 开始，发布包包含上述会话 SDK。`build.bat` 校验本地缓存，首次构建会从固定的 v1.0.1 发布资产获取这五个文件。离线构建可将完整的 `dproto85` 放入 `artifacts/dproto85`，或用环境变量 `DprotoDirectory` 指定已有目录。
+玩家使用发行包即可，无需安装 .NET SDK、PowerShell 7、Python 或数据库服务。开发者需要 Windows x64、**.NET 10 SDK** 和 **x64 MinGW-w64 GCC**。把 `dotnet.exe`、`g++.exe` 加入 PATH；也可以把环境变量 `NativeCompiler` 指向 x64 的 `g++.exe`。[.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) · [MSYS2](https://www.msys2.org/)
+
+双击仓库根目录的 `build.bat`。它会还原依赖、编译原生加密库和预编译的单文件服务端，检查 SQLite、加密库与频道配置，并把两部分输出到 `artifacts\package\Server` 和 `artifacts\package\Run`。按上面的目录结构合并即可使用。也可在 GitHub Actions 手动运行 Windows 构建并下载产物。[Windows 构建工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
+
+首次构建需要网络。脚本从 v1.0.1 发布包提取五个服务端会话 SDK 文件，从 v1.0.2 发布包提取四个客户端组件，并逐个校验 SHA-256。已有 NuGet 缓存和相应工具链时，也可将对应文件分别放进 `artifacts\dproto85`、`artifacts\client85` 离线构建，或用 `DprotoDirectory`、`ClientComponentsDirectory` 指向现有组件目录。
 
 ## 常见问题
 
-| 现象 | 如何检查 |
+| 现象 | 处理方法 |
 | --- | --- |
-| 提示缺少 SDK、编译器或 NuGet 还原失败 | 在新终端运行 `dotnet --version` 和 `g++ -dumpmachine`。前者应为 10.x，后者应为 `x86_64-w64-mingw32`。还原包需要访问 NuGet。也可直接下载成功的 GitHub 构建包。 |
-| 服务端提示找不到 PVF，或资源解析失败 | 检查 `Server` 与 `Run` 是否同级，以及 `Run\Script.pvf` 是否为配套的原生台服 85A 数据。若服务端目录里也有一份 PVF，核对两端是否一致。 |
-| 提示频道目录连接失败，或服务器端口被占用 | 先看 `Server\logs\server.log` 是否出现 `READY`。检查 TCP 7001、PVF 配置的频道 TCP 端口，以及 UDP 2311–2313 是否被另一个本地实例占用。关闭确认属于自己的旧服务端后再启动。 |
-| 客户端指向别的服务端，或频道、角色界面异常 | 确认使用配套的台服 85A `DNF.exe`。若已有本地连接组件和 `DNFServer.ini`，核对其重定向地址及端口与本机服务端一致。需要原生 SDK 的安装可从自己的配套服务端带上完整的 `Data\dproto85` 目录，包含 `session.exe`、`libantisvrimport.dll` 与 `tss` 配置。日志的 `sdk-configured` 字段可确认服务端是否找到该目录。 |
-| 启动窗口秒退，或迁移后看不到角色 | 从终端运行 `start-server.cmd` 查看启动错误。确认整个 `Server` 包已解压到可写目录。迁移角色时同时迁移 `Server\Data`，并使用原来的本地账号。 |
+| 找不到 DNF.exe 或 Script.pvf | 检查游戏根目录下是否直接并列 `Server` 和 `Run`，并确认已有完整 0828 客户端。 |
+| 看不到频道、字体异常 | 关闭游戏，重新将 ZIP 中的四个 `Run` 文件一起合并到实际启动的客户端目录。确认服务端日志中的地址是 `127.0.0.2:7101`（分别显示为 `channel-ip` 和 `channel-port`）。旧版自定义 `Server\Data\cfg\channel.cfg` 的 `[server]` 段应设为 `this_ip = 127.0.0.2` 和 `this_tcp_port = 7101`。 |
+| 看得到频道，创建或选择角色无响应 | 核对启动日志有 `sdk-configured=True`，从完整发布包恢复 `Server\Data\dproto85`（含 `tss` 子目录）。 |
+| 服务端提示端口占用 | 检查是否已启动另一个服务端。频道目录使用 TCP 7101，游戏频道使用 TCP 30000 加线号，STUN 使用 UDP 2311–2313。 |
+| 换图或拍卖上架长时间等待 | 记录点击及恢复时间，重启前保留 `Server\logs\server.log`。`REQUEST_READY` 给出请求处理阶段耗时，换房看 45、上架看 183。出现 `database is locked` 时，检查同一存档是否正被其他程序占用写事务。 |
+| 构建报错或组件哈希不一致 | 运行 `dotnet --version` 和 `g++ -dumpmachine` 核对 SDK 10.x 与 x64 编译器；按错误提示核对组件所在目录和来源版本，重新提取原发布包中的对应文件。 |

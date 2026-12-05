@@ -33,7 +33,8 @@ internal static class NativeLotteryPotSelfTest
         int start=seed.Loaded.State.Money;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
         using var log=new StringWriter();
-        await using var host=new ServerHost(archive,directory,log);
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime(1796400001000);
+        await using var host=new ServerHost(archive,directory,log,clock);
         archive.Dispose();
         var ch=ChannelCatalog.Enabled(original).Single(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,ch,timeout.Token);
@@ -56,6 +57,36 @@ internal static class NativeLotteryPotSelfTest
         Check(saved.Items.Single(i=>i.ItemId==jar).Count==1 &&
             saved.Items.Where(i=>i.ItemId==3055).Sum(i=>i.Count)==4 && saved.Money==start+135);
         Console.WriteLine("PASS native lottery jar, live PVF stackable and gold pools, slot acknowledgement and single-use inventory");
+        var replies=new Dictionary<int,byte[]>();
+        foreach(int pot in new[]{7486,7254})
+        {
+            if(pot==7254) clock.Advance(10000);
+            var stock=store.PickupMonsterStackable(account.Id,role.Id,template,original,
+                NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(original).Get(pot),1,0));
+            Check(stock.Error==0);
+            var frame=client.Encode(27,BitConverter.GetBytes(stock.DestinationSlot));
+            await client.Write(frame);
+            replies[pot]=(await client.ReadUntil(1,27)).Body;
+            if(replies[pot][0]==1)
+            {
+                Check(BitConverter.ToUInt16(replies[pot],1)==stock.DestinationSlot);
+                await client.Write(frame);await client.Send(13,[]);await client.ReadUntil(1,13);
+            }
+        }
+        Check(replies.Values.All(x=>x[0]==1),$"real pools: 7486={Convert.ToHexString(replies[7486])}, 7254={Convert.ToHexString(replies[7254])}");
+        await client.Send(7,[]);await client.ReadUntil(1,7);await client.Select();
+        var persisted=store.LoadCharacter(account.Id,role.Id,template,original).State;
+        var hat=persisted.Items.Single(x=>x.ItemId==47176);
+        var egg=persisted.Items.Single(x=>x.ItemId==63006);
+        Check(hat.Location=="avatar" && hat.AdditionalInfo>0 && hat.Avatar?.ExpiresUtc==1796400001+15*86400 &&
+            egg.Location=="creature" && egg.AdditionalInfo>0 && egg.Creature?.Egg==true && egg.SealState==1 &&
+            !persisted.Items.Any(x=>x.ItemId is 7486 or 7254));
+        foreach(var (pot,item) in new[]{(7486,hat),(7254,egg)})
+        {
+            var bytes=replies[pot];
+            Check(BitConverter.ToUInt16(bytes,3)==item.Slot && BitConverter.ToInt32(bytes,5)==item.ItemId);
+        }
+        Console.WriteLine($"PASS real lottery pools: 7486 -> 15-day avatar {hat.ItemId}, 7254 -> sealed egg {egg.ItemId}, replay and selection persistence");
     }
 
     private static void Check(bool value,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression=null)
