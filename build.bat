@@ -10,6 +10,8 @@ if not exist "artifacts\package\Server\start-server.cmd" goto failed
 if not exist "artifacts\package\Server\start-client.cmd" goto failed
 artifacts\package\Server\Native85Server.exe --check-runtime
 if errorlevel 1 goto failed
+> "artifacts\package\Server\VERSION.txt" echo local
+if errorlevel 1 goto failed
 echo.
 echo Package ready: "%CD%\artifacts\package\Server"
 if /i not "%~1"=="--ci" pause

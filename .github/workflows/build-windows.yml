@@ -3,11 +3,25 @@ name: Build Windows server
 on:
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'build.bat'
+      - 'start-server.cmd'
+      - 'start-client.cmd'
+      - 'native/crypto85/**'
+      - 'src/Native85Server/**'
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  SERVER_VERSION: v1.0.${{ github.run_number }}
 
 jobs:
   windows-x64:
@@ -15,6 +29,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
@@ -28,9 +44,99 @@ jobs:
       - name: Publish and test the package
         shell: cmd
         run: call build.bat --ci
-      - name: Upload Server directory
+      - name: Write the build version
+        shell: cmd
+        run: '>"artifacts\package\Server\VERSION.txt" echo %SERVER_VERSION%'
+      - name: Upload versioned package
         uses: actions/upload-artifact@v4
         with:
-          name: DNF-85A-Server-win-x64
+          name: DNF-85A-Server-win-x64-${{ env.SERVER_VERSION }}
           path: artifacts/package/
           if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: DNF-85A-Server-win-x64-${{ env.SERVER_VERSION }}
+          path: release
+      - name: Publish the versioned ZIP and its changelog
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$SERVER_VERSION"
+          asset="DNF-85A-Server-win-x64-$tag.zip"
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          existing=$(jq -c --arg tag "$tag" '.[][] | select(.tag_name == $tag)' <<< "$releases")
+
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            tagged_sha=$(git rev-parse "refs/tags/$tag^{commit}")
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "Tag $tag points to $tagged_sha, expected $GITHUB_SHA." >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "$existing" ]] && jq -e '.draft == false' <<< "$existing" >/dev/null; then
+            if [[ "${tagged_sha-}" != "$GITHUB_SHA" ]] || ! jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset and .state == "uploaded")' <<< "$existing" >/dev/null; then
+              echo "Existing release $tag is missing its verified tag or uploaded ZIP." >&2
+              exit 1
+            fi
+            echo "Release $tag is already published for $GITHUB_SHA."
+            exit 0
+          fi
+          if [[ -n "$existing" && -z "${tagged_sha-}" ]] && ! jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<< "$existing" >/dev/null; then
+            echo "Existing draft $tag does not target $GITHUB_SHA." >&2
+            exit 1
+          fi
+
+          # Drafts and prereleases do not define the previous public package.
+          previous=$(jq -r '[.[][] | select(.draft == false and .prerelease == false) | .tag_name
+            | select(test("^v1\\.0\\.[0-9]+$|^windows-portable-2026-12-05$"))]
+            | sort_by(if startswith("v1.0.") then split(".")[2] | tonumber else -1 end)
+            | last // empty' <<< "$releases")
+          if [[ "$previous" == v1.0.* && "${previous##*.}" -ge "$GITHUB_RUN_NUMBER" ]]; then
+            echo "Release $previous already supersedes $tag."
+            exit 0
+          fi
+
+          notes=release/Server/CHANGELOG.txt
+          printf '## 修复与变更\n\n' > "$notes"
+          if [[ -n "$previous" ]]; then
+            base=$(git rev-parse "refs/tags/$previous^{commit}")
+            if ! git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
+              echo "Published release $previous ($base) is not an ancestor of $GITHUB_SHA." >&2
+              exit 1
+            fi
+            if [[ "$base" == "$GITHUB_SHA" ]]; then
+              echo "Release $previous already contains $GITHUB_SHA."
+              exit 0
+            fi
+            printf '与 `%s` 相比\n\n' "$previous" >> "$notes"
+            git log --format='- %s (`%h`)' "$base..$GITHUB_SHA" >> "$notes"
+            printf '\n[查看完整差异](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_SHA" >> "$notes"
+          else
+            printf '首次发布 Windows x64 服务端包。\n' >> "$notes"
+          fi
+          printf '\n版本 `%s` · 源码提交 `%s`\n' "$tag" "$GITHUB_SHA" >> "$notes"
+
+          test "$(tr -d '\r\n' < release/Server/VERSION.txt)" = "$tag"
+          (cd release && zip -qr "$asset" Server)
+          if [[ -z "$existing" ]]; then
+            gh release create "$tag" --draft --title "DNF 85A 服务端 $tag" --notes-file "$notes" --target "$GITHUB_SHA"
+          else
+            gh release edit "$tag" --notes-file "$notes"
+          fi
+          # Replacing a partial upload is safe while the release is still a draft.
+          gh release upload "$tag" "release/$asset" --clobber
+          gh release edit "$tag" --draft=false --latest
