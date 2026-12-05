@@ -430,11 +430,13 @@ internal static class NativeInventorySelfTest
             transaction.Commit();
         }
         var effectRequest = new NativeStackableUseRequest(checked((ushort)effectInsert.Changed.Single().Slot), 0, 1, 1148, 0);
-        var effectDenied = store.UseStackable(account.Id, effectRole.Character.Id, template, archive,
+        var effectUsed = store.UseStackable(account.Id, effectRole.Character.Id, template, archive,
             effectRequest, 5, 2, false, stackableUseTime);
-        Check(effectDenied.Error == 19 && Reload(effectRole).State.Items.Single(item => item.ItemId == 1148).Count == 1
-            && effectDenied.Loaded.State.CoolTimeItems.Length == 0,
-            "an effect-maintenance PVF item is rejected without consumption until its NOTI174/timer owner exists");
+        var afterEffect = Reload(effectRole).State;
+        Check(effectUsed.Error == 0 && !afterEffect.Items.Any(item => item.ItemId == 1148)
+            && afterEffect.EffectItems.Single() == new WorldEffectItem(1148,stackableUseTime.ToUnixTimeSeconds()+60,true)
+            && afterEffect.CoolTimeItems.Single().ExpireUtcSecond == stackableUseTime.ToUnixTimeSeconds()+600,
+            "the stat potion's one-minute effect and ten-minute cooldown persist independently");
 
         var full = Create("InventoryFull");
         var filled = full.State with { Items = full.State.Items.Concat(Enumerable.Range(3, 6).Concat(Enumerable.Range(65, 40 + full.State.InventoryCapacity))

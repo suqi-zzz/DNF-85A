@@ -41,6 +41,11 @@ internal static class NativeCommissionEnchantSelfTest
         db.Open(); using var cmd = db.CreateCommand();
         cmd.CommandText = "UPDATE character_world_state SET document=json_set(document,'$.ExpertJobType',1,'$.LearnedRecipeSlots',json('[19]')) WHERE character_id=$id";
         cmd.Parameters.AddWithValue("$id",artisan.Id); Check(cmd.ExecuteNonQuery()==1);
+        if(!modifiers)
+        {
+            cmd.CommandText="UPDATE characters SET level=20 WHERE id=$id; UPDATE character_world_state SET document=json_set(document,'$.ExpertJobExperience',223) WHERE character_id=$id";
+            Check(cmd.ExecuteNonQuery()==2);
+        }
         var catalog = NativeItemCatalog.For(archive);
         int Give(LocalCharacter role,int id,int count)
         {
@@ -87,13 +92,22 @@ internal static class NativeCommissionEnchantSelfTest
         Check(quote.Byte()==1 && quote.U16()==100 && quote.Byte()==1 && quote.I32()==2600222);
         cmd.CommandText = $"CREATE TRIGGER deny_enchant BEFORE UPDATE ON character_world_state WHEN NEW.character_id={customer.Id} BEGIN SELECT RAISE(ABORT,'enchant fault'); END";
         cmd.ExecuteNonQuery();
+        int failedStart=a.Seen.Count;
         var agree = b.Encode(168,[1]); await b.Write(agree); Check((await b.ReadUntil(1,168)).Body[0]==0);
         Check(Reload(artisan).Money==artisanMoney && Reload(customer).Items.Any(i=>i.ItemId==3600));
+        Check(Reload(artisan).ExpertJobExperience==(modifiers?0:223) && !a.Seen.Skip(failedStart).Any(p=>p.Class==0 && p.Id==19));
         cmd.CommandText="DROP TRIGGER deny_enchant"; cmd.ExecuteNonQuery();
+        int progressionStart=a.Seen.Count;
         await b.Write(agree);
         Check((await b.ReadUntil(1,168)).Body.AsSpan().StartsWith(new byte[]{1,1}));
         var receipt = new PacketReader((await a.ReadUntil(1,169)).Body);
-        Check(receipt.Byte()==1 && receipt.Byte()==1 && receipt.Byte()==1 && receipt.I32()>0 && receipt.I32()==artisanMoney+20);
+        Check(receipt.Byte()==1 && receipt.Byte()==1 && receipt.Byte()==1 && receipt.I32()==Reload(artisan).ExpertJobExperience && receipt.I32()==artisanMoney+20);
+        if(!modifiers)
+        {
+            var promoted=Reload(artisan);
+            Check(promoted.ExpertJobExperience>224 && Enumerable.Range(0,2).All(i=>promoted.GetSkillTree(i).Skills.Any(s=>s.Id==191 && s.Level==2)));
+            Check(a.Seen.Skip(progressionStart).Where(p=>p.Class==0 && p.Id is 2 or 19 or 21).Select(p=>p.Id).SequenceEqual(new ushort[]{2,19,21}));
+        }
         await b.Write(agree); await b.Send(13,[]); await b.ReadUntil(1,13);
         Check(Reload(customer).Money==initialMoney-20 && Reload(customer).Items.All(i=>i.ItemId!=3600) &&
             Reload(customer).Items.Single(i=>i.Slot==9 && i.Location=="main").Enchantment==3600 &&

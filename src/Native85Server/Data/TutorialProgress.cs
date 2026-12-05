@@ -20,16 +20,22 @@ internal sealed partial class LocalStore
             using var tx = db.BeginTransaction();
             var awards = new (LoadedCharacter, NativeHuntingExperience, List<WorldItem>)[members.Count];
             var mail = new List<LocalCharacter>();
+            long now = _clock.GetUtcNow().ToUnixTimeSeconds();
             for (int i = 0; i < members.Count; i++)
             {
                 var (account, role, job) = members[i];
                 var template = resources.Templates[job];
                 var owner = LoadCharacter(db, tx, account, role, template, resources.Archive);
                 if(lootLuck!=null) owner=owner with { State=lootLuck.Apply(i,owner.State) };
+                int premiumRate=owner.Character.GrowthContract(resources.Archive,now)?.ExperiencePercent ?? 0;
+                if (premiumRate!=0 && resources.WorldMaps.AtArea(resources.Towns,owner.State.Village,owner.State.Area) is { } map &&
+                    map.ExistingDungeonIds.Any(id=>resources.Dungeons.Get(id).DeathTowerMaps.Count!=0))
+                    premiumRate=0;
                 var award = resources.Economy.SoloMonsterExperience(resources.Dungeons.Get(scene.DungeonId),
                     scene.Difficulty, monster, owner.Character.Level, MonsterRewards, WeekendFatigueEvent, members.Count,
-                    scene.OrdinaryDungeon && !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId));
-                var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone);
+                    scene.OrdinaryDungeon && !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId),
+                    NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate);
+                var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone,now);
                 if (escortStarted && scene.EscortCart!=null)
                     award=award with { Total=checked((int)((long)award.Total*resources.GoldenCommerce.ExperiencePermyriad/10000)) };
                 var updated = NativeExperience.Add(owner with { State = items.State }, award.Total, template, resources.Archive);
@@ -77,8 +83,7 @@ internal sealed partial class LocalStore
             if (stateError != 0) return (owner, stateError);
             if (!free)
             {
-                var updated = state with { Coins = state.Coins - 1,
-                    PaidCoins = state.PaidCoins - (state.PaidCoins == state.Coins ? 1 : 0) };
+                var updated=state.SpendCoins(1);
                 ValidateWorldState(owner.Character, updated);
                 SaveWorldDocument(db, tx, characterId, updated);
                 owner = owner with { State = updated };
@@ -301,17 +306,22 @@ internal sealed partial class LocalStore
         }
     }
 
-    internal LoadedCharacter RefreshDailyFatigue(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, long dayStart, ushort maximumFatigue)
+    internal (LoadedCharacter Character,WorldState Before,int[] SharedSlots,int[] UpdatedSlots,int[] RemovedMail) RefreshDailyFatigue(int accountId, int characterId,
+        CharacterTemplate template,NativePvfArchive archive, long dayStart, ushort maximumFatigue,IReadOnlySet<int> loadedPackages)
     {
         lock (_gate)
         {
             using var db = Open(); using var tx = db.BeginTransaction();
             var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
-            var state = owner.State.AtFatigueDay(dayStart, maximumFatigue, NativeQuestCatalog.Load(archive));
-            if (state != owner.State) SaveWorldDocument(db, tx, characterId, state);
+            var before=owner.State;
+            long now=_clock.GetUtcNow().ToUnixTimeSeconds();
+            var state = ApplyDailyItems(db,tx,owner.Character,before,archive,dayStart,now,out var sharedSlots,out var updatedSlots)
+                .AtFatigueDay(dayStart, maximumFatigue, NativeQuestCatalog.Load(archive));
+            int[] removedMail=before.FatigueDayStartUtc < dayStart ? RetireExpiredItemMail(db,tx,characterId,loadedPackages,archive,now) : [];
+            if(state.Items!=before.Items) SaveWorldAndItems(db,tx,characterId,state);
+            else if (state != before) SaveWorldDocument(db, tx, characterId, state);
             tx.Commit();
-            return owner with { State = state };
+            return (owner with { State = state },before,sharedSlots,updatedSlots,removedMail);
         }
     }
 

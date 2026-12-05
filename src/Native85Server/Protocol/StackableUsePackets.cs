@@ -32,11 +32,11 @@ internal static class StackableUsePackets
         return writer.ToArray();
     }
 
-    internal static byte[] CoolTimeNotification(IReadOnlyList<WorldCoolTimeItem> items, long now)
+    internal static byte[] ContinuousItemNotification(IReadOnlyList<WorldCoolTimeItem> items, long now)
     {
         if (items.Count > 50 || items.Any(item => item.ItemId is < 0 or > 0x7ffffffe
                 || item.ExpireUtcSecond < 0 || item.ExpireUtcSecond > 0x77359400))
-            throw new InvalidDataException("原生持續物品冷卻清單超出持久化範圍。");
+            throw new InvalidDataException("原生持續物品清單超出持久化範圍。");
         using var writer = new PacketWriter();
         writer.Byte(checked((byte)items.Count));
         foreach (var item in items)

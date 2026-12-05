@@ -50,6 +50,12 @@ internal static class NativeSoloDungeon
             if (owner.Character.Level < route.Minimum || owner.Character.Level > route.Maximum) return 14;
             if (NativeDungeonEntryCounts.For(archive).Remaining(owner.State,dungeon.Id)==0) return 245;
         }
+        else if(dungeon.Id==NativeTimeSpiral.DungeonId && dungeon.DeclaredTags.Contains("[time spiral]"))
+        {
+            if(members!=1) return 243;
+            if(dungeon.EventMonsterRandomMap || dungeon.DeclaredTags.Any(tag=>tag!="[time spiral]" && !OrdinarySections.Contains(tag)))
+                throw new InvalidDataException($"螺旋地下城 {dungeon.Id} 包含未支持的模式。");
+        }
         else if (dungeon.EventMonsterRandomMap ||
             !dungeon.DeclaredTags.IsSubsetOf(dimension ? DimensionSections : OrdinarySections))
             throw new InvalidDataException($"普通地下城 {dungeon.Id} 使用尚未接通的模式或场景配置。");
@@ -74,7 +80,8 @@ internal static class NativeSoloDungeon
     }
 
     internal static TutorialScene Load(NativePvfResources resources, LoadedCharacter owner, NativeDungeonDefinition dungeon,
-        byte difficulty, bool eventMonstersEnabled = false, IReadOnlyList<LoadedCharacter>? members = null,bool hell=false,bool randomHell=false)
+        byte difficulty, bool eventMonstersEnabled = false, IReadOnlyList<LoadedCharacter>? members = null,bool hell=false,bool randomHell=false,
+        bool quickMatched=false)
     {
         var candidates = dungeon.MazeCandidates(members ?? [owner], difficulty, resources.Quests,hell || randomHell);
         if (candidates.Count == 0) throw new InvalidDataException($"地下城 {dungeon.Id} 没有可选单人迷宫。");
@@ -85,9 +92,13 @@ internal static class NativeSoloDungeon
         int bossDraw = random.NextInt31();
         int? dimensionLevel=dungeon.DeclaredTags.Contains("[dimension dungeon]") ?
             members==null ? owner.Character.Level : members.Sum(m=>(int)m.Character.Level)/members.Count : null;
+        var quickWeights = quickMatched && randomHell && members is { Count: >= 2 }
+            ? resources.QuickParties.RandomHellWeights(dungeon.Id, members.Count, members.Sum(m => (int)m.Character.Level) / members.Count)
+            : null;
         return NativeDungeonSceneLoader.Load(resources.Archive, owner.Character.Job, dungeon, maze,
             maze.Starts[startDraw % maze.Starts.Count], maze.Bosses[bossDraw % maze.Bosses.Count],
-            resources.Maps, eventMonstersEnabled,dimensionLevel,members?.Count??1,hell || randomHell ? resources.HellParty : null,randomHell) with { OrdinaryDungeon = true, Difficulty = difficulty };
+            resources.Maps, eventMonstersEnabled,dimensionLevel,members?.Count??1,hell || randomHell ? resources.HellParty : null,randomHell,quickWeights,
+            dungeon.Id==NativeTimeSpiral.DungeonId ? resources.TimeSpiral : null) with { OrdinaryDungeon = true, Difficulty = difficulty };
     }
 
     internal static IReadOnlyDictionary<(int, int), NativeDungeonEventMonster> AssignEventMonsters(

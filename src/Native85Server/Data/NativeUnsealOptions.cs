@@ -14,18 +14,10 @@ internal sealed partial class LocalStore
         if(target.RandomOptions is { First.Index: not 0 }) return (19,null);
         var catalog=NativeItemCatalog.For(settings.Archive);
         var definition=catalog.Get(target.ItemId);
-        if(!definition.RandomOption) return (17,null);
-        var cost=settings.OptionGive.Price(definition);
-        if(!cost.HasValue) return (17,null);
-        int money=owner.State.Money;
-        if(scrollSlot==ushort.MaxValue)
+        WorldItem? scroll=null;
+        if(scrollSlot!=ushort.MaxValue)
         {
-            if(money<cost.Value) return (10,null);
-            money-=cost.Value;
-        }
-        else
-        {
-            var scroll=items.FirstOrDefault(i=>i.Location=="main" && i.Slot==scrollSlot);
+            scroll=items.FirstOrDefault(i=>i.Location=="main" && i.Slot==scrollSlot);
             if(scroll==null) return (21,null);
             if(!scroll.Stackable) return (17,null);
             if(scroll.UnlockAtUtc.HasValue) return (213,null);
@@ -33,11 +25,16 @@ internal sealed partial class LocalStore
             int maximum=settings.ExpertJobs.UnsealLevel(unchecked((byte)index));
             if(index==-1 || maximum==-1) return (1,null);
             if(maximum<definition.MinimumLevel) return (17,null);
-            if(scroll.Count==1) items.Remove(scroll);
-            else items[items.IndexOf(scroll)]=scroll with {Count=scroll.Count-1};
         }
+        var cost=settings.OptionGive.Price(definition);
+        if(!definition.RandomOption || !cost.HasValue) return (17,null);
+        int money=owner.State.Money;
+        if(scroll==null && money<cost.Value) return (10,null);
         var generated=settings.OptionGive.Generate(definition);
         if(generated==null) return (19,null);
+        if(scroll==null) money-=cost.Value;
+        else if(scroll.Count==1) items.Remove(scroll);
+        else items[items.IndexOf(scroll)]=scroll with {Count=scroll.Count-1};
         items[items.IndexOf(target)]=target with {RandomOptions=generated};
         var next=owner.State with {Items=items.ToArray(),Money=money};
         ValidateWorldState(role,next);

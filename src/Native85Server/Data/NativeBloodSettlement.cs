@@ -33,7 +33,7 @@ internal sealed class NativeBloodRewardRules
     internal int Score(byte group) => _points[group-1];
 
     internal DeathTowerReward Roll(NativePvfResources resources,LoadedCharacter owner,NativeBloodRun run,
-        uint baseExperience,NativeClearRewardEvents events,ChannelDefinition channel,CharacterManageInfo manage)
+        uint baseExperience,NativeClearRewardEvents events,ChannelDefinition channel,CharacterManageInfo manage,long now)
     {
         int rounds=run.FinishedRounds, maximum=run.Dungeon.BloodMaxRound;
         if(maximum<=0 || rounds>maximum || (uint)rounds>=_exp.Length) throw new InvalidDataException("祭坛奖励轮数超出 PVF 表。");
@@ -45,7 +45,7 @@ internal sealed class NativeBloodRewardRules
         uint basis=checked((uint)(checked(baseExperience*(uint)rounds)*_exp[rounds]*multiplier));
         int scale=Math.Min(10,rounds),count=Math.Max(1,10*rounds/maximum);
         var result=DeathTowerReward.GeneratePrizes(resources,owner,run.Dungeon,count,checked(scale*_probability[0]),
-            checked(scale*(_probability[0]+_probability[1])),_gold,basis,1000000,events,channel,manage);
+            checked(scale*(_probability[0]+_probability[1])),_gold,basis,1000000,events,channel,manage,now);
         if(ultimate && run.Victory && _special.TryGetValue(run.Score,out var reward))
         {
             int roll=NativeLibcRandom.Shared.GetRandInt(100);
@@ -76,7 +76,8 @@ internal sealed partial class LocalStore
         if(loaded.State.LastBloodPayout==run.Id)
             throw new InvalidOperationException("祭坛通关凭据已经兑付。");
         var rules=settings.BloodRewards;
-        var reward=rules.Roll(settings,loaded,run,MonsterRewards.AtLevel(loaded.Character.Level),ClearRewardEvents,channel,manage);
+        var reward=rules.Roll(settings,loaded,run,MonsterRewards.AtLevel(loaded.Character.Level),ClearRewardEvents,channel,manage,
+            _clock.GetUtcNow().ToUnixTimeSeconds());
         var bests=new Dictionary<int,BloodBest>(loaded.State.BloodRecords);
         var attempt=new BloodBest(run.FinishedRounds,run.PlayTime);
         if(!bests.TryGetValue(run.Dungeon.Id,out var best) || best.Round<attempt.Round ||

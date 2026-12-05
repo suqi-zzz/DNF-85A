@@ -55,6 +55,8 @@ internal sealed class NativeItemGeneratorRandomOwners
     internal NativeMonsterDropRandomSuite Monster { get; }
     internal NativeMonsterDropRandomSuite Object { get; }
     internal NativeMonsterGeneratorRandom MonsterItemRate { get; }
+    internal NativeMonsterGeneratorRandom HellItemRate { get; private init; } = null!;
+    internal NativeMonsterGeneratorRandom HellRandomOption { get; private init; } = null!;
     internal NativeMonsterGeneratorRandom MonsterRandomOption { get; }
     internal NativeMonsterGeneratorRandom MonsterUpgrade { get; }
     internal NativeMonsterGeneratorRandom ObjectItemRate { get; }
@@ -81,7 +83,11 @@ internal sealed class NativeItemGeneratorRandomOwners
             NativeMonsterDropRandomSuite.CreateOtherOwner(1, unchecked(normalOwnerSeed + 0x601)),
             NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 5)),
             NativeMonsterDropRandomSuite.CreateOtherOwner(2, unchecked(clearRewardSeed + 7)),
-            new NativeRewardRandom(clearRewardSeed, normalOwnerSeed));
+            new NativeRewardRandom(clearRewardSeed, normalOwnerSeed))
+        {
+            HellItemRate = NativeMonsterDropRandomSuite.CreateOtherOwner(1, normalOwnerSeed),
+            HellRandomOption = NativeMonsterDropRandomSuite.CreateRepeatedSeedOwner(13, normalOwnerSeed)
+        };
     }
 
     private NativeItemGeneratorRandomOwners(NativeMonsterDropRandomSuite monster,

@@ -65,7 +65,7 @@ internal sealed partial class LocalStore
         {
             var opponent=run.Matches[run.Round];
             var monster=new TutorialMonster(opponent.Id,opponent.Level,opponent.Role,100,run.Round,0,0);
-            var quest=NativeQuestMonsterRewards.Apply(owner,settings,run.Dungeon.Id,run.Difficulty,monster,NativeItemFactory.Standalone);
+            var quest=NativeQuestMonsterRewards.Apply(owner,settings,run.Dungeon.Id,run.Difficulty,monster,NativeItemFactory.Standalone,_clock.GetUtcNow().ToUnixTimeSeconds());
             owner=owner with {State=quest.State};
             if(!final && rules.RoundFatigue>0)
                 owner=ChargeRoomFatigue(db,tx,owner,settings.Luck,settings.Fatigue,baseCost:rules.RoundFatigue).Owner;

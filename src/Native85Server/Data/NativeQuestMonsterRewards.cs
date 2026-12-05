@@ -3,17 +3,20 @@ namespace Native85Server.Data;
 internal static class NativeQuestMonsterRewards
 {
     internal static (WorldState State, List<WorldItem> Updates) Apply(LoadedCharacter owner, NativePvfResources resources,
-        TutorialScene scene, TutorialMonster monster, NativeItemFactory factory)
-        => Apply(owner, resources, scene.DungeonId, scene.Difficulty, monster, factory);
+        TutorialScene scene, TutorialMonster monster, NativeItemFactory factory, long now)
+        => Apply(owner, resources, scene.DungeonId, scene.Difficulty, monster, factory,now);
 
     internal static (WorldState State, List<WorldItem> Updates) Apply(LoadedCharacter owner, NativePvfResources resources,
-        int dungeonId, int difficulty, TutorialMonster monster, NativeItemFactory factory)
+        int dungeonId, int difficulty, TutorialMonster monster, NativeItemFactory factory, long now)
     {
         var state = owner.State;
         var updates = new List<WorldItem>();
         var catalog = NativeItemCatalog.For(resources.Archive);
         int enemyType = monster.Kind is >= 5 and <= 8 ? 2 : 1;
         bool lightRealm = resources.LightServerGroups.Contains(ChannelCatalog.ActiveServerGroup);
+        int potionBonus = state.EffectItems.Any(e=>e.ExpireUtcSecond>now && NativeExpertJobCatalog.IsQuestDropPotion(e.ItemId))
+            ? resources.ExpertJobs.QuestPotionBonus : 0;
+        int premiumMultiplier = (owner.Character.GrowthContract(resources.Archive,now)?.QuestDropPercent ?? 0)/100;
         foreach (var active in state.ActiveQuests.OrderBy(q => q.Slot))
         {
             var quest = resources.Quests.Find(active.QuestId);
@@ -28,7 +31,7 @@ internal static class NativeQuestMonsterRewards
                 int selected = factory.Random.GetRandInt(matches.Count);
                 if (selected >= matches.Count) break;
                 var row = matches[selected];
-                int chance = row.Rate;
+                int chance = checked((int)(row.Rate*(10000L+potionBonus)/10000) + premiumMultiplier*row.Rate);
                 foreach (var equipped in state.Items.Where(item => item.Location == "equipment" && item.Slot is >= 0 and < 27))
                     chance = checked(chance + (int)((long)catalog.Get(equipped.ItemId).QuestItemDropRateBonus * row.Rate / 100));
                 int count = 0;

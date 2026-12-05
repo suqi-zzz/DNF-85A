@@ -19,6 +19,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
     private readonly ConcurrentDictionary<(int Group, int Channel), NativeMatchingQueue> _matching = new();
     private sealed record WorldView(Binding Member, LoadedCharacter Character, LocalAccount Account, byte Visibility)
     {
+        internal long ApcPotionUntil { get; init; }
         internal bool IntegratedPvp { get; init; }
         internal TownDisguise? Disguise { get; init; }
         internal NativeUdpReport Network { get; init; }
@@ -101,12 +102,14 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                 if (updated.InDungeon || updated.Village != binding.Village || updated.Area != binding.Area)
                 {
                     owner.RemovePreparingStore(binding.SelectionId);
+                    owner.ExitUpgradeRoom(binding);
                     owner.CloseMachine(binding.SelectionId);
                     owner.LeaveEnchant(binding,true);
                 }
                 if (owner._inWorld.TryGetValue(updated.SelectionId, out var view))
                 {
-                    owner._inWorld[updated.SelectionId] = view with { Member = updated };
+                    owner._inWorld[updated.SelectionId] = view with { Member = updated,
+                        ApcPotionUntil=binding.InDungeon && !inDungeon ? 0 : view.ApcPotionUntil };
                     owner.PublishExistingStores(updated);
                 }
             }
@@ -120,6 +123,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
             if (owner._accounts.TryUpdate(_account, updated, binding)) _binding = updated;
         }
         internal bool IsCurrent(Guid selection) => _binding?.SelectionId == selection;
+        internal Guid SelectionId => _binding!.SelectionId;
 
         internal byte[][] EnterWorld(LoadedCharacter character, LocalAccount account, byte visibility,
             ChannelDefinition channel, CharacterDisplayRules display)
@@ -135,6 +139,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                 var view = new WorldView(binding, character, account, visibility) { IntegratedPvp=channel.IntegratedPvp };
                 owner._inWorld.Add(binding.SelectionId, view);
                 owner.PublishExistingStores(binding);
+                owner.PublishUpgradeRoomList(binding);
                 owner.PublishRecruitmentList(binding);
                 owner.PublishFriendPresence(view, true);
                 owner.PublishPvpBuddyPresence(view,true);
@@ -231,6 +236,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
             {
                 owner.LeaveRecruitment(_binding);
                 owner.RemovePreparingStore(_binding.SelectionId, disconnect: true);
+                owner.ExitUpgradeRoom(_binding);
                 owner.CloseMachine(_binding.SelectionId);
                 owner.LeaveTrade(_binding);
                 owner.LeaveEnchant(_binding,true);

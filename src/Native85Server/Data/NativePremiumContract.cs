@@ -6,6 +6,185 @@ internal sealed record NativePremiumTime(byte Type, int Seconds);
 
 internal sealed partial class LocalStore
 {
+    private LocalCharacter ApplyContractLevels(SqliteConnection db, SqliteTransaction tx, LocalCharacter role, NativePvfArchive archive)
+    {
+        long now = _clock.GetUtcNow().ToUnixTimeSeconds();
+        var active = ActiveContracts(db, tx, role.AccountId, now);
+        if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0 };
+        var types = NativeCeraCatalog.For(archive).ContractsByType;
+        int skillLevels = 0;
+        long growthEnd = 0;
+        var equipment = new Dictionary<string,int>();
+        foreach (var entitlement in active)
+        {
+            if (entitlement.Type==79) growthEnd=now+entitlement.Seconds;
+            if (!types.TryGetValue(entitlement.Type,out var product)) continue;
+            skillLevels = Math.Max(skillLevels,product.OverSkill);
+            foreach (var (kind,levels) in product.OverEquip)
+                equipment[kind] = Math.Max(equipment.GetValueOrDefault(kind),levels);
+        }
+        return role with { ContractSkillLevels=skillLevels, ContractEquipmentLevels=equipment, GrowthContractUntil=growthEnd };
+    }
+
+    private LoadedCharacter ReconcileContractSkills(SqliteConnection db, SqliteTransaction tx, LoadedCharacter owner,
+        NativePvfArchive archive)
+    {
+        var role = ApplyContractLevels(db,tx,owner.Character,archive);
+        var state = ResolveLethe(db,tx,role,owner.State,archive);
+        state = NativeCharacterSkillGrants.For(archive).ReconcileAwakening(role,state);
+        return new(role,state);
+    }
+
+    private WorldState ResolveLethe(SqliteConnection db, SqliteTransaction tx, LocalCharacter role, WorldState state, NativePvfArchive archive)
+    {
+        bool active = ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33);
+        if (active)
+        {
+            if (state.OneDayLetheBackup != null && state.OneDayLetheSecondBackup != null) return state;
+            return state with
+            {
+                OneDayLetheBackup = state.GetSkillTree(0),
+                OneDayLetheSecondBackup = state.GetSkillTree(1),
+                OneDayLetheState = 1,
+                OneDayLetheSecondState = 1
+            };
+        }
+        bool recoverFirst = state.OneDayLetheState is 1 or 2;
+        bool recoverSecond = state.OneDayLetheSecondState is 1 or 2;
+        if (!recoverFirst && !recoverSecond && state.OneDayLetheBackup == null && state.OneDayLetheSecondBackup == null)
+            return state;
+        var grants = NativeCharacterSkillGrants.For(archive);
+        WorldSkillTree first = grants.RestoreLetheTree(role,state,0);
+        WorldSkillTree second = grants.RestoreLetheTree(role,state,1);
+        WorldSkillTree activeTree = state.SkillTreeIndex == 1 ? second : first;
+        WorldSkillTree inactiveTree = state.SkillTreeIndex == 1 ? first : second;
+        return state with
+        {
+            Skills = activeTree.Skills, Sp = activeTree.Sp, Sfp = activeTree.Sfp, InactiveSkillTree = inactiveTree,
+            OneDayLetheState = byte.MaxValue, OneDayLetheSecondState = byte.MaxValue,
+            OneDayLetheBackup = null, OneDayLetheSecondBackup = null
+        };
+    }
+
+    private WorldState BeginLethe(SqliteConnection db, SqliteTransaction tx, LocalCharacter role, WorldState state)
+    {
+        if (!ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
+            throw new InvalidDataException("遗忘契约已到期。");
+        if (state.OneDayLetheBackup == null || state.OneDayLetheSecondBackup == null)
+            return state with
+            {
+                OneDayLetheBackup = state.GetSkillTree(0), OneDayLetheSecondBackup = state.GetSkillTree(1),
+                OneDayLetheState = 1, OneDayLetheSecondState = 1
+            };
+        return state with
+        {
+            OneDayLetheState = state.OneDayLetheState is 1 or 2 ? state.OneDayLetheState : (byte)1,
+            OneDayLetheSecondState = state.OneDayLetheSecondState is 1 or 2 ? state.OneDayLetheSecondState : (byte)1
+        };
+    }
+
+    internal (LoadedCharacter? Owner, byte Error, byte Tree) ResetLetheSkills(LocalCharacter role,
+        NativePvfResources resources)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
+        var template = resources.Templates[role.Job];
+        var owner = LoadCharacter(db,tx,role.AccountId,role.Id,template,resources.Archive);
+        var state = BeginLethe(db,tx,owner.Character,owner.State);
+        if (!ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
+            return (null,1,0);
+        byte tree = state.SkillTreeIndex == 1 ? (byte)1 : (byte)0;
+        byte flag = tree == 1 ? state.OneDayLetheSecondState : state.OneDayLetheState;
+        if (flag != 1) return (null,1,tree);
+        var grants = NativeCharacterSkillGrants.For(resources.Archive);
+        var reset = grants.InitialDungeonTree(owner with {State=state},template);
+        var current = state with
+        {
+            Skills = reset.Skills, Sp = reset.Sp,
+            Sfp = owner.Character.Level > 49 ? reset.Sfp : state.Sfp,
+            OneDayLetheBackup = state.OneDayLetheBackup ?? state.GetSkillTree(0),
+            OneDayLetheSecondBackup = state.OneDayLetheSecondBackup ?? state.GetSkillTree(1)
+        };
+        if (tree == 0) current = current with {OneDayLetheState=1};
+        else current = current with {OneDayLetheSecondState=1};
+        ValidateWorldState(owner.Character,current);
+        SaveWorldDocument(db,tx,role.Id,current); tx.Commit();
+        return (owner with {State=current},0,tree);
+    }
+
+    internal (LoadedCharacter? Owner, byte Error, byte Tree, byte ContractType) ConfirmLetheSkills(
+        LocalCharacter role, NativePvfResources resources)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
+        var owner = LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
+        if (!ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
+            return (null,1,0,33);
+        byte tree = owner.State.SkillTreeIndex == 1 ? (byte)1 : (byte)0;
+        byte flag=tree==1 ? owner.State.OneDayLetheSecondState : owner.State.OneDayLetheState;
+        if (flag is not (1 or 2)) return (null,1,tree,33);
+        using (var remove = db.CreateCommand())
+        {
+            remove.Transaction = tx;
+            remove.CommandText = "DELETE FROM native_account_contracts WHERE account_id=$account AND type=33 AND realm IN (0,$realm)";
+            remove.Parameters.AddWithValue("$account",role.AccountId);
+            remove.Parameters.AddWithValue("$realm",ChannelCatalog.ActiveServerGroup);
+            if (remove.ExecuteNonQuery()==0) return (null,1,tree,33);
+        }
+        var premiumCharacter=ApplyContractLevels(db,tx,owner.Character,resources.Archive);
+        var state=NativeCharacterSkillGrants.For(resources.Archive).ReconcileAwakening(premiumCharacter,owner.State);
+        var saved=state.ActiveSkillTree();
+        state=tree==1
+            ? state with {OneDayLetheSecondState=2,OneDayLetheSecondBackup=saved}
+            : state with {OneDayLetheState=2,OneDayLetheBackup=saved};
+        ValidateWorldState(premiumCharacter,state); SaveWorldDocument(db,tx,role.Id,state);
+        tx.Commit();
+        return (new LoadedCharacter(premiumCharacter,state),0,tree,33);
+    }
+
+    private LoadedCharacter ConfirmLethePurchase(SqliteConnection db,SqliteTransaction tx,int account,
+        LoadedCharacter owner,NativePvfArchive archive)
+    {
+        if (!ActiveContracts(db,tx,account,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
+            throw new InvalidDataException("确认技能契约尚未生效。");
+        byte tree=owner.State.SkillTreeIndex==1 ? (byte)1 : (byte)0;
+        byte stateFlag=tree==1 ? owner.State.OneDayLetheSecondState : owner.State.OneDayLetheState;
+        if(stateFlag is not (1 or 2)) throw new InvalidDataException("确认技能契约没有可确认的技能树。");
+        using(var remove=db.CreateCommand())
+        {
+            remove.Transaction=tx;
+            remove.CommandText="DELETE FROM native_account_contracts WHERE account_id=$account AND type=33 AND realm IN (0,$realm)";
+            remove.Parameters.AddWithValue("$account",account);
+            remove.Parameters.AddWithValue("$realm",ChannelCatalog.ActiveServerGroup);
+            if(remove.ExecuteNonQuery()==0) throw new InvalidDataException("遗忘契约权益已结束。");
+        }
+        var character=ApplyContractLevels(db,tx,owner.Character,archive);
+        var current=NativeCharacterSkillGrants.For(archive).ReconcileAwakening(character,owner.State);
+        var committed=current.ActiveSkillTree();
+        var other=NativeCharacterSkillGrants.For(archive).RestoreLetheTree(character,current,1-tree);
+        var updated=current with {Skills=committed.Skills,Sp=committed.Sp,Sfp=committed.Sfp,InactiveSkillTree=other};
+        updated=updated with
+        {
+            OneDayLetheState=byte.MaxValue,OneDayLetheSecondState=byte.MaxValue,
+            OneDayLetheBackup=null,OneDayLetheSecondBackup=null
+        };
+        ValidateWorldState(character,updated);
+        return new LoadedCharacter(character,updated);
+    }
+
+    internal LoadedCharacter RefreshContractSkills(LocalCharacter role, NativePvfResources resources)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred:false);
+        var owner = LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
+        var state = ResolveLethe(db,tx,owner.Character,owner.State,resources.Archive);
+        state = NativeCharacterSkillGrants.For(resources.Archive).ReconcileAwakening(owner.Character,state);
+        if (state != owner.State)
+        {
+            ValidateWorldState(owner.Character,state);
+            SaveWorldDocument(db,tx,role.Id,state);
+        }
+        tx.Commit();
+        return owner with { State = state };
+    }
     internal IReadOnlyList<NativePremiumTime> ActiveContracts(int account, long now)
     {
         using var db = Open();
@@ -59,6 +238,16 @@ internal sealed partial class LocalStore
         cmd.Parameters.AddWithValue("$code", restrictCode);
         RequireCeraWrite(cmd, "account contract");
         return remaining;
+    }
+
+    private static void ActivatePackageContract(SqliteConnection db, SqliteTransaction tx, int account,
+        NativeCeraCatalog catalog, int item, int count, long now, List<NativePremiumTime> notices)
+    {
+        var product = catalog.Contracts[item];
+        notices.Add(ActivateContract(db,tx,account,product,now,count,catalog.RestrictCodes.GetValueOrDefault(product.TargetItem)));
+        // CCeraShop::_processAdditionalItem grants a shop permit with the auction card inside a package.
+        if (item == 193 && catalog.Contracts.TryGetValue(16,out var permit))
+            notices.Add(ActivateContract(db,tx,account,permit,now,1,50002));
     }
 
     internal bool SetContractCube(int account, int character, bool enabled, byte cube, long now)

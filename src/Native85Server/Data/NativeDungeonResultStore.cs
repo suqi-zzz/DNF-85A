@@ -46,8 +46,8 @@ internal sealed partial class LocalStore
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
-            var best = PlanDungeonBestTime(loaded, result);
-            if (best.NewRecord) SaveWorldDocument(db, transaction, characterId, best.Loaded.State);
+            var best = PlanDungeonBestTime(RecordDragonTime(loaded,result), result);
+            if (best.Loaded.State!=loaded.State) SaveWorldDocument(db, transaction, characterId, best.Loaded.State);
             transaction.Commit();
             return best;
         }

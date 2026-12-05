@@ -16,6 +16,100 @@ internal static class NativeNetworkEquipmentPickupSelfTest
     }
     private static NativeItemFactory ItemFactory() => new(17, 1, new CreationTime());
 
+    internal static async Task IndependentSealed(NativePvfArchive source,string directory)
+    {
+        Directory.CreateDirectory(directory);
+        (int Monster,int Item)[] cases=[(50071,27111),(56116,34003),(56117,27564)];
+        const string path="etc/independent_drop.etc";
+        var tokens=source.Tokens(path);
+        var bytes=source.Read(path);
+        foreach(var (mob,item) in cases)
+        {
+            int row=Enumerable.Range(0,tokens.Count-16).Single(i=>tokens[i].Type==2 && tokens[i].Integer==0 &&
+                tokens[i+1].Type==2 && tokens[i+1].Integer==mob && tokens[i+2].Type==2 && tokens[i+2].Integer==item);
+            NativePvfFixture.ChangeToken(source,path,tokens[row+3],1000001,bytes);
+        }
+        string pvf=Path.Combine(directory,"independent.pvf");
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[path]=bytes});
+        using var archive=new NativePvfArchive(pvf);
+        var dungeon=NativeDungeonCatalog.For(archive).Get(10000);
+        var maze=dungeon.Mazes.First(m=>m.QuestType==-1);
+        var scene=NativeDungeonSceneLoader.Load(archive,0,dungeon,maze,maze.Starts[0],maze.Bosses[0]);
+        int map=scene.StartMaps[0];
+        var monsters=scene.Monsters.ToDictionary();
+        monsters[map]=cases.Select((entry,i)=>new TutorialMonster(entry.Monster,60,0,100,i,0,0)).ToArray();
+        scene=scene with {StartMaps=[map],Monsters=monsters};
+        var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        var template=CharacterTemplates.Load(archive)[0];
+        var account=store.Login("assigned-weapons",20,1);
+        Check(store.Create(account,"AssignedGear"u8.ToArray(),template)==0,"create assigned-drop owner");
+        var role=store.Characters(account.Id).Single();
+        var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
+        var catalog=NativeItemCatalog.For(archive);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var log=new StringWriter();
+        await using var host=new ServerHost(archive,directory,log,
+            tutorialDropGenerator:a=>NativeTutorialMonsterDropGenerator.CreateForTest(a,1,ItemFactory()),
+            tutorialSceneFactoryForTest:(_,_)=>scene,tutorialStartMapForTest:map);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await client.Login(account.Login);await client.Select();
+        await client.Send(15,[]);await client.ReadUntil(0,27);
+        using var select=new PacketWriter();
+        select.U16(10000);select.Byte(0);select.Byte(0);select.Byte(0);
+        await client.Send(16,select.ToArray());
+        var startMap=await client.ReadUntil(0,29);
+        await client.Send(37,new byte[8]);await client.ReadUntil(0,30);
+        var savedItems=new List<WorldItem>();
+        for(int i=0;i<cases.Length;i++)
+        {
+            var (mob,item)=cases[i];
+            var enemy=ParseEnemy(startMap.Body,i);
+            Check(enemy.TemplateId==mob,$"spawn for independent table {mob}");
+            await client.Send(39,DieMonster(enemy.Uid,enemy.TemplateId));
+            var death=await client.ReadUntil(0,38);
+            Check(death.Body[2]>0,$"monster {mob} emitted no independent item {item}");
+            var row=ParseEquipmentDrop(death.Body,catalog,item);
+            await client.Send(43,Pickup(row.Uid));
+            var notice=await client.ReadUntil(0,39);
+            Check((await client.ReadUntil(1,43)).Body[0]==1 && BinaryPrimitives.ReadUInt16LittleEndian(notice.Body)==row.Uid,"claimed ground UID");
+            var slot=BinaryPrimitives.ReadUInt16LittleEndian(notice.Body.AsSpan(14));
+            var saved=store.LoadCharacter(account.Id,role.Id,template,archive).State.Items.Single(entry=>entry.Location=="main" && entry.Slot==slot);
+            Check(saved.ItemId==item && saved.AdditionalInfo==row.Grade && saved.AdditionalInfo>=0 && saved.SealState==1 &&
+                saved.Durability==row.Durability && saved.Durability<=catalog.Get(item).Durability && saved.Identity!=null,
+                $"sealed instance for {item}, add_info={saved.AdditionalInfo}");
+            savedItems.Add(saved);
+            var room=new TutorialRoom(scene.StartX,scene.StartY,map,1234,row.Uid,[]);
+            var retained=room.GroundItems.Register(saved,(ushort)mob,true);
+            var snapshot=WorldPackets.TutorialMap(scene,room);
+            Check(snapshot[17]==1 && BinaryPrimitives.ReadUInt16LittleEndian(snapshot.AsSpan(19))==row.Uid &&
+                BinaryPrimitives.ReadInt32LittleEndian(snapshot.AsSpan(21))==item &&
+                BinaryPrimitives.ReadInt32LittleEndian(snapshot.AsSpan(25))==row.Grade &&
+                BinaryPrimitives.ReadUInt16LittleEndian(snapshot.AsSpan(29))==row.Durability &&
+                snapshot[31]==retained.Item.DisplayAmplifyType &&
+                BinaryPrimitives.ReadUInt16LittleEndian(snapshot.AsSpan(32))==retained.Item.DisplayAmplifyValue,
+                $"revisited map retains the sealed weapon {item}");
+        }
+        await client.DisposeAsync();
+        await using var relog=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await relog.Login(account.Login);await relog.Select();
+        var state=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        var inventory=relog.Seen.Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==0);
+        foreach(var item in savedItems)
+        {
+            using var prefix=new PacketWriter();
+            prefix.U16((ushort)item.Slot);prefix.I32(item.ItemId);prefix.I32(item.AdditionalInfo);
+            prefix.Byte(item.Attributes);prefix.U16((ushort)item.Durability);prefix.Byte(1);
+            Check(state.Items.Contains(item) && inventory.Body.AsSpan().IndexOf(prefix.ToArray())>=0,
+                $"saved instance and seal byte in NOTI13 after reselection for {item.ItemId}");
+        }
+        Check(savedItems.Select(i=>i.Identity).Distinct().Count()==cases.Length,"three distinct equipment identities");
+        var prototype=catalog.Get(cases[0].Item);
+        var created=ItemFactory().CreateObjectSpecificEquipment(prototype,100,archive);
+        Check(created.AdditionalInfo==new NativeLibcRandom(1).GetRandInt(0) && created.Durability==prototype.Durability,
+            "assigned equipment draws its native add_info before the damage roll");
+        Console.WriteLine($"PASS sealed independent drops 27111/34003/27564, CMD39/43, ground and inventory fields, GUIDs and relog; PVF {archive.ContentHash}");
+    }
+
     internal static async Task Run(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
     {
@@ -232,7 +326,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
         throw new InvalidDataException("No fixed native seed produced ordinary equipment on PVF generic tutorial map 61006.");
     }
 
-    private static DropRow ParseEquipmentDrop(byte[] body, NativeItemCatalog items)
+    private static DropRow ParseEquipmentDrop(byte[] body, NativeItemCatalog items,int? expected=null)
     {
         if (body.Length < 3) throw new InvalidDataException("Native equipment NOTI38 body is truncated.");
         for (int index = 0; index < body[2]; index++)
@@ -240,7 +334,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
             int at = 3 + index * 29;
             if (body.Length < at + 29) throw new InvalidDataException("Native equipment NOTI38 row is truncated.");
             int itemId = BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(at + 2));
-            if (itemId <= 0 || items.Get(itemId).Stackable) continue;
+            if (itemId <= 0 || items.Get(itemId).Stackable || expected.HasValue && itemId!=expected) continue;
             return new(BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(at)), itemId,
                 BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(at + 7)),
                 BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(at + 11)), body[at + 6]);

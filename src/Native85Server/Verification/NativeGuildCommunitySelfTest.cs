@@ -16,6 +16,17 @@ internal static class NativeGuildCommunitySelfTest
         string fixture = Path.Combine(directory, "community.pvf");
         var replacement=NativePvfFixture.ChangeAfter(archive,guildScript,"[guild create cost]",1,100);
         var changes=new Dictionary<string,byte[]> { [guildScript]=replacement };
+        if (infoOnly)
+        {
+            const string skill = "skill/swordman/experienceup.skl";
+            changes[skill] = NativePvfFixture.ChangeAfter(archive,skill,"[purchase gold]",1,12);
+            NativePvfFixture.ChangeAfter(archive,skill,"[purchase gsp]",1,2,changes[skill]);
+            NativePvfFixture.ChangeAfter(archive,skill,"[level info]",2,40,changes[skill]);
+            NativePvfFixture.ChangeAfter(archive,guildScript,"[guild storage upgrade info]",2,10,replacement);
+            NativePvfFixture.ChangeAfter(archive,guildScript,"[guild storage upgrade info]",3,7,replacement);
+            NativePvfFixture.ChangeAfter(archive,guildScript,"[guild storage upgrade info]",4,2,replacement);
+            NativePvfFixture.ChangeAfter(archive,guildScript,"[guild storage upgrade info]",5,3,replacement);
+        }
         if (booksOnly)
         {
             NativePvfFixture.ChangeAfter(archive,guildScript,"[guild exp book]",2,3000,replacement);
@@ -67,10 +78,18 @@ internal static class NativeGuildCommunitySelfTest
         }
         if (infoOnly)
         {
+            await author.Send(261, []);
+            if (!(await author.ReadUntil(1,261)).Body.AsSpan().StartsWith(new byte[]{0,181}))
+                throw new InvalidDataException("未建基地的公会不应打开仓库。");
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource=database }.ToString());
             db.Open();
             using var sql = db.CreateCommand();
+            byte[] itemRecord = new byte[53];
+            BitConverter.GetBytes(1047).CopyTo(itemRecord,1);
+            BitConverter.GetBytes(3).CopyTo(itemRecord,6);
             sql.CommandText = """
+                INSERT INTO native_guild_agit VALUES($guild,1,8);
+                INSERT INTO native_guild_cargo(guild_id,slot,record) VALUES($guild,6,$record);
                 INSERT INTO native_guild_profile(guild_id,guild_points,rank,message,power_side,power_join_count)
                     VALUES($guild,37,4,X'616263',2,3);
                 INSERT INTO native_guild_skill VALUES($guild,200,2),($guild,180,5);
@@ -78,8 +97,61 @@ internal static class NativeGuildCommunitySelfTest
                     ON CONFLICT(guild_id) DO UPDATE SET experience=78,skill_points=5;
                 UPDATE native_guild_finance SET level=2,fund=304 WHERE guild_id=$guild
                 """;
+            sql.Parameters.AddWithValue("$record",itemRecord);
             sql.Parameters.AddWithValue("$guild",created.Owner.State.GuildId);
             sql.ExecuteNonQuery();
+            await author.Send(261, []);
+            var cargo = new PacketReader((await author.ReadUntil(1,261)).Body);
+            if (cargo.Byte()!=1 || cargo.I32()!=8 || cargo.U16()!=1 || cargo.U16()!=6
+                || itemRecord.Any(b => cargo.Byte()!=b)) throw new InvalidDataException("公会仓库容量或物品记录不符。");
+            Console.WriteLine("PASS guild cargo CMD261: missing base rejected, saved capacity and sparse 53-byte item returned");
+            using var moveCargo = new PacketWriter();
+            moveCargo.U16(6); moveCargo.I32(1047); moveCargo.U16(1); moveCargo.I32(0);
+            await author.Send(249, moveCargo.ToArray());
+            if (!(await author.ReadUntil(1,249)).Body.AsSpan().StartsWith(new byte[]{1,6,0,1,0}))
+                throw new InvalidDataException("公会仓库移动未回执。");
+            await author.Send(249, moveCargo.ToArray());
+            if (!(await author.ReadUntil(1,249)).Body.AsSpan().StartsWith(new byte[]{0,202,6,0,1,0}))
+                throw new InvalidDataException("公会仓库过期物品号未被拒绝。");
+            await author.Send(261, []);
+            cargo = new PacketReader((await author.ReadUntil(1,261)).Body);
+            if (cargo.Byte()!=1 || cargo.I32()!=8 || cargo.U16()!=1 || cargo.U16()!=1 || itemRecord.Any(b => cargo.Byte()!=b))
+                throw new InvalidDataException("仓库移位后未保留完整物品记录。");
+            Console.WriteLine("PASS guild cargo CMD249: member slot validation, move 6 to 1 and stale request rejection");
+            var gem = NativeItemCatalog.For(settings.Archive).Get(1047);
+            var grant = store.PickupMonsterStackable(account.Id, role.Id, template, settings.Archive,
+                NativeItemFactory.Standalone.CreateDefault(gem, 4, 0));
+            if (grant.Error != 0) throw new InvalidDataException("公会仓库测试物品未入库。");
+            using var deposit = new PacketWriter();
+            deposit.Byte(0); deposit.U16((ushort)grant.DestinationSlot); deposit.I32(gem.Id); deposit.I32(2); deposit.U16(5);
+            byte[] push = author.Encode(247, deposit.ToArray());
+            await author.Write(push);
+            var depositAck = (await author.ReadUntil(1,247)).Body;
+            if (depositAck[0] != 1 || BitConverter.ToUInt16(depositAck,8) != 1)
+                throw new InvalidDataException($"公会仓库同物品叠加失败 {Convert.ToHexString(depositAck)}");
+            await author.Write(push);
+            if ((await author.ReadUntil(1,247)).Body[0] != 0) throw new InvalidDataException("重复存入未拒绝。");
+            using var pop = new PacketWriter();
+            pop.U16(1); pop.I32(gem.Id); pop.I32(4); pop.Byte(0);
+            await author.Send(248, pop.ToArray());
+            var popAck = (await author.ReadUntil(1,248)).Body;
+            if (popAck[0] != 1 || BitConverter.ToInt32(popAck,6) != 4) throw new InvalidDataException("仓库拆栈取出失败。");
+            var inventory = store.LoadCharacter(account.Id, role.Id, template, settings.Archive).State;
+            if (inventory.Items.Where(i=>i.ItemId==gem.Id && i.Location=="main").Sum(i=>i.Count) != 6)
+                throw new InvalidDataException("角色背包保留数量有误。");
+            Console.WriteLine("PASS guild cargo CMD247/248: partial deposit merged into prior slot, replay rejected, partial withdrawal persisted");
+            await author.Send(262, []);
+            var history = (await author.ReadUntil(1,262)).Body;
+            if (history[0] != 1 || BitConverter.ToInt32(history,1) != 2)
+                throw new InvalidDataException("公会仓库历史缺少存取记录。");
+            for (int i = 0; i < 2; i++)
+            {
+                int offset = 5 + i * 57;
+                if (BitConverter.ToUInt32(history,offset) == 0 || history[offset + 4] != 2-i
+                    || !history.AsSpan(offset + 5,role.Name.Length).SequenceEqual(role.Name)
+                    || BitConverter.ToInt32(history,offset + 35) != gem.Id || BitConverter.ToInt32(history,offset + 39) != 4-2*i)
+                    throw new InvalidDataException("公会仓库记录与实际操作不符。");
+            }
             void CheckInfo(NativePacket snapshot, bool master)
             {
                 var data = new PacketReader(snapshot.Body);
@@ -99,6 +171,69 @@ internal static class NativeGuildCommunitySelfTest
             await reader.Login(guest.Login); await reader.Select();
             var initial = reader.Seen.FirstOrDefault(p=>p.Class==0 && p.Id==70);
             CheckInfo(initial ?? await reader.ReadUntil(0,70),false);
+            await reader.Send(261,[]);
+            if (!(await reader.ReadUntil(1,261)).Body.AsSpan().StartsWith(new byte[]{0,36}))
+                throw new InvalidDataException("公会仓库成员等级校验错误。");
+            async Task UpgradeError(byte expected)
+            {
+                await author.Send(265,[]);
+                if (!(await author.ReadUntil(1,265)).Body.AsSpan().StartsWith(new byte[]{0,expected}))
+                    throw new InvalidDataException("公会仓库扩容拒绝原因有误。");
+            }
+            await UpgradeError(179);
+            sql.CommandText="INSERT INTO native_guild_war_points VALUES($guild,9)";
+            sql.ExecuteNonQuery();
+            await UpgradeError(185);
+            var material = NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(settings.Archive).Get(3261),3,0);
+            if (store.PickupMonsterStackable(account.Id,role.Id,template,settings.Archive,material).Error!=0)
+                throw new InvalidDataException("公会仓库扩容材料未入包。");
+            byte[] upgradeFrame = author.Encode(265,[]);
+            await author.Write(upgradeFrame);
+            if ((await author.ReadUntil(1,265)).Body[0]!=1 || BitConverter.ToInt32((await author.ReadUntil(1,261)).Body,1)!=11)
+                throw new InvalidDataException("扩容未使用本次隔离 PVF 的容量增量。");
+            await author.Write(upgradeFrame);
+            if ((await author.ReadUntil(1,265)).Body[0]!=0) throw new InvalidDataException("公会仓库重复扩容。");
+            sql.CommandText="SELECT fund FROM native_guild_finance WHERE guild_id=$guild";
+            if ((long)sql.ExecuteScalar()! != 294) throw new InvalidDataException("公会资金扣减有误。");
+            sql.CommandText="SELECT points FROM native_guild_war_points WHERE guild_id=$guild";
+            if ((long)sql.ExecuteScalar()! != 2 || store.LoadCharacter(account.Id,role.Id,template,settings.Archive)
+                .State.Items.Single(i=>i.ItemId==3261).Count!=1) throw new InvalidDataException("公会战争点或扩容材料扣减有误。");
+            Console.WriteLine("PASS guild cargo upgrade: current PVF changed capacity 8 to 11, funds, war points and material charged once");
+            byte[] purchase = [0,1,201,0,1];
+            await reader.Send(29,purchase);
+            if ((await reader.ReadUntil(1,29)).Body[0] != 0) throw new InvalidDataException("普通成员购买公会技能。");
+            byte[] frame = author.Encode(29,purchase);
+            var statsBefore = store.LoadCharacter(account.Id,role.Id,template,settings.Archive).State;
+            await author.Write(frame);
+            var ack = (await author.ReadUntil(1,29)).Body;
+            if (ack[0]!=1 || ack[6]!=1 || ack[7]!=255 || ack[8]!=201 || ack[9]!=1)
+                throw new InvalidDataException("公会技能购买回执有误 "+Convert.ToHexString(ack));
+            await author.Write(frame);
+            if ((await author.ReadUntil(1,29)).Body[0]!=0) throw new InvalidDataException("公会技能重放。");
+            var statsAfter = store.LoadCharacter(account.Id,role.Id,template,settings.Archive).State;
+            if (statsBefore.Sp!=statsAfter.Sp || !statsBefore.Skills.SequenceEqual(statsAfter.Skills))
+                throw new InvalidDataException("公会技能写入了个人技能树。");
+            sql.CommandText = """
+                SELECT count(*) FROM native_guild_finance f JOIN native_guild_progress p USING(guild_id)
+                JOIN native_guild_skill s USING(guild_id) WHERE f.guild_id=$guild AND f.fund=282 AND p.skill_points=3
+                AND s.skill_id=201 AND s.level=1
+                """;
+            if ((long)sql.ExecuteScalar()! != 1) throw new InvalidDataException("公会技能资源扣除有误。");
+            Console.WriteLine("PASS guild skill CMD29: master purchase, PVF-specific gold and GSP, member rejection and replay");
+            var masterOwner = store.LoadCharacter(account.Id,role.Id,template,settings.Archive);
+            var guestOwner = store.LoadCharacter(guest.Id,member.Id,settings.Templates[member.Job],settings.Archive);
+            var skills = NativeSkillCatalog.For(settings.Archive);
+            if (skills.GuildExperienceRate(masterOwner.Character) != 40 || skills.GuildExperienceRate(guestOwner.Character) != 0)
+                throw new InvalidDataException("公会经验技能未按职级与当前 PVF 生效。");
+            var dungeon = settings.Dungeons.Get(1);
+            var scene = NativeSoloDungeon.Load(settings,masterOwner,dungeon,0);
+            var mob = scene.Monsters.Values.SelectMany(rows => rows).First(m=>m.Team==100 && m.Kind==0);
+            var baseAward = settings.Economy.SoloMonsterExperience(dungeon,0,mob,masterOwner.Character.Level,store.MonsterRewards,false);
+            var hunt = store.AwardSoloMonsterKill(account.Id,role.Id,settings,scene,mob,false);
+            if (baseAward.Total < 3 || hunt.Award.Total != baseAward.Total + baseAward.Total * 40 / 100 ||
+                hunt.Owner.State.Experience != masterOwner.State.Experience + hunt.Award.Total)
+                throw new InvalidDataException("公会击杀经验未按交易金额到账。");
+            Console.WriteLine($"PASS guild EXP: {baseAward.Total} base became {hunt.Award.Total} with the revised 40% skill; unranked member rate zero");
             Console.WriteLine("PASS guild info: requester refresh, member login, distinct skill visibility, current funds and master");
             return;
         }

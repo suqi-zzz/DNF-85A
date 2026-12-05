@@ -38,7 +38,7 @@ internal static class NativeStackableUseCatalogSelfTest
         var effectItem = NativeCharacterInitialData.Index(archive, "stackable/stackable.lst").Keys
             .Select(catalog.Get).FirstOrDefault(definition => definition.EffectItemEnabled);
         Check(effectItem != null,
-            "PVF catalog distinguishes service-owned effect-maintenance items for the unsupported timer owner");
+            "PVF catalog distinguishes maintained effects from cooldown-only items");
 
         IReadOnlyList<ScriptToken> Block(string mode = "+", byte valueType = 2,
             string target = "myself", bool truncate = false, bool extra = false)

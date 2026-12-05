@@ -13,6 +13,7 @@ internal sealed class NativeGuildGrowth
         return 16;
     }
     private readonly List<(int Members, int[] Prices)> _prices = [];
+    internal readonly Dictionary<int, (int Fund, int WarPoints, int Materials, int Slots)> CargoUpgrades = [];
     internal int CreateCost { get; }
 
     internal NativeGuildGrowth(NativePvfArchive archive)
@@ -23,15 +24,24 @@ internal sealed class NativeGuildGrowth
         {
             if (tokens[i].Type != 5) continue;
             string? tag = tokens[i].Text;
-            if (tag is not ("[guild create cost]" or "[guild levelup cost]" or "[guild levelup price]" or "[guild exp book]")) continue;
+            if (tag is not ("[guild create cost]" or "[guild levelup cost]" or "[guild levelup price]" or "[guild exp book]" or "[guild storage upgrade info]")) continue;
             var values = tokens.Skip(i + 1).TakeWhile(t => t.Type != 5).Select(t => t.ScanInt(path)).ToArray();
             i += values.Length;
-            int width = tag switch { "[guild create cost]" => 1, "[guild levelup cost]" => 3, "[guild exp book]" => 2, _ => 18 };
+            int width = tag switch { "[guild create cost]" => 1, "[guild levelup cost]" => 3, "[guild exp book]" => 2,
+                "[guild storage upgrade info]" => 5, _ => 18 };
             if (values.Length % width != 0 || values.Any(v => v < 0)) throw new InvalidDataException(path + " " + tag);
             if (tag == "[guild create cost]")
             {
                 if (values.Length != 1) throw new InvalidDataException(path + " " + tag);
                 CreateCost = values[0];
+            }
+            else if (tag == "[guild storage upgrade info]")
+            {
+                foreach (var row in values.Chunk(width))
+                {
+                    if (row[0] < 1 || row[4] < 1 || (long)row[0] + row[4] > 120) throw new InvalidDataException(path + " " + tag);
+                    CargoUpgrades.TryAdd(row[0], (row[1],row[2],row[3],row[4]));
+                }
             }
             else if (tag == "[guild exp book]")
             {
@@ -66,6 +76,47 @@ internal sealed class NativeGuildGrowth
 
 internal sealed partial class LocalStore
 {
+    private static (byte Error, byte Level) BuyGuildSkill(Microsoft.Data.Sqlite.SqliteConnection db,
+        Microsoft.Data.Sqlite.SqliteTransaction tx, LocalCharacter role, Native85Server.Protocol.SkillBuyEntry entry,
+        NativeSkillLearning rules)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT m.guild_id,m.grade,COALESCE(f.level,1),COALESCE(f.fund,0),COALESCE(p.skill_points,0),
+                   (SELECT count(*) FROM native_guild_skill WHERE guild_id=m.guild_id),
+                   COALESCE((SELECT level FROM native_guild_skill WHERE guild_id=m.guild_id AND skill_id=$skill),0)
+            FROM native_guild_roles m LEFT JOIN native_guild_finance f ON f.guild_id=m.guild_id
+            LEFT JOIN native_guild_progress p ON p.guild_id=m.guild_id WHERE m.character_id=$role
+            """;
+        cmd.Parameters.AddWithValue("$role",role.Id);
+        cmd.Parameters.AddWithValue("$skill",entry.Id);
+        int guild, guildLevel, fund, points, next;
+        using (var row = cmd.ExecuteReader())
+        {
+            if (!row.Read() || row.GetInt32(1) is not (1 or 2)) return (21,0);
+            if (row.GetInt32(5) > 15) return (22,0);
+            guild = row.GetInt32(0); guildLevel = row.GetInt32(2); fund = row.GetInt32(3);
+            points = row.GetInt32(4); next = row.GetInt32(6) + 1;
+        }
+        if (next > rules.GrowthMaximum(role.FirstGrowType, role.SecondGrowType) || next > byte.MaxValue) return (18,0);
+        int Cost(int[] values) => next <= values.Length ? values[next-1] :
+            values.Length != 0 && next <= rules.MaximumLevel ? values[^1] : -1;
+        int gold = Cost(rules.GuildGoldCosts), gsp = Cost(rules.GuildPointCosts);
+        if (gold < 0 || gold > fund) return (91,0);
+        if (gsp < 0 || gsp > points) return (22,0);
+        if (guildLevel < rules.GuildLevel + (long)(next-1) * rules.GuildLevelInterval) return (92,0);
+        cmd.Parameters.AddWithValue("$guild",guild); cmd.Parameters.AddWithValue("$next",next);
+        cmd.Parameters.AddWithValue("$gold",gold); cmd.Parameters.AddWithValue("$gsp",gsp);
+        cmd.CommandText = """
+            UPDATE native_guild_finance SET fund=fund-$gold WHERE guild_id=$guild;
+            UPDATE native_guild_progress SET skill_points=skill_points-$gsp WHERE guild_id=$guild;
+            INSERT INTO native_guild_skill VALUES($guild,$skill,$next)
+              ON CONFLICT(guild_id,skill_id) DO UPDATE SET level=excluded.level
+            """;
+        cmd.ExecuteNonQuery();
+        return (0,checked((byte)next));
+    }
     private static (byte Error,int Value) ApplyGuildBook(Microsoft.Data.Sqlite.SqliteConnection db,
         Microsoft.Data.Sqlite.SqliteTransaction tx,LoadedCharacter role,NativeItemDefinition item,NativeGuildGrowth rules)
     {

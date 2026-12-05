@@ -1040,7 +1040,7 @@ internal static class NativeProtocolSelfTest
                 && maintainedExpiry >= DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1799
                 && maintainedExpiry <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1800,
                 "CMD44 commits one item and the PVF maintenance-only 30-minute cooldown atomically");
-            byte[] cooldownNotice = StackableUsePackets.CoolTimeNotification(maintainedOwner.State.CoolTimeItems,
+            byte[] cooldownNotice = StackableUsePackets.ContinuousItemNotification(maintainedOwner.State.CoolTimeItems,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             Check(cooldownNotice.Length == 9 && cooldownNotice[0] == 1
                 && BinaryPrimitives.ReadInt32LittleEndian(cooldownNotice.AsSpan(1)) == 2600027

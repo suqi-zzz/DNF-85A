@@ -23,6 +23,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
     private readonly NativeMonsterDropRandomSuite _streams;
     private readonly NativeMonsterDropRandomSuite _objectStreams;
     private readonly NativeMonsterGeneratorRandom _itemRateRandom;
+    private readonly NativeMonsterGeneratorRandom _hellItemRate, _hellOptionRandom;
     private readonly NativeMonsterGeneratorRandom _objectItemRateRandom;
     private readonly NativeMonsterGeneratorRandom _randomOptionRandom;
     private readonly NativeMonsterGeneratorRandom _objectRandomOptionRandom;
@@ -67,6 +68,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
         // These CGenerateRandomNumber, CMTRand and RandomOption owners are
         // separate from the main CMonsterDrop stream array.
         _itemRateRandom = owners.MonsterItemRate;
+        _hellItemRate = owners.HellItemRate;
+        _hellOptionRandom = owners.HellRandomOption;
         _objectItemRateRandom = owners.ObjectItemRate;
         _randomOptionRandom = owners.MonsterRandomOption;
         _objectRandomOptionRandom = owners.ObjectRandomOption;
@@ -178,9 +181,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
         var definition = _itemDefinitions.Get(itemId);
         if (definition.Stackable)
             return _itemFactory.CreateMonsterStackable(definition, 1).Item;
-        if (!_items.Definitions.TryGetValue(itemId, out var dropDefinition)
-            || dropDefinition.SpecialMonsterDrop || dropDefinition.RandomOption)
-            throw new NotSupportedException($"Native assigned object equipment {itemId} requires special drop or random-option generation.");
+        if (definition.RandomOption)
+            throw new NotSupportedException($"Native assigned object equipment {itemId} requires random-option generation.");
         return _itemFactory.CreateObjectSpecificEquipment(definition, _itemFarming.DamagedEquipmentRatio, _archive);
     }
 
@@ -204,7 +206,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
     internal IReadOnlyList<WorldItem> Generate(TutorialScene scene, int mapId,
         TutorialMonster monster, byte suppressRandomDrop, int characterLevel = 1, int characterMoney = 0,
         int? characterLuckPoint = 0, Action<string>? onUnsupportedEquipment = null, bool dropLimitExcluded = false,
-        bool markCompleted = false, IReadOnlyList<int?>? partyLuck = null,NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1)
+        bool markCompleted = false, IReadOnlyList<int?>? partyLuck = null,NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1,
+        bool finishedHellGroup=false,int growthMembers=0)
     {
         if (suppressRandomDrop == 1 || monster.Team != 100)
             return [];
@@ -215,6 +218,13 @@ internal sealed class NativeTutorialMonsterDropGenerator
         var generated = new List<WorldItem>();
         if (dropLimitExcluded)
         {
+            if (monster.HellGroupOrder != 0)
+            {
+                var hellContext = new NativeMonsterDropContext(monster.Level, 0, scene.BasisLevel, scene.Difficulty,
+                    partyLuck?.Count ?? 1, 0, standardDropRate);
+                GenerateHellSpecific(monster, hellContext, new(lootLuck?.Points ?? partyLuck ?? [characterLuckPoint], 0, 0),
+                    lootLuck, markCompleted, finishedHellGroup, generated, onUnsupportedEquipment);
+            }
             GenerateDungeonItem(dungeon, generated);
             return generated;
         }
@@ -222,10 +232,14 @@ internal sealed class NativeTutorialMonsterDropGenerator
         int role = NativeDungeonKillStatistics.MonsterRole(monster.Kind);
         int levelMoneyLimit = _goldLimits.AtLevel(characterLevel);
         int bourgeoisRate = levelMoneyLimit > 0 ? unchecked(100 * characterMoney / levelMoneyLimit) : 0;
+        int premiumRate=0;
+        if (growthMembers>0 && monster.Kind==3 && monster.HellGroupOrder==0 && dungeon.BloodDungeonType==0 &&
+            !dungeon.DeclaredTags.Overlaps(["[ancient dungeon]","[dimension dungeon]","[tower of despair]"]))
+            premiumRate=NativeCeraCatalog.For(_archive).GrowthContract.IndependentDropPercent[growthMembers-1];
         var context = new NativeMonsterDropContext(characterLevel, role, scene.BasisLevel,
-            scene.Difficulty, partyLuck?.Count ?? 1, bourgeoisRate, standardDropRate,tableRatio);
+            scene.Difficulty, partyLuck?.Count ?? 1, bourgeoisRate, standardDropRate,tableRatio,premiumRate);
         var luckContext = new NativeLuckContext(lootLuck?.Points ?? partyLuck ?? [characterLuckPoint], 0, 0);
-        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false);
+        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false,finishedHellGroup);
     }
 
     internal IReadOnlyList<WorldItem> WarDrops(NativeDungeonDefinition dungeon,WarFieldMonster mob,LoadedCharacter? target)
@@ -238,7 +252,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
     }
 
     private IReadOnlyList<WorldItem> GenerateKillDrops(NativeDungeonDefinition dungeon,TutorialMonster monster,NativeMonsterDropContext context,
-        NativeLuckContext luckContext,int? characterLuckPoint,NativeLootLuck? lootLuck,bool markCompleted,Action<string>? onUnsupportedEquipment,bool warArea)
+        NativeLuckContext luckContext,int? characterLuckPoint,NativeLootLuck? lootLuck,bool markCompleted,Action<string>? onUnsupportedEquipment,bool warArea,
+        bool finishedHellGroup=false)
     {
         var generated=new List<WorldItem>();
         ConsumeSpecialRoutes(context, monster.RandomDropCount, onUnsupportedEquipment);
@@ -304,7 +319,10 @@ internal sealed class NativeTutorialMonsterDropGenerator
             }
         }
 
-        GenerateMonsterSpecificItems(monster, context, markCompleted, generated, onUnsupportedEquipment);
+        if (monster.HellGroupOrder != 0)
+            GenerateHellSpecific(monster, context, luckContext, lootLuck, markCompleted, finishedHellGroup, generated, onUnsupportedEquipment);
+        else
+            GenerateMonsterSpecificItems(monster, context, markCompleted, generated, onUnsupportedEquipment);
         GenerateDungeonItem(dungeon, generated);
         GenerateWorldItems(monster, context, generated, onUnsupportedEquipment,warArea);
         return generated;
@@ -361,18 +379,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
     {
         if (monster.Kind > 4) return;
         var script = _monsterScripts.Get(monster.Id);
-        foreach (var entry in script.BaseIndependentDrops)
-            GenerateIndependentItems(entry, monster.Level, context, generated, onUnsupported);
-        if (script.AvatarDrop?.DropCount > 0)
-            onUnsupported?.Invoke($"monster={monster.Id} avatar={script.AvatarDrop.DropCount}");
-        if (markCompleted)
-        {
-            foreach (var rule in script.CatchItems)
-            {
-                if (rule.Count <= 0 || rule.Probability <= 0 || rule.Probability <= _itemFactory.Random.GetRandInt(100)) continue;
-                AddSelectedItem(rule.ItemId, generated, onUnsupported, typeOne: true, copies: rule.Count);
-            }
-        }
+        GenerateScriptDrops(script, monster.Level, context, markCompleted, generated, onUnsupported);
         void Select(int kind)
         {
             int draw = checked((int)_streams.Normal.Draw(2, 10000));
@@ -382,6 +389,54 @@ internal sealed class NativeTutorialMonsterDropGenerator
         }
         for (int i = 0; i < monster.SpecificDropCount; i++) Select(0);
         if (monster.Kind != 0) Select(monster.Kind);
+    }
+
+    private void GenerateScriptDrops(NativeMonsterDropScript script, int level, NativeMonsterDropContext context,
+        bool markCompleted, List<WorldItem> generated, Action<string>? onUnsupported)
+    {
+        foreach (var entry in script.BaseIndependentDrops)
+            GenerateIndependentItems(entry, level, context, generated, onUnsupported);
+        if (script.AvatarDrop?.DropCount > 0)
+            onUnsupported?.Invoke($"monster={script.MonsterId} avatar={script.AvatarDrop.DropCount}");
+        if (!markCompleted) return;
+        foreach (var rule in script.CatchItems)
+        {
+            if (rule.Count <= 0 || rule.Probability <= 0 || rule.Probability <= _itemFactory.Random.GetRandInt(100)) continue;
+            AddSelectedItem(rule.ItemId, generated, onUnsupported, typeOne: true, copies: rule.Count);
+        }
+    }
+
+    private void GenerateHellSpecific(TutorialMonster monster, NativeMonsterDropContext context, NativeLuckContext luck,
+        NativeLootLuck? lootLuck, bool markCompleted, bool finishedGroup, List<WorldItem> generated, Action<string>? onUnsupported)
+    {
+        var actor = _monsterScripts.Actor(monster.Id);
+        var regular = _monsterScripts.Monster(monster.Id);
+        if (actor != null) GenerateScriptDrops(actor, monster.Level, context, false, generated, onUnsupported);
+        if (regular != null) GenerateScriptDrops(regular, monster.Level, context, markCompleted, generated, onUnsupported);
+        if (!finishedGroup || (regular ?? actor)?.IsHellMonster != false) return;
+
+        var table = _rules.Hell;
+        int level = context.DungeonStandardLevel;
+        if (!table.DifficultyProbabilities.Any(row => row.FirstLevel <= level && level <= row.LastLevel)) return;
+        int threshold = NativeMonsterDropThresholds.HellItem(table, level, context.Difficulty, context.StandardDropRate);
+        var thresholds = table.RarityDecisions.Skip((monster.HellDifficulty - 1) * 6).Take(6).ToArray();
+        for (int i = 0; i < monster.SpecificDropCount; i++)
+        {
+            if (!NativeMonsterDropThresholds.PassesHellItemDraw(threshold, _streams.Hell.Draw(0, 1000))) continue;
+            int rarity = _luck.SelectRarity(thresholds, (int)_streams.Hell.Draw(1, 1_000_000), 2, luck);
+            var option = NativeRandomOptionCatalog.For(_archive).ChooseItem(rarity, level, _hellOptionRandom);
+            int? id = option.ItemId;
+            if (id == null)
+            {
+                var pool = _items.MonsterPool(table, 2, option.Rarity, level);
+                if (pool.Rows.Count == 0) continue;
+                id = pool.AtInclusiveDraw(_hellItemRate.Draw(0, pool.TotalWeight))?.Id;
+            }
+            if (id == null) continue;
+            var definition = _itemDefinitions.Get(id.Value);
+            generated.Add(_itemFactory.CreateHellEquipment(definition, _itemFarming.DamagedEquipmentRatio, _archive));
+            lootLuck?.Spend(definition, _luck);
+        }
     }
 
     private void GenerateDungeonItem(NativeDungeonDefinition dungeon, List<WorldItem> generated)
@@ -411,6 +466,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
             if (scale < 0) scale = 1;
             rate = (int)(rate * (double)(scale / 10000f));
         }
+        if (entry.TotalItemWeight>0 && context.PremiumIndependentRate>0)
+            rate=checked((int)((100L+context.PremiumIndependentRate)*rate/100));
         int accepted = 0;
         for (int i = 0; i < attempts; i++)
             if (rate > _itemFactory.Random.GetRandInt(1000000)) accepted++;
@@ -442,8 +499,10 @@ internal sealed class NativeTutorialMonsterDropGenerator
     private void AddSelectedItem(int itemId, List<WorldItem> generated, Action<string>? onUnsupported, bool typeOne, int copies = 1)
     {
         var definition = _itemDefinitions.Get(itemId);
-        if (definition.RandomOption || definition.AttachType is not ("[free]" or "[trade]" or "[account]" or "[trade delete]")
-            || definition.InventoryCategory is not (1 or 2 or 3 or 4 or 9 or 10))
+        bool supported = typeOne && !definition.Stackable ? CanDropGear(definition) && definition.Durability>0
+            : definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]"
+                && definition.InventoryCategory is 1 or 2 or 3 or 4 or 9 or 10;
+        if (definition.RandomOption || !supported)
         {
             onUnsupported?.Invoke($"assigned item={itemId} category={definition.InventoryCategory} attach={definition.AttachType}");
             return;

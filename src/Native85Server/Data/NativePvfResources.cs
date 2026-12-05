@@ -39,6 +39,7 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeAmplificationCatalog Amplification { get; }
     internal NativeMapCatalog Maps => NativeMapCatalog.For(Archive);
     internal NativeDungeonCatalog Dungeons { get; }
+    internal NativeTimeSpiral? TimeSpiral { get; }
     internal NativeDeathTowerStages DeathTowerStages { get; }
     internal NativeDeathTowerRules DeathTowerRules { get; }
     internal NativeGlobalTutorialCatalog GlobalTutorials { get; }
@@ -55,6 +56,7 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeStrikerRules Strikers { get; }
     internal NativeCollectionBox CollectionBox { get; }
     internal NativeQuickPartyRules QuickParties { get; }
+    internal NativeUpgradeRoomRules? UpgradeRooms { get; }
     internal NativeDespairTower Tower { get; }
     internal NativeBlacklistRules Blacklist { get; }
     internal NativeLuckRules Luck { get; }
@@ -144,6 +146,13 @@ internal sealed class NativePvfResources : IDisposable
             CargoTransport = new(Archive);
             Auction = NativeAuctionCatalog.For(Archive);
             Dungeons = NativeDungeonCatalog.For(Archive);
+            if(Dungeons.Index.ContainsKey(NativeTimeSpiral.DungeonId) && Dungeons.Get(NativeTimeSpiral.DungeonId).DeclaredTags.Contains("[time spiral]"))
+            {
+                var spiral=Dungeons.Get(NativeTimeSpiral.DungeonId);
+                TimeSpiral=new NativeTimeSpiral(Archive,spiral,Maps);
+                var maze=spiral.Mazes.Single();
+                _=NativeDungeonSceneLoader.Load(Archive,0,spiral,maze,maze.Starts.Single(),maze.Bosses.Single(),Maps,timeSpiral:TimeSpiral);
+            }
             DeathTowerStages = new NativeDeathTowerStages(Archive);
             DeathTowerRules = new NativeDeathTowerRules(Archive);
             GlobalTutorials = NativeGlobalTutorialCatalog.For(Archive);
@@ -164,6 +173,7 @@ internal sealed class NativePvfResources : IDisposable
             Strikers = new(Archive);
             CollectionBox = new(Archive);
             QuickParties = new(Archive);
+            UpgradeRooms = NativeUpgradeRoomRules.Load(Archive);
             Tower = NativeDespairTower.For(Archive);
             _ = NativeBloodAdmission.For(Archive);
             BloodRewards = new(Archive);
@@ -191,6 +201,7 @@ internal sealed class NativePvfResources : IDisposable
             GrowthEquipment = new(Archive);
             LotteryUpgrades = new(Archive);
             Schedules = new(Archive);
+            _ = NativeDailyItemRules.For(Archive);
             AltarStages = new(Archive);
             AltarShop = new(Archive);
             AltarSummons = new(Archive);

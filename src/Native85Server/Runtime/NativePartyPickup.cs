@@ -107,6 +107,7 @@ internal sealed partial class NativeWorldSessions
                             resources.Templates[recipient.Job], resources.Archive, drop.Item);
                         if (result.Error != 0) return result.Error;
                         slot = result.DestinationSlot;
+                        category = result.NotificationCategory;
                     }
                     winner.Member.Queue.TryWrite(new PartyInventoryReload(winner.Member.SelectionId, visit));
                     body = MonsterItemPickupPackets.SuccessNotification(drop, worldUid, slot, category, winner.Member.WorldUid, dice);

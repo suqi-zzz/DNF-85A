@@ -7,6 +7,7 @@ internal sealed record NativeSkillDefinition(byte Id, string Resource, bool Acti
     internal NativeSkillLearning Learning { get; init; } = new();
     internal bool CanCustomizeCommand { get; init; }
     internal byte[] DefaultCommand { get; init; } = [];
+    internal int[] GuildExperienceRates { get; init; } = [];
 
     internal bool IsMastered(IReadOnlyDictionary<int, WorldSkill> slots, int level, bool checkExtensionBeforeGroup)
     {
@@ -44,6 +45,14 @@ internal sealed class NativeSkillCatalog
     private readonly Dictionary<(byte Job, byte Id), NativeSkillDefinition> _definitions = [];
     private readonly object _gate = new();
     internal static NativeSkillCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
+    internal int GuildExperienceRate(LocalCharacter role)
+    {
+        if (role.GuildExperienceSkillLevel == 0) return 0;
+        var rates = Find(role.Job,201)?.GuildExperienceRates;
+        if (rates == null || role.GuildExperienceSkillLevel > rates.Length)
+            throw new InvalidDataException($"职业 {role.Job} 的公会技能 201 缺少等级 {role.GuildExperienceSkillLevel} 的经验倍率。");
+        return rates[role.GuildExperienceSkillLevel - 1];
+    }
     private NativeSkillCatalog(NativePvfArchive archive)
     {
         _archive = archive;
@@ -143,11 +152,20 @@ internal sealed class NativeSkillCatalog
             var definition = new NativeSkillDefinition(id, path, type == "[active]", group)
             {
                 Learning = learning,
+                GuildExperienceRates = id == 201 ? ExperienceRates(Row("[level info]"), path) : [],
                 CanCustomizeCommand = Scalar("[command customizing]", 1) != 0,
                 DefaultCommand = DefaultCommand(Row("[command]"))
             };
             _definitions.Add((job, id), definition); return definition;
         }
+    }
+    private static int[] ExperienceRates(ScriptToken[] values, string path)
+    {
+        if (values.Length == 0) return [];
+        int columns = values[0].ScanInt(path);
+        if (columns <= 0) return [];
+        return Enumerable.Range(0,(values.Length-1)/columns)
+            .Select(i => checked((int)values[1+i*columns].ScanFloat(path))).ToArray();
     }
     internal static int SlotGroup(int slot) => slot switch
     {

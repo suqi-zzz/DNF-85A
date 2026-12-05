@@ -54,6 +54,8 @@ internal sealed record NativeCraftResult(LoadedCharacter Owner, byte Error, IRea
     internal (int Id,int Count)[]? ProfessionProducts { get; init; }
     internal int SuccessfulAttempts { get; init; }
     internal int FailedAttempts { get; init; }
+    internal int ExtraSuccesses { get; init; }
+    internal ExpertProgress Progress { get; init; }
 }
 
 internal sealed partial class LocalStore
@@ -76,14 +78,13 @@ internal sealed partial class LocalStore
         if (recipe.Mode == 1) return Reject(22);
         if ((recipe.Mode == 2) != professional || recipe.MakingLevel > 0 || recipe.Products.Length == 0) return Reject(17);
         ExpertCompoundRate? rate = null;
-        NativeExpertEquipment? bonuses = null;
+        int level = resources.ExpertJobs.Level(owner.Character.Level,owner.State.ExpertJobType,owner.State.ExpertJobExperience);
+        var bonuses = NativeExpertEquipment.Equipped(owner,catalog,level);
         if (professional)
         {
             var state = owner.State;
             var learnedBook = resources.ExpertJobs.Recipe(state.ExpertJobType,bookId);
             if (learnedBook == null || !state.LearnedRecipeSlots.Contains(learnedBook.Index)) return Reject(22);
-            int level = resources.ExpertJobs.Level(owner.Character.Level,state.ExpertJobType,state.ExpertJobExperience);
-            bonuses = NativeExpertEquipment.Equipped(owner,catalog,level);
             rate = resources.ExpertJobs.Rate(state.ExpertJobType,learnedBook.Level-level);
             if (rate == null || rate.MinimumExp < 0 || rate.MaximumExp < rate.MinimumExp) return Reject(17);
         }
@@ -92,7 +93,7 @@ internal sealed partial class LocalStore
             if (skill.Id is < 0 or > 255 || resources.Skills.Find(template.Job, (byte)skill.Id)
                 ?.IsMastered(learned, Math.Max(1,skill.Count - 2), true) != true) return Reject(22);
         if (recipe.Materials.Any(m => m.Id is not (0 or 2) && !catalog.Get(m.Id).Stackable)) return Reject(17);
-        var materials = ScaleQuestItemPairs(bonuses?.AdjustMaterials(recipe.Materials) ?? recipe.Materials, request.Count);
+        var materials = ScaleQuestItemPairs(professional ? bonuses.AdjustMaterials(recipe.Materials) : recipe.Materials, request.Count);
         if (!HasNativeEventItems(owner.State, materials, catalog)) return Reject(21);
         var removed = RemoveNativeEventItems(owner.State, materials, catalog);
         if (!removed.Complete) return Reject(21);
@@ -110,28 +111,43 @@ internal sealed partial class LocalStore
         }
         var outputs = ScaleQuestItemPairs(recipe.Products, request.Count);
         if (outputs.Any(p => p.ItemId <= 0 || catalog.Get(p.ItemId).InventoryCategory is 5 or 6 or 7 or 8)) return Reject(17);
-        if (!TryInsertNativeItems(beforeResults, outputs, catalog, out var inserted)) return Reject(4);
-        int successes = 0;
+        bool variableOutput = bonuses.ResultPercent > 0 &&
+            outputs.All(p => catalog.Get(p.ItemId) is { Stackable: true, StackLimit: > 1 });
+        int ExtraPerSuccess(int count) => checked((int)(count * (bonuses.ResultPercent / 100f) - count));
+        var preview = outputs;
+        if (variableOutput && bonuses.ResultChance > 0 && bonuses.ResultPercent > 100)
+            preview = recipe.Products.Select(p => (p.Id,checked(request.Count * (p.Count + ExtraPerSuccess(p.Count))))).ToArray();
+        if (!TryInsertNativeItems(beforeResults, preview, catalog, out var inserted))
+            return Reject(variableOutput ? (byte)100 : (byte)4);
+        int successes = 0, extraSuccesses = 0;
+        var progress=ExpertProgress.None;
         if (rate != null)
         {
-            int experience = beforeResults.ExpertJobExperience;
+            long gainedExperience = 0;
             for (int i = 0; i < request.Count; i++)
             {
-                var gained = bonuses!.Draw(rate);
+                var gained = bonuses.Draw(rate);
                 if (!gained.HasValue) continue;
                 successes++;
-                experience = checked(experience + gained.Value);
+                if (bonuses.ResultChance > NativeLibcRandom.Shared.GetRandInt(100) && variableOutput) extraSuccesses++;
+                gainedExperience += gained.Value;
             }
-            beforeResults = beforeResults with { ExpertJobExperience = experience };
+            if(successes>0) beforeResults=resources.ExpertJobs.AwardExperience(owner.Character,beforeResults,gainedExperience,out progress);
             var earned = successes == 0 ? [] : ScaleQuestItemPairs(recipe.Products,successes);
+            if (extraSuccesses > 0)
+                for (int i=0;i<earned.Length;i++)
+                    earned[i].Count = checked(earned[i].Count + extraSuccesses * ExtraPerSuccess(recipe.Products[i].Count));
             if (!TryInsertNativeItems(beforeResults,earned,catalog,out inserted)) return Reject(4);
         }
-        else if (recipe.Chance != 0 && NativeLibcRandom.Shared.GetRandInt(100) >= recipe.Chance &&
-            !TryInsertNativeItems(beforeResults, recipe.Failure, catalog, out inserted)) return Reject(4);
+        else if (recipe.Chance != 0 && NativeLibcRandom.Shared.GetRandInt(100) >= recipe.Chance)
+        {
+            if (!TryInsertNativeItems(beforeResults, recipe.Failure, catalog, out inserted)) return Reject(4);
+        }
+        else if (preview!=outputs && !TryInsertNativeItems(beforeResults,outputs,catalog,out inserted)) return Reject(4);
         if (costs.Count > byte.MaxValue || inserted.Changed.Count > byte.MaxValue) return Reject(17);
         ValidateWorldState(owner.Character, inserted.State);
         SaveWorldAndItems(db, tx, character, inserted.State); tx.Commit();
         return new(owner with { State = inserted.State }, 0, costs, inserted.Changed)
-        { ProfessionProducts = professional ? recipe.Products : null, SuccessfulAttempts = successes, FailedAttempts = request.Count-successes };
+        { ProfessionProducts = professional ? recipe.Products : null, SuccessfulAttempts = successes, FailedAttempts = request.Count-successes, ExtraSuccesses=extraSuccesses, Progress=progress };
     }
 }

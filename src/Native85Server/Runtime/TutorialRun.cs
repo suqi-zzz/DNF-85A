@@ -14,12 +14,29 @@ internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
     internal int MapId { get; } = mapId;
     internal int Seed { get; } = seed;
     internal bool Loaded { get; set; }
+    internal bool HasDelilah { get; set; }
     internal Dictionary<ushort, TutorialMonster> Monsters { get; } = monsters;
+    private readonly Dictionary<ushort, int> _hellGroups = CountHellGroups(monsters.Values);
+    private static Dictionary<ushort, int> CountHellGroups(IEnumerable<TutorialMonster> actors)
+    {
+        var counts = new Dictionary<ushort, int>();
+        foreach (var group in actors.Where(m => m.HellGroupOrder != 0).GroupBy(m => (m.HellGroupOrder, m.HellGroupIndex)))
+            counts.TryAdd(group.Key.HellGroupIndex, group.Count());
+        return counts;
+    }
+    internal int RemainingInHellGroup(TutorialMonster monster) =>
+        monster.HellGroupOrder == 0 ? 0 : _hellGroups.GetValueOrDefault(monster.HellGroupIndex);
+    internal void RecordHellKill(TutorialMonster monster)
+    {
+        int count = RemainingInHellGroup(monster);
+        if (count == 1) _hellGroups.Remove(monster.HellGroupIndex);
+        else if (count > 1) _hellGroups[monster.HellGroupIndex] = count - 1;
+    }
     internal HashSet<ushort> DropLimitExcluded { get; } = [];
     internal NativeGroundItemRegistry GroundItems { get; } = new(initialDropUniqueId);
     // Native CBattle_Field::check_grid_clear checks assigned_team == 100.
     // The tutorial's protected Seria actor belongs to team 0.
-    internal int EnemiesRemaining => Monsters.Values.Count(monster => monster.Team == 100 && !monster.SpecialObjectIndex.HasValue);
+    internal int EnemiesRemaining => Monsters.Values.Count(monster => monster.Team == 100 && !monster.IsSpecialMapActor);
     internal bool Cleared => EnemiesRemaining == 0;
 }
 
@@ -29,6 +46,10 @@ internal sealed class TutorialRun : INativeDungeonRun
     private readonly TutorialScene _scene;
     internal TutorialScene Scene => _scene;
     internal DungeonMerchant? Merchant { get; set; }
+    private bool _trapArmed;
+    private SpiralRoute? _selectedTrap;
+    private long _lastTrapSequence=-1;
+    internal bool CanSellToNpc => (Current.Loaded && Current.HasDelilah) || (ClearNotificationSent && Merchant != null);
     internal NativeEscortRun? Escort { get; set; }
     internal DungeonMission? Mission { get; set; }
     internal long? TowerRewardDue { get; set; }
@@ -44,6 +65,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         return _scene.EscortCart is { } cart ? [cart.Spawn(EscortUid),finish] : [finish];
     }
     private readonly TimeProvider _time;
+    internal long CurrentUtcSecond => _time.GetUtcNow().ToUnixTimeSeconds();
     // CBattle_Field::map_order_ contains the boss UIDs assigned while rooms
     // are assembled. A successful CMD117 consumes its actual UID once.
     private readonly Dictionary<ushort, TutorialRoom> _pendingBossChecks = [];
@@ -68,11 +90,11 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal int ChargedRevivals { get; private set; }
     private long? _lastLifeSequence;
 
-    internal bool RecordDeath(long sequence, long now)
+    internal bool RecordDeath(long sequence, long now, bool blessed=false)
     {
         if (!Current.Loaded || DefeatDue.HasValue || ClearNotificationSent || sequence <= _lastLifeSequence) return false;
         _lastLifeSequence = sequence;
-        _deathDeadline = checked(now + 10000);
+        _deathDeadline = blessed ? null : checked(now + 10000);
         return true;
     }
 
@@ -230,12 +252,14 @@ internal sealed class TutorialRun : INativeDungeonRun
 
     internal IReadOnlyList<WorldItem> GenerateMonsterDrops(TutorialDieMonsterRequest request,
         TutorialMonster monster, int characterLevel, int characterMoney, int? characterLuckPoint,
-        Action<string>? onUnsupportedEquipment = null, IReadOnlyList<int?>? partyLuck = null, NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1)
+        Action<string>? onUnsupportedEquipment = null, IReadOnlyList<int?>? partyLuck = null, NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1,
+        int growthMembers=0)
     {
         if (_monsterDrops == null) return [];
         return _monsterDrops.Generate(_scene, Current.MapId, monster, request.SuppressRewards,
             characterLevel, characterMoney, characterLuckPoint, onUnsupportedEquipment,
-            Current.DropLimitExcluded.Contains(request.MonsterUniqueId), request.MarkCompleted != 0, partyLuck,lootLuck,standardDropRate,tableRatio);
+            Current.DropLimitExcluded.Contains(request.MonsterUniqueId), request.MarkCompleted != 0, partyLuck,lootLuck,standardDropRate,tableRatio,
+            Current.RemainingInHellGroup(monster) == 1,growthMembers);
     }
 
     internal bool CanKill(TutorialDieMonsterRequest request, out TutorialMonster? monster, bool bossCleanup = false)
@@ -244,7 +268,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         if (!Current.Loaded || ClearNotificationSent || request.PassiveObject != 0
             || !Current.Monsters.TryGetValue(request.MonsterUniqueId, out var current)
             || (bossCleanup ? current.Team == 0 : current.Team != 100)) return false;
-        monster = current;
+        monster = Current.RemainingInHellGroup(current) > 0 ? current with { Kind = 0 } : current;
         return true;
     }
 
@@ -258,6 +282,8 @@ internal sealed class TutorialRun : INativeDungeonRun
 
     private int[] AcceptedMaps(int x, int y)
     {
+        if(_selectedTrap is { } selected && (x,y)==(selected.X,selected.Y))
+            return [_scene.TimeSpiral!.MapAt(x,y)];
         if(_scene.SealCell==(x,y)) return _scene.Maps[(x,y)];
         bool boss = (x, y) == (_scene.BossX, _scene.BossY);
         IReadOnlyList<int> candidates = boss && _scene.BossMaps.TryGetValue((x, y), out var bossCandidates)
@@ -276,6 +302,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         killed = null;
         if (!CanKill(request, out var monster, bossCleanup) || monster == null) return false;
         Current.Monsters.Remove(request.MonsterUniqueId);
+        Current.RecordHellKill(monster);
         if (_scene.BossRoomHunts.Any(hunt => hunt.Monster == monster.Id))
             _bossHuntKills[monster.Id] = _bossHuntKills.GetValueOrDefault(monster.Id) + 1;
         Kills.Record(monster.Kind, _scene.KillRules.MaximumForMap(Current.MapId));
@@ -285,7 +312,8 @@ internal sealed class TutorialRun : INativeDungeonRun
         if (Current.Cleared)
         {
             bool mapCondition = AdvanceCondition("[clear map]", Current.MapId);
-            _clearTriggered |= mapCondition || (Current.X, Current.Y) == (_scene.BossX, _scene.BossY);
+            _clearTriggered |= mapCondition || (Current.X, Current.Y) == (_scene.BossX, _scene.BossY) ||
+                _scene.TimeSpiral?.IsTerminal(Current.X,Current.Y)==true;
         }
         string kind = monster.Kind switch { 3 => "[hunt boss]", >= 5 and <= 8 => "[hunt apc]", _ => "[hunt monster]" };
         _clearTriggered |= AdvanceCondition(kind, monster.Id);
@@ -312,7 +340,9 @@ internal sealed class TutorialRun : INativeDungeonRun
     {
         if (!Current.Loaded || ClearNotificationSent || sequence <= _lastObjectSequence
             || !_scene.MapPassiveObjectIds.TryGetValue(Current.MapId, out var ids) || !ids.Contains(objectId)) return false;
+        if(objectId==NativeTimeSpiral.TrapObject && _scene.TimeSpiral!=null && sequence<=_roomRequestSequence) return false;
         _lastObjectSequence = sequence;
+        if(objectId==NativeTimeSpiral.TrapObject && _scene.TimeSpiral?.At(Current.MapId)!=null) _trapArmed=true;
         _clearTriggered |= AdvanceCondition("[destroy object]", objectId);
         return true;
     }
@@ -387,9 +417,11 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal byte Move(TutorialMoveMapRequest request, Action<TutorialRoom>? beforeNewRoom = null)
     {
         byte error = ValidateMove(request); if (error != 0) return error;
+        if(_selectedTrap is { } target) request=request with {X=target.X,Y=target.Y};
         bool newlyEntered = !_rooms.ContainsKey((request.X, request.Y));
         var next = GetRoom(request.X, request.Y, beforeNewRoom);
         Current = next;
+        _trapArmed=false;_selectedTrap=null;
         BossResolutionDue = null;
         Kills.BeginRoom();
         if (newlyEntered) MapMoves = checked(MapMoves + 1);
@@ -401,7 +433,14 @@ internal sealed class TutorialRun : INativeDungeonRun
     {
         if (!Current.Loaded || ClearNotificationSent || DefeatDue.HasValue) return 19;
         if (Escort is { Started:false } or { Complete:true } || Escort is { AtTerminalStep:true,TerminalRoomLoaded:true }) return 19;
+        if(_trapArmed)
+        {
+            if(_selectedTrap is not { } target) return 19;
+            var exit=_scene.TimeSpiral!.At(Current.MapId)!.OrdinaryExit;
+            if((request.X,request.Y)!=(target.X,target.Y) && (request.X,request.Y)!=(exit.X,exit.Y)) return 19;
+        }
         if (!Current.Cleared && !_scene.MoveMapEvenEnemy) return 20;
+        if(_selectedTrap!=null) return request.LayeredMap==0 ? (byte)0 : (byte)21;
         if ((request.X, request.Y) == (_scene.BossX, _scene.BossY)
             && _scene.BossRoomHunts.Any(h => _bossHuntKills.GetValueOrDefault(h.Monster) < h.Required)) return 7;
         int distance = Math.Abs(request.X - Current.X) + Math.Abs(request.Y - Current.Y);
@@ -412,5 +451,16 @@ internal sealed class TutorialRun : INativeDungeonRun
         // room, which is not part of ordinary map-specification candidates.
         if (!_rooms.ContainsKey((request.X, request.Y)) && AcceptedMaps(request.X, request.Y).Length == 0) return 21;
         return 0;
+    }
+
+    internal byte[] SelectTrap(long sequence,NativeMt19937 random)
+    {
+        if(!Current.Loaded || ClearNotificationSent || DefeatDue.HasValue || sequence<=_roomRequestSequence ||
+            _scene.TimeSpiral?.At(Current.MapId) is not { } trap ||
+            sequence<_lastTrapSequence || sequence==_lastTrapSequence && _selectedTrap==null) return [0,19];
+        _trapArmed=true;_lastTrapSequence=sequence;
+        if(_selectedTrap==null)
+            lock(random) _selectedTrap=trap.Select((int)random.NextInclusive(NativeTimeSpiral.WeightTotal-1));
+        return [1,_selectedTrap.X,_selectedTrap.Y,_selectedTrap.Result];
     }
 }

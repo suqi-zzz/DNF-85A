@@ -58,12 +58,15 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         uint basis = resources.Economy.BaseClearExperience(dungeon, monsterRewards, expContext);
         // The standard solo run has no party members, premium card or special dungeon mode.
         var rates = new NativeClearBonusRates(DeathPenalty: 0, Rank: resources.Economy.RankBonus(rank),
-            Avatar: 0, Creature: owner.State.EquippedCreature == null ? 0 : 0.05f, PeriodItem: 0, SamePcRoom: 0, ReturnParty: 0, NewParty: 0, PcRoomBurning: 0,
+            Avatar: members == 1 && owner.State.HasEquippedAvatar ? 0.02f : 0, Creature: owner.State.EquippedCreature == null ? 0 : 0.05f,
+            PeriodItem: NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State, run.CurrentUtcSecond),
+            SamePcRoom: 0, ReturnParty: 0, NewParty: 0, PcRoomBurning: 0,
             DoubleEvent: events.ExtraExperiencePercent / 100.0f, GlobalEffect: globalExperience, Reserved: 0, Channel: channel.ClearExperienceRate(dungeon.Id),
             ServerEvent: 0, PremiumAdvantage: 0, CharacterManage: resources.CharacterManage.ClearExperienceRate(manage, owner.Character.Level),
-            GrowthPower: 0, PremiumExperience: 0,
+            GrowthPower: 0, PremiumExperience: (owner.Character.GrowthContract(resources.Archive,run.CurrentUtcSecond)?.ExperiencePercent ?? 0)/100f,
             BurningFatiguePercent: events.BurningFatigue ? resources.Fatigue.BurningBonus(owner.State.UsedFatigue) : 0,
-            UpperMemberExperience: 0, GuildSkillExperience: 0, PowerWarExperience: 0,
+            UpperMemberExperience: 0, GuildSkillExperience: checked((uint)((long)basis *
+                NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character) / 100)), PowerWarExperience: 0,
             ChampionPercent: 0);
         return NativeClearExperience.Calculate(basis, resources.Economy.PartyWeight(members), rates);
     }

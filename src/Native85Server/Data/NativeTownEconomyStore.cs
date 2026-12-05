@@ -129,6 +129,16 @@ internal sealed partial class LocalStore
                 int reduction=checked((int)(100000*(double)channelEffect)-100000);
                 failureThreshold=unchecked(failureThreshold-(uint)reduction);
             }
+            if (!fixedTicket && failureThreshold!=0)
+            {
+                long now = _clock.GetUtcNow().ToUnixTimeSeconds();
+                if (loaded.State.EffectItems.Any(effect=>effect.ItemId==NativeExpertJobCatalog.ReinforcementPotion && effect.ExpireUtcSecond>now))
+                {
+                    int permyriad = NativeExpertJobCatalog.For(archive).ReinforcementPotionBonus;
+                    // The potion uses a 10,000-point table and the upgrade roll uses a 100,000-point scale.
+                    failureThreshold = unchecked(failureThreshold-(uint)(permyriad*10L));
+                }
+            }
             if(title!=null && failureThreshold!=0)
             {
                 failureThreshold=unchecked(failureThreshold-(uint)bonusChance);

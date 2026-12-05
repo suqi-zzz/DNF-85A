@@ -585,9 +585,13 @@ internal static class NativeNetworkDungeonReturnSelfTest
             PaidCoins = ticketRequired ? 0 : 1, ClearedQuests = completedQuests
         };
         byte[]? saleRequest = null;
+        WorldItem? damagedWeapon = null;
         if (!ticketRequired && !freeGoldCard)
         {
             initialState = LocalStore.InsertNativeItems(initialState, [(1055, 1)], catalog).State;
+            var weapon = initialState.Items.Single(item => item.Location == "equipment" && item.Slot == 11);
+            damagedWeapon = weapon with { Durability = 0 };
+            initialState = initialState with { Items = initialState.Items.Select(item => item == weapon ? damagedWeapon : item).ToArray() };
             var saleItem = initialState.Items.Single(item => item.ItemId == 1055 && item.Location == "main");
             using var sale = new PacketWriter();
             sale.Byte(0); sale.U16(checked((ushort)saleItem.Slot)); sale.U16(1);
@@ -1043,6 +1047,16 @@ internal static class NativeNetworkDungeonReturnSelfTest
                 Check((await client.ReadUntil(1, 22)).Body.AsSpan().StartsWith(new byte[] { 0, 17 })
                     && ReloadAdventurer().State.Money == afterSale.Money, "replaying a dungeon sale cannot credit gold twice");
                 Console.WriteLine($"PASS encrypted Lorien merchant sale after settlement: {paidOwner.State.Money} -> {afterSale.Money}; pre-clear rejection and sale replay");
+                using var repair = new PacketWriter();
+                repair.Byte(3); repair.U16(11); repair.U16(ushort.MaxValue);
+                int charge = NativeTownEconomyRules.For(archive).RepairPrice(damagedWeapon!,catalog.Get(damagedWeapon!.ItemId),paidOwner.Character.Level);
+                await client.Send(23,repair.ToArray());
+                var receipt = (await client.ReadUntil(1,23)).Body;
+                var repaired = ReloadAdventurer().State;
+                Check(receipt[0]==1 && BitConverter.ToInt32(receipt,1)==afterSale.Money-charge && repaired.Money==afterSale.Money-charge
+                    && repaired.Items.Single(item=>item.Location=="equipment" && item.Slot==11).Durability==catalog.Get(damagedWeapon.ItemId).Durability,
+                    "Delilah repairs the equipped weapon and charges the bound PVF price before leaving the cleared dungeon");
+                Console.WriteLine($"PASS solo post-clear merchant repair: weapon restored, gold charged {charge}");
             }
             Console.WriteLine($"PASS encrypted ordinary solo score, EXP, reward preview, card selection, payout and replay (free gold card={freeGoldCard}, fee={expectedFee})");
             await client.Send(33, [33,0,102,0,0]);

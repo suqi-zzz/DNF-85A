@@ -49,6 +49,39 @@ internal static class NativeOptionResetSelfTest
         var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
         await client.Login(account.Login); await client.Select();
+        WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        var prior=Load().Items.Single(i=>i.Location=="equipment" && i.Slot==original.EquipmentSlot);
+        async Task CheckSwap(bool reverse,byte expectedError)
+        {
+            using var move=new PacketWriter();
+            void Side(byte space,WorldItem item)
+            {
+                move.Byte(space);move.U16((ushort)item.Slot);move.U32((uint)item.ItemId);move.I32(0);
+            }
+            if(reverse) { Side(3,prior);Side(0,weapon); }
+            else { Side(0,weapon);Side(3,prior); }
+            move.Byte(0);move.Byte(0);
+            await client.Send(19,move.ToArray());
+            var reply=(await client.ReadUntil(1,19)).Body;
+            if(expectedError==0 ? reply[0]!=1 : reply[0]!=0 || reply[1]!=expectedError)
+                throw new InvalidDataException($"CMD19 {(reverse ? "装备到背包" : "背包到装备")} 期望错误码 {expectedError}，实际 {Convert.ToHexString(reply)}。");
+        }
+        await CheckSwap(false,14);
+        cmd.CommandText="UPDATE characters SET level=$level WHERE id=$id";
+        cmd.Parameters.AddWithValue("$level",original.MinimumLevel);
+        if(cmd.ExecuteNonQuery()!=1) throw new InvalidDataException("设置隔离角色穿戴等级失败。");
+        var beforeWear=Load();
+        await CheckSwap(false,17);
+        await CheckSwap(true,17);
+        if(!Load().Items.SequenceEqual(beforeWear.Items)) throw new InvalidDataException("未解封穿戴被拒后背包或装备槽改变。");
+        var emptyFirst=weapon with {RandomOptions=new(default,new(1,5,8),default,95,default,0)};
+        cmd.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(beforeWear with {
+            Items=beforeWear.Items.Select(item=>item.Identity==weapon.Identity ? emptyFirst : item).ToArray() });
+        cmd.ExecuteNonQuery();
+        await CheckSwap(false,17);
+        if(Load().Items.Single(i=>i.Identity==weapon.Identity)!=emptyFirst)
+            throw new InvalidDataException("首词条编号为空的旧记录在拒绝时被改写。");
         var frame=client.Encode(398,[9,0,255,255]);
         await client.Write(frame);
         if((await client.ReadUntil(1,398)).Body[1]!=10) throw new InvalidDataException("option cost");
@@ -66,6 +99,16 @@ internal static class NativeOptionResetSelfTest
         var saved=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         if(saved.Money!=63 || saved.Items.Count(i=>i.ItemId==weaponId && i.RandomOptions?.First.Index>0)!=2 ||
             saved.Items.Any(i=>i.ItemId==jarId)) throw new InvalidDataException("option attributes or payment");
+        var opened=saved.Items.Single(i=>i.Identity==weapon.Identity);
+        await CheckSwap(true,0);
+        await client.DisposeAsync();
+        await using var relog=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
+        await relog.Login(account.Login);await relog.Select();
+        var worn=Load();
+        if(!worn.Items.Contains(opened with {Location="equipment",Slot=original.EquipmentSlot,SealState=0}) ||
+            !worn.Items.Contains(prior with {Location="main",Slot=weapon.Slot}))
+            throw new InvalidDataException("解封后穿戴重登，两件装备的位置或实例字段不符。");
+        Console.WriteLine($"PASS unopened revolver {weaponId}: level gate, both CMD19 directions, CMD398 unseal and equipped instance after reselection");
         Console.WriteLine("PASS magic sealed equipment: real PVF slot and option group, price change, unseal/replay, independently rolled jar result persisted");
     }
 

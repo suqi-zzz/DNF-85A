@@ -162,10 +162,36 @@ internal static class NativeManualPvpSelfTest
         var mgr=new PacketReader((await guest.ReadUntil(0,42)).Body);
         mgr.U16(); Check(mgr.Byte()==1 && mgr.Byte()==1 && mgr.U16()==normal);
         await using var replacement=await Connect("NewPlayer",9);
+        using (var map = new PacketWriter())
+        {
+            map.U16(deathmatch);
+            await guest.Send(59,map.ToArray());
+            await replacement.ReadUntil(0,42);
+        }
         await replacement.Send(53,[1]); await guest.ReadUntil(0,44);
         await guest.Send(53,[1]);
         var start=new PacketReader((await replacement.ReadUntil(0,45)).Body);
-        Check(start.Byte()==normal && start.Byte()==2);
+        Check(start.Byte()==deathmatch && start.Byte()==5);
+        ushort killer = BitConverter.ToUInt16(guest.Seen.First(p => p.Class == 0 && p.Id == 2 && p.Body[0] == 1).Body,3);
+        async Task Die()
+        {
+            await replacement.Send(55,BitConverter.GetBytes(killer));
+            await guest.ReadUntil(0,46);
+            await replacement.ReadUntil(0,46);
+        }
+        await Die();
+        await replacement.Send(55,BitConverter.GetBytes(killer));
+        Check((await replacement.ReadUntil(1,55)).Body[1]==18);
+        await replacement.ReadUntil(0,120); await guest.ReadUntil(0,120);
+        await Die();
+        await guest.ReadUntil(0,49); await replacement.ReadUntil(0,49);
+        foreach(var player in new[]{guest,replacement}) await player.Send(58,new byte[66]);
+        var result = (await guest.ReadUntil(0,47)).Body;
+        await replacement.ReadUntil(0,47);
+        Check(result[10]==2 && BitConverter.ToUInt16(result,11)==killer
+            && BitConverter.ToInt32(result,30)==2 && BitConverter.ToInt32(result,34)==0
+            && BitConverter.ToInt32(result,57)==0 && BitConverter.ToInt32(result,61)==2);
+        Console.WriteLine("PASS team deathmatch: first death, three-second revival, second kill ends match and both players receive official kill/death counters");
         Console.WriteLine("PASS room settings: team permissions, individual/team layouts, PVF deathmatch map transition, manager replacement and actual battle map");
     }
 
@@ -209,6 +235,55 @@ internal static class NativeManualPvpSelfTest
         Check((await first.ReadUntil(0,45)).Body[0] == 1);
         Check((await second.ReadUntil(0,45)).Body[0] == 1);
         Console.WriteLine("PASS normal PvP manual room creation, named listing, password, shared seats, readiness and selected map start");
+        await CheckRelayRound(store, host, channel, templates, timeout.Token);
+    }
+
+    private static async Task CheckRelayRound(LocalStore store, ServerHost host, ChannelDefinition channel,
+        IReadOnlyDictionary<byte,CharacterTemplate> templates, CancellationToken token)
+    {
+        var clients = new List<Client>();
+        try
+        {
+            foreach (byte job in new byte[]{2,3,5,7})
+            {
+                string name = "Relay" + (char)('A'+job);
+                var account = store.Login(name,20,1);
+                Check(store.Create(account,System.Text.Encoding.ASCII.GetBytes(name),templates[job])==0);
+                var client = await Client.Connect(host,channel,token);
+                clients.Add(client);
+                await client.Login(account.Login); await client.Select();
+                await client.Send(98,[0]); Check((await client.ReadUntil(1,98)).Body[0]==1);
+            }
+            var leader = clients[0];
+            await leader.Send(54,[3]); await clients[3].ReadUntil(0,43);
+            foreach (var client in clients.Skip(1)) { await client.Send(53,[1]); await leader.ReadUntil(0,44); }
+            await leader.Send(53,[1]);
+            foreach (var client in clients) Check((await client.ReadUntil(0,45)).Body[1]==3);
+            await clients[3].Send(112,[]);
+            foreach (var client in clients) Check((await client.ReadUntil(0,113)).Body[0]==3);
+            foreach (var client in clients)
+            {
+                var turn = new PacketReader((await client.ReadUntil(0,112)).Body);
+                Check(turn.Byte()==2 && turn.Byte()==3 && turn.Byte()==1 && turn.Byte()==3 && turn.U16()>0
+                    && turn.Byte()==1 && turn.Byte()==0);
+            }
+            ushort killer = BitConverter.ToUInt16(clients[3].Seen.First(p=>p.Class==0 && p.Id==2 && p.Body[0]==1).Body,3);
+            await clients[1].Send(55,BitConverter.GetBytes(killer));
+            foreach (var client in clients)
+                Check((await client.ReadUntil(0,112)).Body.AsSpan().StartsWith(new byte[]{2,255,0,2,0}));
+            await clients[2].Send(55,BitConverter.GetBytes(killer));
+            foreach (var client in clients) await client.ReadUntil(0,49);
+            foreach (var client in clients) await client.Send(58,new byte[66]);
+            foreach (var client in clients)
+            {
+                var result = (await client.ReadUntil(0,47)).Body;
+                int end = 11+result[10]*27;
+                Check(result[10]==4 && BitConverter.ToUInt16(result,end+2)==killer
+                    && result[end+10]==(client==clients[3] ? 2 : 0));
+            }
+            Console.WriteLine("PASS relay 2v2: volunteer opens, surviving fighter stays, next opponent enters and sweep is credited");
+        }
+        finally { foreach (var client in clients) await client.DisposeAsync(); }
     }
 
     private static void Check(bool value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression = null)

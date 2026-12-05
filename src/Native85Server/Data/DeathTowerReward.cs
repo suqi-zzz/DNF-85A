@@ -22,19 +22,19 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
 
     internal static DeathTowerReward Generate(NativePvfResources resources, LoadedCharacter owner,
         NativeDungeonDefinition dungeon, int stage, int recordBonus, uint levelReward,
-        NativeClearRewardEvents events, ChannelDefinition channel, CharacterManageInfo manage)
+        NativeClearRewardEvents events, ChannelDefinition channel, CharacterManageInfo manage, long now)
     {
         var rules = resources.DeathTowerRules;
         byte level = owner.Character.Level;
         int count = rules.CardCount(dungeon, stage, recordBonus);
         var thresholds = rules.ProbabilityThresholds(stage);
         uint basis = rules.BaseClearExperience(dungeon,stage,levelReward);
-        return GeneratePrizes(resources,owner,dungeon,count,thresholds.Gold,thresholds.Item,rules.GoldWeight,basis,1100000,events,channel,manage);
+        return GeneratePrizes(resources,owner,dungeon,count,thresholds.Gold,thresholds.Item,rules.GoldWeight,basis,1100000,events,channel,manage,now);
     }
 
     internal static DeathTowerReward GeneratePrizes(NativePvfResources resources, LoadedCharacter owner,
         NativeDungeonDefinition dungeon,int count,int goldThreshold,int itemThreshold,float goldWeight,uint basis,uint cap,
-        NativeClearRewardEvents events,ChannelDefinition channel,CharacterManageInfo manage)
+        NativeClearRewardEvents events,ChannelDefinition channel,CharacterManageInfo manage,long now)
     {
         byte level=owner.Character.Level;
         var generator = resources.CreateClearRewardGenerator(NativeItemGeneratorRandomOwners.For(resources.Archive).ClearCards);
@@ -66,12 +66,15 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
                 luck = target-current == 100000 ? 100000 : Math.Clamp(target,0,99999);
             }
         }
-        var rates = new NativeClearBonusRates(DeathPenalty:0, Rank:0, Avatar:0, Creature:owner.State.EquippedCreature == null ? 0 : 0.05f,
-            PeriodItem:0, SamePcRoom:0, ReturnParty:0, NewParty:0, PcRoomBurning:0, DoubleEvent:events.ExtraExperiencePercent/100f,
+        var rates = new NativeClearBonusRates(DeathPenalty:0, Rank:0, Avatar:owner.State.HasEquippedAvatar ? 0.02f : 0, Creature:owner.State.EquippedCreature == null ? 0 : 0.05f,
+            PeriodItem:NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State,now),
+            SamePcRoom:0, ReturnParty:0, NewParty:0, PcRoomBurning:0, DoubleEvent:events.ExtraExperiencePercent/100f,
             GlobalEffect:0, Reserved:0, Channel:channel.ClearExperienceRate(dungeon.Id), ServerEvent:0, PremiumAdvantage:0,
-            CharacterManage:resources.CharacterManage.ClearExperienceRate(manage,level), GrowthPower:0, PremiumExperience:0,
+            CharacterManage:resources.CharacterManage.ClearExperienceRate(manage,level), GrowthPower:0,
+            PremiumExperience:(owner.Character.GrowthContract(resources.Archive,now)?.ExperiencePercent ?? 0)/100f,
             BurningFatiguePercent:events.BurningFatigue ? resources.Fatigue.BurningBonus(owner.State.UsedFatigue) : 0,
-            UpperMemberExperience:0, GuildSkillExperience:0, PowerWarExperience:0, ChampionPercent:0);
+            UpperMemberExperience:0, GuildSkillExperience:checked((uint)((long)basis *
+                NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character) / 100)), PowerWarExperience:0, ChampionPercent:0);
         int experience = (int)Math.Min(cap,NativeClearExperience.Calculate(basis,resources.Economy.PartyWeight(1),rates).Total);
         return new(experience,prizes,luck);
     }

@@ -36,6 +36,7 @@ internal sealed partial class NativeWorldSessions
         internal WorldView?[] Seats { get; } = [leader, null, null, null];
         internal int ManagerSeat { get; set; }
         internal float? HellGauge { get; set; }
+        internal bool QuickMatched { get; set; }
         internal PartyTravel? Travel { get; set; }
         internal PartyDungeon? Dungeon { get; set; }
         internal WorldView Leader => Seats[ManagerSeat]!;
@@ -106,6 +107,7 @@ internal sealed partial class NativeWorldSessions
         }
         int seat = Array.FindIndex(party.Seats, s => s?.Member.SelectionId == member.SelectionId);
         party.Seats[seat] = null;
+        if (party.Members.Count() == 1) party.QuickMatched = false;
         if (seat == party.ManagerSeat)
         {
             party.ManagerSeat = Array.FindIndex(party.Seats, s => s != null);

@@ -107,7 +107,8 @@ internal sealed partial class LocalStore
                 // Any initialization or normalization must roll back with the reward.
                 var before = LoadCharacter(db, transaction, member.AccountId, member.CharacterId, template, archive);
                 int gained = checked((int)member.Experience.Total);
-                var upgraded = NativeExperience.Add(before, gained, template, archive);
+                var scored = run.Scene.OrdinaryDungeon ? RecordDragonTime(before,result) : before;
+                var upgraded = NativeExperience.Add(scored, gained, template, archive);
                 if (PostLevelQuestMail(db, transaction, before.Character.Level, upgraded, archive, _clock.GetUtcNow()))
                     mailed.Add(upgraded.Character);
                 if (run.Scene.OrdinaryDungeon)

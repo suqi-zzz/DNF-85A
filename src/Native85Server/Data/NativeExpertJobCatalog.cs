@@ -4,10 +4,12 @@ namespace Native85Server.Data;
 
 internal sealed record ExpertRecipe(int Index,int Book,int Product,int Level);
 internal sealed record ExpertCompoundRate(int Boundary,int Chance,int MinimumExp,int MaximumExp);
+internal enum ExpertProgress { None, Experience, Level }
 
 internal sealed class NativeExpertJobCatalog
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeExpertJobCatalog> Catalogs = new();
+    private readonly NativePvfArchive _archive;
     private readonly Dictionary<int, int[]> _experience = [];
     private readonly Dictionary<int, int> _portableDisjoint = [];
     internal int PortableDisjointLevel(int index) => _portableDisjoint.GetValueOrDefault(index, -1);
@@ -22,6 +24,10 @@ internal sealed class NativeExpertJobCatalog
     private readonly Dictionary<int,int[]> _clearQuests = [];
     private readonly Dictionary<int,int> _machineEndurance = [];
     internal NativeCardBindRules? CardBinding { get; }
+    internal int QuestPotionBonus { get; }
+    internal const int ReinforcementPotion = 2600025;
+    internal int ReinforcementPotionBonus { get; }
+    internal static bool IsQuestDropPotion(int item) => item is 2600018 or 8078;
     private readonly Dictionary<int, NativeExtractionRules> _extraction = [];
     internal NativeExtractionRules? Extraction(int profession) => _extraction.GetValueOrDefault(profession);
     internal IReadOnlyList<(byte Id,int Level)> Grants(int job) => _granted[job];
@@ -40,10 +46,28 @@ internal sealed class NativeExpertJobCatalog
     internal static NativeExpertJobCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
     private NativeExpertJobCatalog(NativePvfArchive archive)
     {
+        _archive=archive;
+        int? questPotionBonus = null;
+        int? reinforcementPotionBonus = null;
         foreach (var (job, path) in NativeCharacterInitialData.Index(archive, "character/expertjob.lst"))
         {
             string resource = "character/" + path;
             var tokens = archive.Tokens(resource);
+            if (job == 2)
+            {
+                int firstPotion = NativePvfSections.FindUnique(tokens,resource,"[potion info]")+1;
+                for (int i=firstPotion;i<tokens.Count && tokens[i].Type!=5;i+=2)
+                {
+                    int item = tokens[i].ScanInt(resource);
+                    if (i+1>=tokens.Count || tokens[i+1].Type==5)
+                        throw new InvalidDataException($"{resource} 的 [potion info] 缺少物品 {item} 的加成。");
+                    int value = tokens[i+1].ScanInt(resource);
+                    // The 85A importer assigns these rows to the same quest-drop rate, in file order.
+                    if (IsQuestDropPotion(item) || item is 10000410 or 10000525 or 690000190 or 10000517) questPotionBonus=value;
+                    else if (item==ReinforcementPotion) reinforcementPotionBonus=value;
+                    else throw new InvalidDataException($"{resource} 的 [potion info] 包含未知物品 {item}。");
+                }
+            }
             if (job == 1) CardBinding = new NativeCardBindRules(tokens, resource);
             if (job is 1 or 2 or 4) _extraction.Add(job, new(job, tokens, resource));
             int at = NativePvfSections.FindUnique(tokens, resource, "[expertness exp]");
@@ -124,8 +148,11 @@ internal sealed class NativeExpertJobCatalog
                     while(i+1<tokens.Count && tokens[i+1].Type!=5)
                     {
                         int key=tokens[++i].ScanInt(resource);
-                        if(++i>=tokens.Count) throw new InvalidDataException(resource);
-                        _unsealLevels.TryAdd(key,tokens[i].ScanInt(resource));
+                        if(++i>=tokens.Count || tokens[i].Type==5)
+                            throw new InvalidDataException($"{resource} 的解封卷轴索引 {key} 缺少适用等级。");
+                        int level=unchecked((ushort)tokens[i].ScanInt(resource));
+                        if(!_unsealLevels.TryAdd(key,level))
+                            throw new InvalidDataException($"{resource} 的解封卷轴索引 {key} 重复。");
                     }
                 }
                 if (job == 4 && tokens[i] is { Type: 5, Text: "[shop doll info]" })
@@ -162,6 +189,8 @@ internal sealed class NativeExpertJobCatalog
             _skills.Add(job, given);
             _granted.Add(job,grants.ToArray());
         }
+        QuestPotionBonus = questPotionBonus ?? throw new InvalidDataException("character/expertjob.lst 的炼金脚本缺少 [potion info] 任务掉落加成。");
+        ReinforcementPotionBonus = reinforcementPotionBonus ?? throw new InvalidDataException($"character/expertjob.lst 的炼金脚本缺少 [potion info] 强化药剂 {ReinforcementPotion} 的加成。");
         const string limitsResource = "character/expertjob.etc";
         var limits = archive.Tokens(limitsResource);
         int start = NativePvfSections.FindUnique(limits, limitsResource, "[expertjob level limit]");
@@ -174,6 +203,28 @@ internal sealed class NativeExpertJobCatalog
     }
     internal IEnumerable<byte> GivenSkills(int type) => _skills.TryGetValue(type, out var given) ? given : [];
     internal bool IsGivenSkill(int type, byte skill) => type != 0 && _skills.TryGetValue(type, out var given) && given.Contains(skill);
+    internal WorldState AwardExperience(LocalCharacter character,WorldState state,long gain,out ExpertProgress progress)
+    {
+        var thresholds=_experience[state.ExpertJobType];
+        int previous=state.ExpertJobExperience;
+        int total=checked((int)Math.Min(previous+gain,thresholds[^1]));
+        int current=Level(character.Level,state.ExpertJobType,previous);
+        int requested=Level(character.Level,state.ExpertJobType,total);
+        // IncreaseExpertJobExp also refreshes an exact EXP boundary at a character-level gate, except at native rank 11.
+        bool levelUp=current!=requested
+            ? _limits.TryGetValue(requested,out int required) && character.Level>=required
+            : current!=11 && thresholds.Contains(total) && _limits.ContainsValue(character.Level);
+        if(!levelUp) total=Math.Min(total,thresholds[current-1]);
+        progress=levelUp ? ExpertProgress.Level : total!=previous ? ExpertProgress.Experience : ExpertProgress.None;
+        if(progress==ExpertProgress.None) return state;
+        state=state with {ExpertJobExperience=total};
+        if(!levelUp) return state;
+        var skills=Grants(state.ExpertJobType).Select(skill=>(skill.Id,requested)).ToArray();
+        var grants=NativeCharacterSkillGrants.For(_archive);
+        var other=state.GetSkillTree(state.SkillTreeIndex==1 ? 0 : 1);
+        return state with {Skills=grants.ApplyGrants(character,state.Skills,skills),
+            InactiveSkillTree=other with {Skills=grants.ApplyGrants(character,other.Skills,skills)}};
+    }
     internal int Level(int characterLevel, int type, int experience)
     {
         if (type == 0) return 0;

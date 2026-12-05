@@ -10,7 +10,17 @@ internal sealed record NativeCeraGoods(uint GoodsNo, int Group, int ItemId, int 
     // CCeraShop::IsSpecialItem maps item 821 to the skill-style response.
     internal bool UnlocksSkillStyle => ItemId == 821 && Group is 2 or 7 or 9;
 }
-internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days, bool Restricted, int FixedExpiry, bool LocalRealm);
+internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days, bool Restricted, int FixedExpiry, bool LocalRealm)
+{
+    internal bool SupportsCheckout => Days != 0 && Type is 8 or 22 or 27 or 29 or 33 or 79 or 92;
+    internal int ExperiencePercent { get; init; }
+    internal int QuestDropPercent { get; init; }
+    internal int[] IndependentDropPercent { get; init; } = [];
+    internal int OverSkill { get; init; }
+    internal int AdvantageCoins {get;init;}
+    internal int[] ApplyWeekdays {get;init;}=[];
+    internal IReadOnlyDictionary<string,int> OverEquip { get; init; } = new Dictionary<string,int>();
+}
 internal sealed record NativeCeraBuyLimit(bool AccountScope, uint GoodsNo, int Limit, int IntervalDays,
     DateTime Begin, DateTime End);
 internal sealed record NativeCeraBonusRow(int ItemId, ushort Count, int CumulativeRate);
@@ -29,6 +39,9 @@ internal sealed class NativeCeraCatalog
         new Dictionary<uint, NativeCeraBuyLimit>();
     internal IReadOnlySet<int> PremiumItems { get; private init; } = new HashSet<int>();
     internal IReadOnlyDictionary<int, NativePremiumProduct> Contracts { get; private init; } = new Dictionary<int, NativePremiumProduct>();
+    internal IReadOnlyDictionary<int, NativePremiumProduct> ContractsByType { get; private init; } = new Dictionary<int, NativePremiumProduct>();
+    internal NativePremiumProduct GrowthContract => ContractsByType.TryGetValue(79,out var definition) ? definition
+        : throw new InvalidDataException("读取已生效的成长契约收益时，etc/premiumlist_new.etc 缺少 79 型物品定义。");
     internal const string AvatarRoulettePath = "etc/avatar_roulette_jar.etc";
     internal int AvatarCoinItem { get; private init; }
     private NativeCeraMileage? Mileage { get; init; }
@@ -65,7 +78,8 @@ internal sealed class NativeCeraCatalog
           RestrictCodes = parsed.RestrictCodes, RestrictedItems = parsed.RestrictedItems, AvatarCoinItem = ReadAvatarCoinItem(value.Tokens(AvatarRoulettePath)),
           Mileage = new NativeCeraMileage(value.Read(NativeCeraMileage.Resource)),
           PurchaseRewards = ReadPurchaseRewards(value.Tokens(PurchaseRewardsPath)),
-          Contracts = contracts, PremiumItems = contracts.Keys.ToHashSet() };
+          Contracts = contracts, ContractsByType = contracts.Values.DistinctBy(p => p.Type).ToDictionary(p => p.Type),
+          PremiumItems = contracts.Keys.ToHashSet() };
     });
 
     private static int ReadAvatarCoinItem(IReadOnlyList<ScriptToken> tokens)
@@ -110,8 +124,13 @@ internal sealed class NativeCeraCatalog
 
     private sealed class PremiumSection
     {
-        internal int Target, Days, Expiry;
+        internal int Target, Days, Expiry, OverSkill, ExperiencePercent, QuestDropPercent;
+        internal List<int> IndependentDropPercent = [];
+        internal Dictionary<string,int> OverEquip = [];
         internal bool Local;
+        internal bool Advantage;
+        internal int Coins;
+        internal int[] Weekdays=[];
         internal readonly List<(int Item, byte Days, bool Restricted)> Items = [];
     }
 
@@ -119,6 +138,7 @@ internal sealed class NativeCeraCatalog
     {
         const string path = "etc/premiumlist_new.etc";
         var sections = new Dictionary<int, PremiumSection>();
+        var equipmentGroups = new List<string[]> { Array.Empty<string>() };
         int at = 0;
         var section = sections[0] = new();
         int Number() => at < tokens.Count ? tokens[at++].ScanInt(path) : throw new InvalidDataException(path);
@@ -128,11 +148,57 @@ internal sealed class NativeCeraCatalog
             if (tag.Type != 5) continue;
             switch (tag.Text)
             {
+                case "[overequip list]":
+                    while (at < tokens.Count && tokens[at].Type != 5)
+                    {
+                        int count = Number();
+                        if (count is < 0 or > 27 || count > tokens.Count - at) throw new InvalidDataException(path);
+                        string[] names = new string[count];
+                        for (int j=0; j<count; j++)
+                            names[j] = tokens[at++].Text ?? throw new InvalidDataException(path);
+                        equipmentGroups.Add(names);
+                    }
+                    break;
+                case "[over skill]": section.OverSkill = checked((ushort)Number()); break;
+                case "[bonus exp]": section.ExperiencePercent = Number(); break;
+                case "[quest item drop rate]": section.QuestDropPercent = Number(); break;
+                case "[independent drop rate]":
+                    while (at<tokens.Count && tokens[at].Type!=5) section.IndependentDropPercent.Add(Number());
+                    break;
+                case "[over equipinfo]":
+                    int groups = Number();
+                    if (groups is < 0 or > 5) throw new InvalidDataException(path);
+                    for (int j=0; j<groups; j++)
+                    {
+                        int group=Number(), rate=Number();
+                        if ((uint)group >= equipmentGroups.Count || rate < 0) throw new InvalidDataException(path);
+                        foreach (string name in equipmentGroups[group])
+                            section.OverEquip[name] = Math.Max(section.OverEquip.GetValueOrDefault(name),rate);
+                    }
+                    break;
                 case "[type]":
                     int type = Number();
                     if (!sections.TryGetValue(type, out section!)) section = sections[type] = new();
                     break;
                 case "[target item]": section.Target = Number(); break;
+                case "[attr]":
+                    if(at>=tokens.Count || tokens[at++] is not {Type:7,Text:"[bonus]" or "[term]"} attribute)
+                        throw new InvalidDataException($"{path} [attr] 需要 [bonus] 或 [term]。");
+                    section.Advantage=attribute.Text=="[bonus]";
+                    break;
+                case "[coin]":
+                    section.Coins=Number();
+                    if(section.Coins<0)throw new InvalidDataException(path+" [coin] 负数");
+                    break;
+                case "[apply date]":
+                    var daysOfWeek=new List<int>();
+                    while(at<tokens.Count && tokens[at].Type!=5)
+                    {
+                        int weekday=Number();
+                        if(weekday is <-1 or >6 || daysOfWeek.Count==7)throw new InvalidDataException($"{path} [apply date] 星期越界：{weekday}。");
+                        daysOfWeek.Add(weekday);
+                    }
+                    section.Weekdays=daysOfWeek.TakeWhile(value=>value!=-1).ToArray();break;
                 case "[term]": section.Days = Number(); break;
                 case "[expire time]": section.Expiry = Number(); break;
                 case "[apply target server]":
@@ -163,9 +229,14 @@ internal sealed class NativeCeraCatalog
         var result = new Dictionary<int, NativePremiumProduct>();
         foreach (var (type, row) in sections)
         {
+            if (type==79 && row.IndependentDropPercent.Count!=4)
+                throw new InvalidDataException($"{path} 会员 79 的独立掉落应有四个人数档，实际 {row.IndependentDropPercent.Count}。");
             if (row.Items.Count == 0) row.Items.Add((row.Target, unchecked((byte)row.Days), false));
             foreach (var (item, days, restrict) in row.Items)
-                if (item != 0 && !result.TryAdd(item, new(type, row.Target, days, restrict, row.Expiry, row.Local)))
+                if (item != 0 && !result.TryAdd(item, new(type, row.Target, days, restrict, row.Expiry, row.Local)
+                    { OverSkill=row.OverSkill, OverEquip=row.OverEquip, ExperiencePercent=row.ExperiencePercent,
+                        AdvantageCoins=row.Advantage ? row.Coins : 0,ApplyWeekdays=row.Weekdays,
+                        QuestDropPercent=row.QuestDropPercent, IndependentDropPercent=row.IndependentDropPercent.ToArray() }))
                     throw new InvalidDataException($"{path} 重复注册会员物品 {item}。");
         }
         return result;

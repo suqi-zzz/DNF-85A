@@ -62,6 +62,11 @@ internal sealed partial class LocalStore
 
     internal MonsterStackablePickupResult PickupPlayerItem(LocalCharacter role, NativePvfResources resources, WorldItem item)
     {
+        if (NativeItemCatalog.For(resources.Archive).Get(item.ItemId).IsCreatureArtifact)
+        {
+            var pickup = PickupMonsterEquipment(role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive, item);
+            return new(pickup.Loaded, pickup.Error, pickup.DestinationSlot, pickup.NotificationCategory);
+        }
         lock (_gate)
         {
             using var db = Open();

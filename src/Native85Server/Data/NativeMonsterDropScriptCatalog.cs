@@ -15,6 +15,7 @@ internal sealed record NativeMonsterDropScript(int MonsterId, string Resource,
     NativeMonsterAvatarDrop? AvatarDrop,
     IReadOnlyList<NativeIndependentDropEntry> BaseIndependentDrops)
 {
+    internal bool IsHellMonster { get; init; }
     internal IReadOnlyList<NativeMonsterSpecificDrop> DropKind(int kind)
         => DropKinds.GetValueOrDefault(kind, []);
     internal bool UsesSpecificRateItems => SpecificRateItems.Count != 0;
@@ -41,6 +42,8 @@ internal sealed class NativeMonsterDropScriptCatalog
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeMonsterDropScriptCatalog> Catalogs = new();
     private readonly NativePvfArchive _archive;
     private readonly IReadOnlyDictionary<int, string> _index;
+    private readonly IReadOnlyDictionary<int, string> _actorIndex;
+    private readonly ConcurrentDictionary<int, NativeMonsterDropScript> _actorScripts = new();
     private readonly ConcurrentDictionary<int, NativeMonsterDropScript> _scripts = new();
 
     internal static NativeMonsterDropScriptCatalog For(NativePvfArchive archive)
@@ -50,7 +53,11 @@ internal sealed class NativeMonsterDropScriptCatalog
     {
         _archive = archive;
         _index = NativeCharacterInitialData.Index(archive, "monster/monster.lst");
+        _actorIndex = NativeCharacterInitialData.Index(archive, "aicharacter/aicharacter.lst");
     }
+    internal NativeMonsterDropScript? Monster(int id) => _index.ContainsKey(id) ? Get(id) : null;
+    internal NativeMonsterDropScript? Actor(int id) => _actorIndex.TryGetValue(id, out var path)
+        ? _actorScripts.GetOrAdd(id, key => Read(key, "aicharacter/" + path, actor: true)) : null;
 
     internal NativeMonsterDropScript Get(int monsterId)
     {
@@ -59,7 +66,7 @@ internal sealed class NativeMonsterDropScriptCatalog
         return _scripts.GetOrAdd(monsterId, _ => Read(monsterId, "monster/" + relative));
     }
 
-    private NativeMonsterDropScript Read(int monsterId, string resource)
+    private NativeMonsterDropScript Read(int monsterId, string resource, bool actor = false)
     {
         var tokens = _archive.Tokens(resource);
         var kinds = new Dictionary<int, NativeMonsterSpecificDrop[]>();
@@ -67,10 +74,14 @@ internal sealed class NativeMonsterDropScriptCatalog
         NativeMonsterSpecificDrop[] specificRateItems = [];
         var catchItems = new List<NativeMonsterCatchItem>();
         NativeMonsterAvatarDrop? avatarDrop = null;
+        bool isHellMonster = false;
         for (int at = 0; at < tokens.Count; at++)
         {
             var tag = tokens[at];
             if (tag.Type != 5 || tag.Text == null) continue;
+            if (tag.Text == "[hell monster]")
+                isHellMonster = ReadScanInt(tokens, at + 1, resource, tag.Text) != 0;
+            if (actor && tag.Text != "[drop avatar item]") continue;
             int kind = tag.Text switch
             {
                 "[item]" => 0,
@@ -134,10 +145,11 @@ internal sealed class NativeMonsterDropScriptCatalog
         }
         if (specificTotalRate < 0)
             throw new InvalidDataException($"怪物指定掉落总权重无效：{resource}");
-        var baseIndependentDrops = NativeIndependentDropCatalog.For(_archive)
-            .ForBaseMonster(monsterId);
+        var independent = NativeIndependentDropCatalog.For(_archive);
+        var baseIndependentDrops = actor ? independent.Entries.Where(e => e.DungeonId == 1 && e.MonsterScriptIndex == monsterId).ToArray()
+            : independent.ForBaseMonster(monsterId);
         return new(monsterId, resource, kinds, specificTotalRate, specificRateItems,
-            catchItems.ToArray(), avatarDrop, baseIndependentDrops);
+            catchItems.ToArray(), avatarDrop, baseIndependentDrops) { IsHellMonster = isHellMonster };
     }
 
     private static (NativeMonsterSpecificDrop[] Rows, int EndIndex) ReadPairs(

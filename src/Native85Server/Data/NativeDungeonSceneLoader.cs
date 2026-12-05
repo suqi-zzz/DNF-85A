@@ -5,7 +5,8 @@ internal static class NativeDungeonSceneLoader
 {
     internal static TutorialScene Load(NativePvfArchive archive, byte job, NativeDungeonDefinition definition,
         NativeDungeonMaze maze, (int X, int Y) start, (int X, int Y) boss, NativeMapCatalog? mapCatalog = null,
-        bool eventMonstersEnabled = false,int? dimensionLevel=null,int members=1,NativeHellParty? hell=null,bool randomHell=false)
+        bool eventMonstersEnabled = false,int? dimensionLevel=null,int members=1,NativeHellParty? hell=null,bool randomHell=false,
+        (int A, int B)? quickWeights=null,NativeTimeSpiral? timeSpiral=null)
     {
         if(members is <1 or >4) throw new ArgumentOutOfRangeException(nameof(members));
         maze.RequireCoordinateLayout();
@@ -20,14 +21,14 @@ internal static class NativeDungeonSceneLoader
         if(randomHell && (maze.Width+maze.Height<=3 || maze.SealMap<=0)) hell=null;
         if(hell!=null && (maze.Width+maze.Height<=3 || !grids.TryGetValue((maze.SealX,maze.SealY),out int sealGrid) ||
             sealGrid==0 || maze.SealMap<=0)) throw new InvalidDataException($"深渊迷宫 {dungeonId} 缺少有效封印房。");
-        byte hellDifficulty=hell?.ActiveDifficulty(randomHell)??0;
+        byte hellDifficulty=hell?.ActiveDifficulty(randomHell,quickWeights)??0;
         var maps = maze.Maps.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
         var bossMaps = maze.BossMaps.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
-        if (pathGateObjectIds.Count != 10 || pathGateObjectIds.Any(id => id <= 0))
-            throw new InvalidDataException("原生门对象结构须包含十个有效对象索引。");
+        if (pathGateObjectIds.Count != 10 || pathGateObjectIds.Any(id => id < -1 || id == 0))
+            throw new InvalidDataException($"地下城 {dungeonId} 的十个门位须为对象索引或 -1，实际 [{string.Join(',',pathGateObjectIds)}]。");
         mapCatalog ??= NativeMapCatalog.For(archive);
         int startLayer = grids[start];
-        var startMaps = mapCatalog.StartMaps(dungeonId, startLayer);
+        IReadOnlyList<int> startMaps = timeSpiral==null ? mapCatalog.StartMaps(dungeonId,startLayer) : [timeSpiral.MapAt(start.X,start.Y)];
         if (startMaps.Count == 0) throw new InvalidDataException("原生地图目录中没有属于该地下城与入口方向的起始地图。");
         var randomMapCells = new HashSet<(int, int)>();
         foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
@@ -61,7 +62,7 @@ internal static class NativeDungeonSceneLoader
             _ = archive.Tokens(path);
             resources.Add(id, path);
         }
-        foreach (int gate in pathGateObjectIds)
+        foreach (int gate in pathGateObjectIds.Where(id=>id!=-1))
             RequireResource(passiveObjectResources, passiveObjects, "passiveobject", gate);
         if (definition.EscortCart is { } cart)
             RequireResource(monsterResources,monsterIndex,"monster",cart.Monster);
@@ -80,6 +81,7 @@ internal static class NativeDungeonSceneLoader
         var mapPassiveObjectIds = new Dictionary<int, HashSet<int>>();
         var selectedMaps = maps.Values.SelectMany(value => value).Concat(bossMaps.Values.SelectMany(value => value))
             .Concat(startMaps).Distinct().ToArray();
+        var validatedTraps=new HashSet<int>();
         foreach (int mapId in selectedMaps)
         {
             if (!mapIndex.TryGetValue(mapId, out var mapResource)) throw new InvalidDataException($"PVF lacks tutorial map {mapId}.");
@@ -161,6 +163,7 @@ internal static class NativeDungeonSceneLoader
                 }
                 if (map[i].Text == "[special passive object]")
                 {
+                    validatedTraps.Remove(mapId);
                     itemActions.Clear();
                     monsterActions.Clear();
                     itemActionIndex = 0;
@@ -176,6 +179,8 @@ internal static class NativeDungeonSceneLoader
                         int actionCount = map[at++].Integer;
                         if (actionCount < 0 || actionCount > (map.Count - at) / 6)
                             throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object action count is invalid.");
+                        // Map 25278 has zero-ID rows with no actions. CMap::set_map counts their position without resolving a prototype.
+                        if(objectId==0 && actionCount==0) continue;
                         RequireResource(passiveObjectResources, passiveObjects, "passiveobject", objectId);
                         var objectItemActions = new List<(int Assignment, int AssignedCount, int RandomCount)>();
                         for (int action = 0; action < actionCount; action++)
@@ -202,7 +207,17 @@ internal static class NativeDungeonSceneLoader
                                 fields[field] = map[at++].ScanInt(mapResource);
                             }
                             if (actionType == "[item]")
+                            {
                                 objectItemActions.Add((fields[0], fields[1], fields[2]));
+                                if(timeSpiral!=null && objectId==NativeTimeSpiral.TrapObject && actionCount==1 && itemActionIndex==1 &&
+                                    fields is [1,1,-1,-1,-1])
+                                {
+                                    string path=passiveObjectResources[objectId];
+                                    var prototype=archive.Tokens(path);
+                                    int flag=NativePvfSections.FindUnique(prototype,path,"[trap]")+1;
+                                    if(flag<prototype.Count && prototype[flag].ScanInt(path)==1) validatedTraps.Add(mapId);
+                                }
+                            }
                             else if (actionType == "[monster]")
                                 monsterActions.Add(new(fields[0], fields[1], fields[2], fields[3], unchecked((byte)objectIndex)));
                         }
@@ -280,6 +295,7 @@ internal static class NativeDungeonSceneLoader
             foreach (int id in passiveIds)
                 RequireResource(passiveObjectResources, passiveObjects, "passiveobject", id);
             passiveIds.UnionWith(mapGateIds);
+            if(validatedTraps.Contains(mapId)) passiveIds.Add(NativeTimeSpiral.TrapObject);
             mapPassiveObjectIds.Add(mapId, passiveIds);
             foreach (var monster in entries.Concat(conditional))
                 RequireResource(monsterResources, monsterIndex, "monster", monster.Id);
@@ -304,12 +320,13 @@ internal static class NativeDungeonSceneLoader
         }
         foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
             if (!maps.ContainsKey(cell) && !bossMaps.ContainsKey(cell)) throw new InvalidDataException($"教程迷宫格 {cell} 缺少原生地图选择记录。");
+        timeSpiral?.CheckTrapMaps(validatedTraps);
         var candidateMaps = maps.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
         var candidateBossMaps = bossMaps.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
         return new TutorialScene(job, dungeonId, checked((ushort)maze.Index), width, height, startX, startY, bossX, bossY,
             candidateMaps, grids, mapCatalog.Entrances, monsters, geometry, pathGateObjectIds, minimumRequiredLevel,
             basisLevel, experienceIncreasingPoint, noFatigue, championValues,
-            monsterResources, passiveObjectResources) { StartMaps = startMaps, BossMaps = candidateBossMaps,
+            monsterResources, passiveObjectResources) { TimeSpiral=timeSpiral,StartMaps = startMaps, BossMaps = candidateBossMaps,
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
                 HellDifficulty=hellDifficulty,HellEvent=hell?.Event(hellDifficulty)??0,
                 SealCell=hell==null ? null : (maze.SealX,maze.SealY),

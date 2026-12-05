@@ -57,26 +57,25 @@ internal static class NativeSecretShopSelfTest
         using var log = new StringWriter();
         await using var host = new ServerHost(archive,directory,log);
         var channel = settings.Channels.Single(c=>c.ChannelId==11);
+        await VerifyDelilah(settings,store,host,database,channel,timeout.Token);
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login); await client.Select();
         await client.Send(36,NativeTownDirectionWireSelfTest.Area(2,5)); await client.Send(439,[]); await client.ReadUntil(1,439);
         await client.Send(15,[]); await client.ReadUntil(0,27); await client.Send(16,[1,0,0,0,0]);
         if (new PacketReader((await client.ReadUntil(0,276)).Body).I32()!=1003) throw new InvalidDataException("商人未随 PVF 变化。");
         byte[] desc=(await client.ReadUntil(0,28)).Body, room=(await client.ReadUntil(0,29)).Body;
-        var scene=NativeDungeonSceneLoader.Load(archive,0,layout,layout.Mazes.Single(m=>m.Index==desc[3]),(room[0],room[1]),(desc[4],desc[5]));
-        foreach (var cell in NativeNetworkGlobalTutorialSelfTest.Route(scene))
+        var route=NativeRecruitmentSelfTest.RouteToBoss(layout.Mazes.Single(m=>m.Index==desc[3]),(desc[4],desc[5]));
+        while(true)
         {
-            if (room[0]!=cell.X || room[1]!=cell.Y)
-            {
-                await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(cell.X,cell.Y));
-                room=(await client.ReadUntil(0,29)).Body;
-            }
             await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
             for (int i=0; i<room[16]; i++)
             {
                 ushort uid=BinaryPrimitives.ReadUInt16LittleEndian(room.AsSpan(23+i*16));
                 await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,suppressDrops:true)); await client.ReadUntil(0,38);
             }
+            if((room[0],room[1])==(desc[4],desc[5])) break;
+            var cell=route[(room[0],room[1])];
+            room=await Move(client,cell.X,cell.Y);
         }
         var stock = new PacketReader((await client.ReadUntil(0,277)).Body);
         if (stock.I32()!=1) throw new InvalidDataException("通关后的商品数量错误。");
@@ -99,5 +98,105 @@ internal static class NativeSecretShopSelfTest
         if (saved.Money!=oldBalance-30 || saved.Items.Single(i=>i.Location=="main" && i.Slot==slot).Count<2)
             throw new InvalidDataException("加百利商品到账错误。");
         Console.WriteLine("PASS secret shop entry lottery, clear inventory, price, per-run limit, replay and purchase");
+    }
+
+    private static async Task VerifyDelilah(NativePvfResources settings,LocalStore store,ServerHost host,
+        string database,ChannelDefinition channel,CancellationToken token)
+    {
+        const int doll=2600154,goods=1055;
+        var archive=settings.Archive;
+        var template=settings.Templates[0];
+        var account=store.Login("delilah-room",20,1);
+        if(store.Create(account,"DelilahRoom"u8.ToArray(),template)!=0) throw new InvalidDataException("create Delilah fixture");
+        var role=store.Characters(account.Id).Single();
+        store.SetTutorialFlag(account.Id,role.Id,31);
+        WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        var state=Load();
+        var town=settings.Towns.Towns[1];
+        var flags=state.ClearedQuests.ToArray();
+        foreach(int id in (town.JobPermissions.GetValueOrDefault(0) ?? town.Permission).CompletedQuests) flags[id]=1;
+        var catalog=NativeItemCatalog.For(archive);
+        var stocked=LocalStore.InsertNativeItems(state,[(doll,1),(goods,3)],catalog).State;
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+        db.Open();using var seed=db.CreateCommand();
+        seed.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$state WHERE character_id=$id";
+        seed.Parameters.AddWithValue("$id",role.Id);seed.Parameters.AddWithValue("$level",catalog.Get(doll).MinimumLevel);
+        seed.Parameters.AddWithValue("$state",JsonSerializer.Serialize(stocked with {Village=1,Area=town.GateArea,ClearedQuests=flags,Money=100}));
+        if(seed.ExecuteNonQuery()!=2) throw new InvalidDataException("stage Delilah inventory");
+        var sellItem=stocked.Items.Single(i=>i.ItemId==goods);
+        int price=NativeTownEconomyRules.For(archive).SellPrice(sellItem,catalog.Get(goods),1);
+        using var sell=new PacketWriter();sell.Byte(0);sell.U16((ushort)sellItem.Slot);sell.U16(1);sell.U32((uint)(sellItem.Slot+1));
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await client.Login(account.Login);await client.Select();
+        async Task<(byte[] Info,byte[] Room)> Enter()
+        {
+            await client.Send(36,NativeTownDirectionWireSelfTest.Area(2,5));
+            await client.Send(439,[]);await client.ReadUntil(1,439);
+            await client.Send(15,[]);await client.ReadUntil(0,27);await client.Send(16,[1,0,0,0,0]);
+            return ((await client.ReadUntil(0,28)).Body,(await client.ReadUntil(0,29)).Body);
+        }
+        async Task Loaded(){await client.Send(37,new byte[8]);await client.ReadUntil(0,30);}
+        async Task Clear(byte[] room)
+        {
+            for(int i=0;i<room[16];i++)
+            {
+                ushort uid=BinaryPrimitives.ReadUInt16LittleEndian(room.AsSpan(23+i*16));
+                await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,suppressDrops:true));await client.ReadUntil(0,38);
+            }
+        }
+        async Task Sell(bool allowed)
+        {
+            var before=Load();
+            var frame=client.Encode(22,sell.ToArray());await client.Write(frame);
+            var receipt=(await client.ReadUntil(1,22)).Body;var after=Load();
+            if(!allowed)
+            {
+                if(!receipt.AsSpan().StartsWith(new byte[]{0,19}) || before.Money!=after.Money ||
+                    !before.Items.SequenceEqual(after.Items) || !before.RedeemItems.SequenceEqual(after.RedeemItems))
+                    throw new InvalidDataException("sale outside Delilah's room");
+                return;
+            }
+            if(receipt[0]!=1 || price<=0 || BitConverter.ToInt32(receipt,1)!=before.Money+price || after.Money!=before.Money+price ||
+                after.Items.Single(i=>i.ItemId==goods).Count!=before.Items.Single(i=>i.ItemId==goods).Count-1 ||
+                after.RedeemItems.Length!=before.RedeemItems.Length+1 || after.RedeemItems[^1].Item.ItemId!=goods)
+                throw new InvalidDataException($"Delilah room sale did not commit, reply {Convert.ToHexString(receipt)}");
+            await client.Write(frame);
+            if(!(await client.ReadUntil(1,22)).Body.AsSpan().StartsWith(new byte[]{0,17}) || Load().Money!=after.Money)
+                throw new InvalidDataException("replayed room sale");
+        }
+        var (info,room)=await Enter();await Loaded();await Sell(false);
+        using var use=new PacketWriter();use.U16((ushort)stocked.Items.Single(i=>i.ItemId==doll).Slot);use.Byte(0);use.I32(1);use.I32(doll);use.I32(0);
+        var useFrame=client.Encode(44,use.ToArray());
+        seed.CommandText="CREATE TRIGGER reject_delilah BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'doll fixture'); END";
+        seed.ExecuteNonQuery();
+        try
+        {
+            await client.Write(useFrame);
+            if(!(await client.ReadUntil(1,44)).Body.AsSpan().StartsWith(new byte[]{0,1}) || Load().Items.Single(i=>i.ItemId==doll).Count!=1)
+                throw new InvalidDataException("rolled back Delilah use");
+            await Sell(false);
+        }
+        finally {seed.CommandText="DROP TRIGGER reject_delilah";seed.ExecuteNonQuery();}
+        await client.Write(useFrame);
+        if((await client.ReadUntil(1,44)).Body[0]!=1 || Load().Items.Any(i=>i.ItemId==doll)) throw new InvalidDataException("consume Delilah doll");
+        await Sell(true);await Clear(room);
+        var maze=settings.Dungeons.Get(1).Mazes.Single(m=>m.Index==info[3]);
+        var next=NativeRecruitmentSelfTest.RouteToBoss(maze,(info[4],info[5]))[(room[0],room[1])];
+        var adjacent=await Move(client,next.X,next.Y);await Loaded();await Sell(false);await Clear(adjacent);
+        await Move(client,room[0],room[1]);await Loaded();await Sell(true);
+        await client.Send(42,[]);await client.ReadUntil(0,24);
+        await Enter();await Loaded();await Sell(false);
+        if(Load().RedeemItems.Count(r=>r.Item.ItemId==goods)!=2) throw new InvalidDataException("room buyback persistence");
+        Console.WriteLine($"PASS Delilah doll: CMD44 rollback and retry, two CMD22 sales at {price} gold, replay, adjacent room, revisit and fresh run; PVF {archive.ContentHash}");
+    }
+    private static async Task<byte[]> Move(NativeNetworkRecoverySelfTest.Client client,int x,int y)
+    {
+        int start=client.Seen.Count;
+        await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(x,y));
+        await client.Send(439,[]);await client.ReadUntil(1,439);
+        var packets=client.Seen.Skip(start);
+        if(packets.SingleOrDefault(p=>p.Class==0 && p.Id==29) is { } room) return room.Body;
+        var reply=packets.Single(p=>p.Class==1 && p.Id==45);
+        throw new InvalidDataException($"Move to ({x},{y}) failed: {Convert.ToHexString(reply.Body)}");
     }
 }

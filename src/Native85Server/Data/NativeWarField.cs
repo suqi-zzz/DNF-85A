@@ -107,11 +107,11 @@ internal sealed class NativeWarField
 
 internal sealed partial class LocalStore
 {
-    internal (LoadedCharacter Owner,byte[]? Result)[] CreditWarExperience(NativePvfResources resources,ChannelDefinition channel,
+    internal (LoadedCharacter Owner,byte[]? Result,bool InventoryChanged)[] CreditWarExperience(NativePvfResources resources,ChannelDefinition channel,
         NativeDungeonDefinition dungeon,(LocalCharacter Role,int Basis,int Points)[] rows,bool settlement)
     {
         using var db=Open();using var tx=db.BeginTransaction(deferred:false);
-        var results=new List<(LoadedCharacter,byte[]?)>();
+        var results=new List<(LoadedCharacter,byte[]?,bool)>();
         var mail=new List<LocalCharacter>();
         foreach(var row in rows)
         {
@@ -126,7 +126,8 @@ internal sealed partial class LocalStore
                 channelBonus=(int)(row.Basis*channel.ClearExperienceRate(dungeon.Id));
                 if(ClearRewardEvents.BurningFatigue) burning=checked((int)((long)row.Basis*resources.Fatigue.BurningBonus(before.State.UsedFatigue)/100));
             }
-            var after=NativeExperience.Add(before,checked(row.Basis+avatar+creature+channelBonus+burning),template,resources.Archive);
+            int guildExperience = checked((int)((long)row.Basis * NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(before.Character) / 100));
+            var after=NativeExperience.Add(before,checked(row.Basis+avatar+creature+channelBonus+burning+guildExperience),template,resources.Archive);
             SaveDungeonCharacter(db,tx,after);
             if(PostLevelQuestMail(db,tx,before.Character.Level,after,resources.Archive,_clock.GetUtcNow())) mail.Add(role);
             byte[]? result=null;
@@ -136,7 +137,7 @@ internal sealed partial class LocalStore
                 w.Byte(unchecked((byte)(after.State.Sfp-before.State.Sfp)));w.I32(row.Points);w.I32(checked(row.Basis+burning));
                 w.I32(avatar);w.I32(0);w.I32(channelBonus);w.I32(0);w.I32(creature); result=w.ToArray();
             }
-            results.Add((after,result));
+            results.Add((after,result,after.State.Items!=before.State.Items));
         }
         tx.Commit(); foreach(var role in mail) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
         return results.ToArray();

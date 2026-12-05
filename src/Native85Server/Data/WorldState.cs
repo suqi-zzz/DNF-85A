@@ -26,7 +26,9 @@ internal sealed record WorldQuest(int Slot, int QuestId, int Trigger)
 }
 internal sealed record WorldDungeonBestTime(int DungeonId, byte Difficulty, int Milliseconds);
 internal sealed record WorldRedeemItem(Guid SaleId, int Price, WorldItem Item);
-internal sealed record WorldCoolTimeItem(int ItemId, long ExpireUtcSecond);
+internal record WorldCoolTimeItem(int ItemId, long ExpireUtcSecond);
+internal sealed record WorldEffectItem(int ItemId, long ExpireUtcSecond, bool NotifyOnExpiry)
+    : WorldCoolTimeItem(ItemId, ExpireUtcSecond);
 internal sealed record WorldItem(string Location, int Slot, int ItemId, int Count, int Durability,
     bool Stackable = false, int StackLimit = 1)
 {
@@ -49,13 +51,14 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
     internal bool Identified => (AmplifyType & 0x80) == 0;
     internal bool HasGroundEquipmentLayout(NativeItemDefinition definition)
     {
-        // Assigned type-1 equipment is created with add_info 1. Random
-        // monster equipment stores the rolled grade's item id instead.
+        if (definition.IsCreatureArtifact)
+            return RandomOptions == null && Attributes == 0 && AmplifyType == 0 && AmplifyValue == 0
+                && SealState == (definition.AttachType == "[sealing]" ? 1 : 0);
         bool sealedPrototype = definition.AttachType == "[sealing]";
         if (SealState != (sealedPrototype ? 1 : 0) || RandomOptions!=null) return false;
-        return AdditionalInfo == 1
-            ? sealedPrototype || definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]"
-            : (sealedPrototype || definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]") && NativeItemFarmingRules.IsEquipmentGradeId(AdditionalInfo);
+        // Assigned equipment keeps the prototype's rand() value. Farming rolls can also carry an upgrade and a grade item ID.
+        return (sealedPrototype || definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]")
+            && (Attributes==0 && AdditionalInfo>=0 || AdditionalInfo==1 || NativeItemFarmingRules.IsEquipmentGradeId(AdditionalInfo));
     }
     internal byte DisplayAmplifyType => Identified ? AmplifyType : (byte)0x80;
     internal ushort DisplayAmplifyValue => AmplifyType != 0 && Identified ? AmplifyValue : (ushort)0;
@@ -107,6 +110,7 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
         Items = Items.Where(i => !(i.ItemId is >= 6500 and <= 6999 &&
             (i.Location == "equipment" || i.Location == "main" && i.Slot >= 3))).ToArray()
     };
+    internal bool HasEquippedAvatar => Items.Any(item => item.Location == "equipment" && item.Slot is >= 0 and <= 10 && item.ItemId > 0);
     internal WorldItem? EquippedCreature => Items.FirstOrDefault(item => item.Location == "equipment"
         && item.Slot == 23 && item.Creature is { Egg: false });
     public long PlayerTradeDay { get; init; }
@@ -138,9 +142,23 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public WorldPvpMissions? PvpMissions { get; init; }
     // Coins includes the balance in older saves, where the source was not recorded.
-    // Only newly credited paid coins are attributed to this subtotal.
+    // Newly credited paid and event coins retain their source. Older unattributed balances stay ordinary.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public int PaidCoins { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int EventCoins {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? DailyCoinResetUtc {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DailyCoinClosed {get;init;}
+    internal int OrdinaryCoins=>Coins-PaidCoins-EventCoins;
+    internal WorldState SpendCoins(int count)
+    {
+        int remaining=Coins-count;
+        int paid=Math.Min(PaidCoins,remaining);
+        return this with {Coins=remaining,PaidCoins=paid,EventCoins=Math.Min(EventCoins,remaining-paid)};
+    }
+    internal WorldState CreditEventCoins(int count)=>this with {Coins=checked(Coins+count),EventCoins=checked(EventCoins+count)};
     public WorldRedeemItem[] RedeemItems { get; init; } = [];
     internal WorldState CreditPaidCoins(int quantity) => this with
         { Coins = checked(Coins + quantity), PaidCoins = checked(PaidCoins + quantity) };
@@ -173,6 +191,11 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public Dictionary<byte,ComboChain[]> ComboTrees { get; init; } = [];
     public sbyte SkillTreeIndex { get; init; } = -1;
     public WorldSkillTree? InactiveSkillTree { get; init; }
+    // Premium Lethe keeps an independent original tree for each native skill tree.
+    public byte OneDayLetheState { get; init; } = byte.MaxValue;
+    public byte OneDayLetheSecondState { get; init; } = byte.MaxValue;
+    public WorldSkillTree? OneDayLetheBackup { get; init; }
+    public WorldSkillTree? OneDayLetheSecondBackup { get; init; }
     internal FairSkillData? DungeonSkillData { get; init; }
     internal WorldSkillTree ActiveSkillTree() => new(Skills, Sp, Sfp);
     internal WorldState GainSkillPoints(long sp, int sfp)
@@ -184,7 +207,11 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
         return this with
         {
             Sp = Add(Sp, sp), Sfp = Add(Sfp, sfp),
-            InactiveSkillTree = other with { Sp = Add(other.Sp, sp), Sfp = Add(other.Sfp, sfp) }
+            InactiveSkillTree = other with { Sp = Add(other.Sp, sp), Sfp = Add(other.Sfp, sfp) },
+            OneDayLetheBackup = OneDayLetheBackup is { } first
+                ? first with { Sp = Add(first.Sp, sp), Sfp = Add(first.Sfp, sfp) } : null,
+            OneDayLetheSecondBackup = OneDayLetheSecondBackup is { } second
+                ? second with { Sp = Add(second.Sp, sp), Sfp = Add(second.Sfp, sfp) } : null
         };
     }
     internal WorldSkillTree GetSkillTree(int index) => (SkillTreeIndex == 1) == (index == 1)
@@ -192,8 +219,11 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     internal bool MatchesSkillTree(byte requested) => (SkillTreeIndex == 1) == (requested == 1);
     public Dictionary<ushort, byte[]> SkillCommands { get; init; } = [];
     public WorldDungeonBestTime[] DungeonBestTimes { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NativeDragonRecord? DragonTimeAttack { get; init; }
     public Dictionary<int, byte>? DungeonPermissions { get; init; }
     public WorldCoolTimeItem[] CoolTimeItems { get; init; } = [];
+    public WorldEffectItem[] EffectItems { get; init; } = [];
     // Native UserQuest persists ten 32-bit quest_notify entries (40 bytes);
     // CMD504 exposes at most the first five and zero-fills the rest, while
     // CMD4 sends the first five back.
@@ -234,7 +264,9 @@ internal sealed partial class LocalStore
         command.Transaction = transaction;
         command.CommandText = """
             SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,c.start_town,c.initial_stats,c.created_utc,
-                   COALESCE(v.grow_avatar_visible,0),MAX(0,COALESCE(b.black_point-b.offset_point,0)),COALESCE(b.problem_child_time,0),r.result
+                   COALESCE(v.grow_avatar_visible,0),MAX(0,COALESCE(b.black_point-b.offset_point,0)),COALESCE(b.problem_child_time,0),r.result,
+                   COALESCE((SELECT s.level FROM native_guild_roles m JOIN native_guild_skill s ON s.guild_id=m.guild_id
+                       WHERE m.character_id=c.id AND m.grade<>0 AND s.skill_id=201),0)
             FROM characters c LEFT JOIN character_view_options v ON v.character_id=c.id
             LEFT JOIN charac_black_info b ON b.charac_no=c.id
             LEFT JOIN character_pvp_result r ON r.character_id=c.id
@@ -247,7 +279,7 @@ internal sealed partial class LocalStore
             if (!row.Read()) throw new InvalidDataException("选角不存在或不属于当前账号。");
             character = new LocalCharacter(row.GetInt32(0),row.GetInt32(1),row.GetInt32(2),(byte[])row[3],row.GetByte(4),row.GetByte(5),row.GetByte(6))
                 { RosterGrowAvatarVisible = row.GetBoolean(10), BlacklistPoints = checked((int)row.GetInt64(11)),
-                    BlacklistSince = checked((uint)row.GetInt64(12)),
+                    BlacklistSince = checked((uint)row.GetInt64(12)), GuildExperienceSkillLevel = row.GetInt32(14),
                     PvpRecord = row.IsDBNull(13) ? default : NativePvpRecord.FromStorage((byte[])row[13]) };
             town = row.GetInt32(7);
             if (row.GetValue(8) is not string initialDocument)
@@ -264,6 +296,7 @@ internal sealed partial class LocalStore
             created = row.GetInt64(9);
         }
         if (character.Job != template.Job) throw new InvalidDataException("选角职业模板归属不符。");
+        character = ApplyContractLevels(db,transaction,character,archive);
         command.CommandText = "SELECT format,document FROM character_world_state WHERE character_id=$id";
         WorldState state;
         using (var row = command.ExecuteReader())
@@ -399,6 +432,10 @@ internal sealed partial class LocalStore
     private static void ValidateWorldState(LocalCharacter character, WorldState state) =>
         ValidateWorldState(state, character.AccountId);
 
+    private static bool ValidContinuousItems(WorldCoolTimeItem[]? items) =>
+        items is { Length: <= 50 } && items.All(item => item is { ItemId: >= 0 and <= 0x7ffffffe,
+            ExpireUtcSecond: >= 0 and <= 0x77359400 }) && items.Select(item => item.ItemId).Distinct().Count() == items.Length;
+
     private static void ValidateWorldState(WorldState state, int accountId)
     {
         if (state.Stats is not { Length: 82 } || state.ClearedQuests is not { Length: 30000 }
@@ -411,7 +448,7 @@ internal sealed partial class LocalStore
                 || r.Item.ItemId <= 0 || r.Item.Count <= 0 || r.Item.Count > r.Item.StackLimit || !r.Item.Stackable && r.Item.Count != 1
                 || r.Item.Durability is < 0 or > ushort.MaxValue)
             || state.RedeemItems.Select(r => r.SaleId).Distinct().Count() != state.RedeemItems.Length
-            || state.PaidCoins < 0 || state.PaidCoins > state.Coins
+            || state.PaidCoins < 0 || state.PaidCoins > state.Coins || state.EventCoins<0 || state.EventCoins>state.Coins-state.PaidCoins
             || state.LuckPoint is < 0 or > 100000
             || state.Sp < 0 || state.Sfp < 0
             || state.QuestPoints < 0 || state.QuestPieces < 0 || state.ExpandedEquipmentSlots > 3
@@ -420,11 +457,15 @@ internal sealed partial class LocalStore
             || state.SkillTreeIndex is < -1 or > 1
             || state.InactiveSkillTree is { } other && (other.Sp < 0 || other.Sfp < 0
                 || !ValidSkills(other.Skills,state.DungeonSkillData!=null))
+            || state.OneDayLetheState is not (byte.MaxValue or 1 or 2)
+            || state.OneDayLetheSecondState is not (byte.MaxValue or 1 or 2)
+            || state.OneDayLetheBackup is { } letheFirst &&
+                (letheFirst.Sp < 0 || letheFirst.Sfp < 0 || !ValidSkills(letheFirst.Skills,state.DungeonSkillData!=null))
+            || state.OneDayLetheSecondBackup is { } letheSecond &&
+                (letheSecond.Sp < 0 || letheSecond.Sfp < 0 || !ValidSkills(letheSecond.Skills,state.DungeonSkillData!=null))
             || state.SkillCommands == null || state.SkillCommands.Any(entry => entry.Key == 0
                 || entry.Value is not { Length: >= 1 and <= 5 } || entry.Value.Any(key => key > 7))
-            || state.CoolTimeItems is not { Length: <= 50 } || state.CoolTimeItems.Any(item => item == null || item.ItemId is < 0 or > 0x7ffffffe
-                || item.ExpireUtcSecond < 0 || item.ExpireUtcSecond > 0x77359400)
-            || state.CoolTimeItems.Select(item => item.ItemId).Distinct().Count() != state.CoolTimeItems.Length
+            || !ValidContinuousItems(state.CoolTimeItems) || !ValidContinuousItems(state.EffectItems)
             || state.DungeonBestTimes == null || state.DungeonBestTimes.Any(time => time == null || time.DungeonId is <= 0 or > ushort.MaxValue || time.Difficulty > 4 || time.Milliseconds < 0)
             || state.DungeonBestTimes.Select(time => (time.DungeonId, time.Difficulty)).Distinct().Count() != state.DungeonBestTimes.Length
             || state.DungeonBestTimes.Select(time => time.DungeonId).Distinct().Count() > 1000
@@ -451,7 +492,9 @@ internal sealed partial class LocalStore
                 || x.Creature != null && (!(x.Location == "creature" && x.Slot is >= 0 and < 140
                     || x.Location == "equipment" && x.Slot == 23 && !x.Creature.Egg) || x.Stackable
                     || x.AdditionalInfo <= 0 || x.Creature.Experience < 0 || x.Creature.Stomach > 100)
-                || x.Location == "creature" && (x.Identity != null || x.Creature == null && (!x.Stackable || x.Slot is < 189 or > 237))
+                || x.Location == "creature" && (x.Slot is >= 140 and <= 188
+                    ? x.Stackable || x.Creature != null || x.Avatar != null
+                    : x.Identity != null || x.Creature == null && (!x.Stackable || x.Slot is < 189 or > 237))
                 || x.Location == "cargo" && (x.Slot >= LocalStore.PersonalCargoSlots || x.Slot >= (state.CargoCapacity == 0 ? 8 : state.CargoCapacity))
                 || x.Location == "reserve_equipment" && (x.Stackable || x.Slot is < 11 or > 22)
                 || x.Location == "avatar" && (x.Avatar == null || x.Slot >= 105)

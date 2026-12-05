@@ -69,14 +69,15 @@ internal sealed class NativeDisjointMachineRules
     }
 
     internal List<WorldItem>? Generate(NativePvfResources resources,NativeItemDefinition equipment,
-        WorldItem source,int grade,bool self)
+        WorldItem source,int grade,bool self,float resultPercent)
     {
         if (_base==0 || !_outputs.TryGetValue((grade,equipment.Rarity,source.Identified?0:1),out var rule)) return null;
         var catalog=NativeItemCatalog.For(resources.Archive);
         var rewards=new List<WorldItem>();
         void Add(int id,int quantity)
         {
-            if (id>0 && quantity>0) rewards.Add(new("main",0,id,quantity,0,true,catalog.Get(id).StackLimit));
+            int adjusted = checked(quantity + (int)(quantity * (resultPercent / 100f)));
+            if (id>0 && adjusted>0) rewards.Add(new("main",0,id,adjusted,0,true,catalog.Get(id).StackLimit));
         }
         int sell=NativeTownEconomyRules.For(resources.Archive).ApplySellRate(checked((int)(equipment.SellPrice*1.1)),equipment.RandomOption);
         int basis=checked(1000*sell)/_base;

@@ -62,7 +62,10 @@ internal sealed record NativeBooster(bool Consume, int GrowType, IReadOnlyList<N
 }
 
 internal sealed record BoosterUseResult(byte Error, LoadedCharacter? Owner = null, int[]? Slots = null,
-    byte[]? Reply = null, bool Mail = false, WorldCoolTimeItem? SessionCooldown = null);
+    byte[]? Reply = null, bool Mail = false, WorldCoolTimeItem? SessionCooldown = null)
+{
+    internal IReadOnlyList<NativePremiumTime> ActivatedContracts { get; init; } = [];
+}
 
 internal sealed partial class LocalStore
 {
@@ -106,7 +109,14 @@ internal sealed partial class LocalStore
             {
                 if (reward.ItemId == 1) continue;
                 var candidate = items.Get(reward.ItemId);
+                if (cera.Contracts.TryGetValue(candidate.Id, out var contract))
+                {
+                    if (!contract.SupportsCheckout) return new(19);
+                    continue;
+                }
                 if (candidate.StackableType is "[booster]" or "[booster selection]") continue;
+                if (!candidate.Stackable && candidate.InventoryCategory == 1 && !cera.PremiumItems.Contains(candidate.Id)
+                    && !NativeCeraSpecialIds.Contains(candidate.Id)) continue;
                 if (!CanDeliverCeraItem(candidate) || cera.PremiumItems.Contains(candidate.Id) ||
                     candidate.Id is 193 or 29147 or 29392 or 29741 or 30038 or 30305) return new(19);
             }
@@ -124,10 +134,18 @@ internal sealed partial class LocalStore
             }
             var changes = new Dictionary<int,ItemGrant>();
             var output = new List<NativeCeraOutput>();
+            var contracts = new List<NativePremiumTime>();
             bool mail = false;
             foreach (var reward in picked?.Select(p=>new NativeCeraOutput(p.Item,p.Count)) ?? booster.Draw())
             {
                 var choice=picked?.First(p=>p.Item==reward.ItemId);
+                if (cera.Contracts.TryGetValue(reward.ItemId,out var contract))
+                {
+                    if (!contract.SupportsCheckout) return new(19);
+                    ActivatePackageContract(db,tx,role.AccountId,cera,reward.ItemId,reward.Count,now,contracts);
+                    output.Add(reward);
+                    continue;
+                }
                 if(choice!=null && reward.ItemId!=1 && items.Get(reward.ItemId) is {Avatar:{ } suit} outfit)
                 {
                     var option=choice.Period<suit.Options.Count ? suit.Options[choice.Period] :
@@ -147,6 +165,32 @@ internal sealed partial class LocalStore
                     }
                     continue;
                 }
+                if (reward.ItemId != 1 && items.Get(reward.ItemId) is { Stackable: false, InventoryCategory: 1 } gear &&
+                    !cera.PremiumItems.Contains(gear.Id) && !NativeCeraSpecialIds.Contains(gear.Id))
+                {
+                    for (int copy = 0; copy < reward.Count; copy++)
+                    {
+                        var instance = gear.RandomOption
+                            ? NativeItemFactory.Standalone.CreateRandomOptionEquipment(gear, 0,
+                                definition.UnsealsRewardOptions ? resources.OptionGive.Generate(gear) : null)
+                            : NativeItemFactory.Standalone.CreateDefault(gear, 1, 0);
+                        if (gear.Id is 29147 or 29392 or 29741 or 30038 or 30305)
+                            instance = instance with { Attributes = 12 };
+                        if (TryInsertPreparedItems(state, [instance], items, out var inserted))
+                        {
+                            state = inserted.State;
+                            foreach (var changed in inserted.Changed) changes[changed.Slot] = changed;
+                        }
+                        else
+                        {
+                            InsertMail(db, tx, role.Id, role.Id, role.Name, CashShopMailText(archive), 0,
+                                instance with { Location = "mail" }, now, 0);
+                            mail = true;
+                        }
+                        output.Add(new(gear.Id, instance.WireAddInfo));
+                    }
+                    continue;
+                }
                 state = DeliverCeraBonus(db,tx,role,state,changes,archive,cera,reward,now,out bool mailed);
                 mail |= mailed;
                 if (reward.ItemId != 1 && !items.Get(reward.ItemId).Stackable)
@@ -155,15 +199,21 @@ internal sealed partial class LocalStore
             }
             using var response = new PacketWriter();
             response.Byte(1); response.U16(slot);
-            response.I32(state.Items.SingleOrDefault(i => i.Location == "main" && i.Slot == slot)?.WireAddInfo ?? 0);
+            response.I32(booster.Consume ? source.Count - 1 : source.Count);
             response.U16(checked((ushort)output.Count));
             foreach (var reward in output) { response.I32(reward.ItemId); response.I32(reward.Count); }
             var changedSlots = changes.Keys.Append((int)slot);
             if (output.Any(i => i.ItemId == 1)) changedSlots = changedSlots.Append(1);
+            if (contracts.Count > 0)
+            {
+                loaded = ReconcileContractSkills(db,tx,loaded with { State = state },archive);
+                state = loaded.State;
+            }
             ValidateWorldState(role, state);
             SaveWorldAndItems(db, tx, role.Id, state);
             tx.Commit();
-            return new(0, loaded with { State = state }, changedSlots.Distinct().ToArray(), response.ToArray(), mail, overflow);
+            return new(0, loaded with { State = state }, changedSlots.Distinct().ToArray(), response.ToArray(), mail, overflow)
+                { ActivatedContracts = contracts };
         }
     }
 }

@@ -3,12 +3,13 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Native85Server.Data;
 using Native85Server.Protocol;
+using Native85Server.Runtime;
 
 namespace Native85Server.Verification;
 
 internal static class NativeEquipmentUpgradeSelfTest
 {
-    internal static void Run(NativePvfArchive archive, string directory,
+    internal static async Task Run(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates)
     {
         Directory.CreateDirectory(directory);
@@ -29,9 +30,17 @@ internal static class NativeEquipmentUpgradeSelfTest
         byte[] changedUpgrade = NativePvfFixture.ChangeToken(archive, "etc/upgrade.etc",
             upgradeTokens[costAt + equipmentGrade], checked((uint)(upgradeTokens[costAt + equipmentGrade].Integer + 12_345)));
         var ampTicket = catalog.Get(8233);
+        string alchemist = "character/"+NativeCharacterInitialData.Index(archive,"character/expertjob.lst")[2];
+        var potionTokens=archive.Tokens(alchemist);
+        int firstPotion=NativePvfSections.FindUnique(potionTokens,alchemist,"[potion info]")+1;
+        int rateAt=Enumerable.Range(firstPotion,potionTokens.Count-firstPotion).TakeWhile(i=>potionTokens[i].Type!=5)
+            .Single(i=>(i-firstPotion)%2==0 && potionTokens[i].Integer==2600025)+1;
+        int baseFailure=rules.Steps[7].FailureProbability, originalReduction=potionTokens[rateAt].Integer*10;
+        Check(baseFailure%10==0 && baseFailure>originalReduction && originalReduction>0,"PVF potion and +7 failure scales");
         NativePvfFixture.Write(archive, changedPath, new Dictionary<string, byte[]>
         {
             ["etc/upgrade.etc"] = changedUpgrade,
+            [alchemist] = NativePvfFixture.ChangeToken(archive,alchemist,potionTokens[rateAt],checked((uint)(baseFailure/10))),
             [ampTicket.Resource] = NativePvfFixture.ChangeAfter(archive, ampTicket.Resource,
                 "[equipment amplify reinforcement ticket]", 2, 60),
             [equipment.Resource] = NativePvfFixture.AppendCopiedSection(archive, equipment.Resource,
@@ -44,7 +53,8 @@ internal static class NativeEquipmentUpgradeSelfTest
             "the changed PVF publishes the new price and Kiri ticket eligibility");
 
         string path = Path.Combine(directory, "native85.db");
-        var store = new LocalStore(path);
+        var clock = new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var store = new LocalStore(path,clock);
         var account = store.Login("upgrade-owner", 20, 1);
         Check(store.Create(account, "UpgradeOwner"u8.ToArray(), templates[0]) == 0, "create isolated upgrade owner");
         var role = store.Characters(account.Id).Single();
@@ -230,6 +240,80 @@ internal static class NativeEquipmentUpgradeSelfTest
         Check(passedBook is { Error: 0, FixedLevelTicket: true, NewUpgrade: 3, Penalty: 0, RemainingMaterial: 0 } &&
             passedBook.Loaded.State.Items.Single(i => i.Identity == ampTarget.Identity).AmplifyValue == 5,
             "successful fixed ticket sets its absolute level and retains the intrinsic attribute");
+
+        SetTarget(path,role.Id,state,targetSlot,materialSlot,7,1000);
+        var stock=store.PickupMonsterStackable(account.Id,role.Id,templates[0],archive,
+            NativeItemFactory.Standalone.CreateDefault(catalog.Get(2600025),1,0));
+        Check(stock.Error==0,"grant reinforcement potion");
+        string livePath=Path.Combine(directory,"town.pvf");
+        File.Copy(archive.Path,livePath);
+        using var startup=new NativePvfArchive(livePath);
+        using var log=new StringWriter();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host=new ServerHost(startup,directory,log,clock);
+        startup.Dispose();
+        var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
+        await using(var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+        {
+            await client.Login(account.Login);await client.Select();
+            using var use=new PacketWriter();
+            use.U16(checked((ushort)stock.DestinationSlot));use.Byte(0);use.I32(1);use.I32(2600025);use.I32(0);
+            await client.Send(44,use.ToArray());
+            var reply=(await client.ReadUntil(1,44)).Body;
+            Check(reply[0]==1,$"town reinforcement potion CMD44: {Convert.ToHexString(reply)}");
+        }
+        await using var reconnect=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await reconnect.Login(account.Login);await reconnect.Select();
+        int duration=NativeStackableUseCatalog.For(archive).Get(2600025).EffectDurationMilliseconds!.Value/1000;
+        var notice=new PacketReader(reconnect.Seen.Single(p=>p.Class==0 && p.Id==174).Body);
+        var active=store.LoadCharacter(account.Id,role.Id,templates[0],archive).State;
+        Check(notice.Byte()==1 && notice.I32()==2600025 && notice.I32()==duration && active.Items.All(i=>i.ItemId!=2600025),
+            "consumed potion retains its PVF duration across selection");
+        uint boundary=(uint)(baseFailure-originalReduction);
+        var miss=store.UpgradeEquipment(account.Id,role.Id,templates[0],archive,request,_=>boundary-1);
+        Check(miss.Error==0 && miss.NewUpgrade==4,"original potion misses below adjusted threshold");
+        SetState(path,role.Id,active);
+        var hit=store.UpgradeEquipment(account.Id,role.Id,templates[0],archive,request,_=>boundary);
+        Check(hit.Error==0 && hit.NewUpgrade==8,"original potion succeeds at adjusted threshold");
+        SetState(path,role.Id,active);
+        var certain=store.UpgradeEquipment(account.Id,role.Id,templates[0],changedArchive,request,
+            _=>throw new InvalidDataException("zero failure threshold consumed a random draw"));
+        Check(certain is {Error:0,NewUpgrade:8},"revised potion eliminates +7 failure");
+        SetState(path,role.Id,active);
+        string next=Path.Combine(directory,"next.pvf");
+        File.Copy(changedPath,next);File.Move(next,livePath,true);
+        using var upgrade=new PacketWriter();
+        upgrade.Byte(0);upgrade.U16((ushort)targetSlot);upgrade.U32((uint)target.ItemId);
+        upgrade.U16((ushort)materialSlot);upgrade.U16(ushort.MaxValue);upgrade.U32(0);
+        await reconnect.Send(80,upgrade.ToArray());
+        var result=new PacketReader((await reconnect.ReadUntil(1,80)).Body);
+        var saved=store.LoadCharacter(account.Id,role.Id,templates[0],changedArchive).State;
+        int cubes=saved.Items.Single(i=>i.Location=="main" && i.Slot==materialSlot).Count;
+        Check(result.Byte()==1 && result.Byte()==0 && result.U16()==materialSlot && result.I32()==cubes
+            && result.U16()==ushort.MaxValue && result.Byte()==0 && result.Byte()==7 && result.Byte()==0
+            && result.Byte()==8 && result.U16()==targetSlot && saved.Items.Single(i=>i.Location=="main" && i.Slot==targetSlot).Attributes==8
+            && saved.Money==active.Money-NativeEquipmentUpgradeRules.For(changedArchive).Cost(equipment,role.Level,7)
+            && cubes==1000-rules.Steps[7].MaterialCount,
+            "CMD80 after PVF publication commits +8, gold and cubes");
+        await reconnect.DisposeAsync();
+        SetState(path,role.Id,fixedState.State with {EffectItems=active.EffectItems});
+        var fixedMiss=store.UpgradeEquipment(account.Id,role.Id,templates[0],changedArchive,bookRequest,
+            limit=>limit==99 ? 60u : throw new InvalidDataException("potion changed fixed ticket random scale"));
+        Check(fixedMiss is {Error:0,FixedLevelTicket:true,NewUpgrade:12,Penalty:1},"potion preserves fixed ticket miss");
+        SetState(path,role.Id,ampState with {EffectItems=active.EffectItems});
+        uint ampBoundary=checked((uint)(NativeEquipmentUpgradeRules.For(archive,true).Steps[12].FailureProbability-originalReduction));
+        var ampHit=store.UpgradeEquipment(account.Id,role.Id,templates[0],archive,ampRequest,_=>ampBoundary);
+        Check(ampHit is {Error:0,NewUpgrade:13,Destroyed:false},"normal amplification uses the potion");
+        SetState(path,role.Id,active);
+        clock.Advance(duration*1000L);
+        var expired=store.UpgradeEquipment(account.Id,role.Id,templates[0],changedArchive,request,_=>boundary);
+        Check(expired is {Error:0,NewUpgrade:4},"at expiry the original draw fails again");
+        await using var afterExpiry=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await afterExpiry.Login(account.Login);await afterExpiry.Select();
+        Check(afterExpiry.Seen.Single(p=>p.Class==0 && p.Id==174).Body[0]==0 &&
+            store.LoadCharacter(account.Id,role.Id,templates[0],changedArchive).State.EffectItems.Length==0,
+            "expired reinforcement effect removed on selection");
+        Console.WriteLine($"PASS reinforcement potion: {duration}s, +7 failure threshold {baseFailure}->{boundary}->0, CMD80 hot reload, amplification, fixed ticket and expiry; PVF {changedArchive.ContentHash}");
 
         static NativeItemDefinition? TryGet(NativeItemCatalog catalog, int id)
         {

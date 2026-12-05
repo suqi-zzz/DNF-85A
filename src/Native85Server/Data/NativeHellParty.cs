@@ -72,11 +72,18 @@ internal sealed class NativeHellParty
         return highest-dungeon.BasisLevel<=5 && highest-lowest<=8 && (int)gauge>=NativeLibcRandom.Shared.GetRandInt(100);
     }
 
-    internal byte ActiveDifficulty(bool random=false)
+    internal byte ActiveDifficulty(bool random=false, (int A, int B)? quickWeights=null)
     {
         int draw=NativeLibcRandom.Shared.GetRandInt(100);
         int total=0;
-        for(int i=0;i<_levels.Count;i++) if((total+=random ? _levels[i].RandomWeight : _levels[i].ActiveWeight)>=draw) return (byte)(i+1);
+        for (int i = 0; i < _levels.Count; i++)
+        {
+            int weight = random ? _levels[i].RandomWeight : _levels[i].ActiveWeight;
+            if (random && quickWeights is { } weights && i < 2)
+                weight = i == 0 ? weights.A : weights.B;
+            total += unchecked((sbyte)weight);
+            if (total >= draw) return (byte)(i + 1);
+        }
         throw new InvalidDataException("当前深渊难度表未覆盖本次抽取。");
     }
     internal byte Event(byte difficulty)=>_levels[difficulty-1].Event;
@@ -103,7 +110,7 @@ internal sealed class NativeHellParty
             var chosen=candidates.First(c=>(sum+=c.Weight)>=draw);
             foreach(var monster in _groups[chosen.Id].Monsters)
                 result.Add(new(monster.Id,checked((byte)level),monster.Kind,100,firstOrder+result.Count,_levels[difficulty-1].Specific,1)
-                    {HellGroupOrder=(ushort)order,HellDifficulty=difficulty});
+                    {HellGroupOrder=(ushort)order,HellGroupIndex=checked((ushort)chosen.Id),HellDifficulty=difficulty});
         }
         return result;
     }

@@ -53,11 +53,10 @@ internal static class NativeDungeonEconomySelfTest
         var gold = economy.GenerateClearGold(rewards, new(1, 1, 0, 4, 10, 2, 1), random);
         Check(gold.SequenceEqual(new[] { 26 }) && random.NextInt31() == 846930886,
             "source gold calculation preserves integer stages, both multiplier applications and one native libc variance draw");
-        bool fourSeatGoldRejected = false;
-        try { _ = economy.GenerateClearGold(rewards, new(1, 4, 0, 4, 10, 2, 1), new(1)); }
-        catch (InvalidDataException) { fourSeatGoldRejected = true; }
-        Check(fourSeatGoldRejected,
-            "the native four-seat clear-gold path indexes past its four-entry party-rate array, so the simulator rejects rather than inventing a count-4 rate");
+        var fourSeatRandom = new NativeLibcRandom(1);
+        var fourSeatGold = economy.GenerateClearGold(rewards, new(1, 4, 0, 4, 10, 2, 1), fourSeatRandom);
+        Check(fourSeatGold.SequenceEqual(new[] { 0, 0, 0, 0 }) && fourSeatRandom.NextInt31() == 1957747793,
+            "the current 85A archive produces four zero-gold entries and consumes four per-member draws");
         var reversed = new NativeLibcRandom(1);
         Check(reversed.Range(15, -15) == -5, "native GetRandomRange keeps its inclusive range under reversed endpoint arguments");
         var bounded = new NativeLibcRandom(1);

@@ -66,11 +66,18 @@ internal sealed partial class LocalStore
         if (parts==null) return new(17);
         var catalog=NativeCeraCatalog.For(archive);
         var changed=new Dictionary<int,ItemGrant>();
+        var contracts = new List<NativePremiumTime>();
         long now=_clock.GetUtcNow().ToUnixTimeSeconds();
         bool mail=false,coins=false;
         foreach(var part in parts)
         {
             if(part.Item!=1 && !items.Contains(part.Item)) return new(17);
+            if (catalog.Contracts.TryGetValue(part.Item, out var contract))
+            {
+                if (part.Ability != 0 || !contract.SupportsCheckout) return new(17);
+                ActivatePackageContract(db,tx,role.AccountId,catalog,part.Item,part.Count,now,contracts);
+                continue;
+            }
             if(part.Item!=1 && items.Get(part.Item) is {Avatar: { } suit} outfit)
             {
                 if(part.Ability!=0 && !suit.AbilityKeys.Contains(part.Ability)) return new(17);
@@ -101,11 +108,17 @@ internal sealed partial class LocalStore
         if(remaining[index].Count==1) remaining.RemoveAt(index);
         else remaining[index]=remaining[index] with {Count=remaining[index].Count-1};
         state=state with {Items=remaining.ToArray()};
+        if (contracts.Count > 0)
+        {
+            character = ReconcileContractSkills(db,tx,character with { State = state },archive);
+            state = character.State;
+        }
         ValidateWorldState(role,state); SaveWorldAndItems(db,tx,role.Id,state);
         var slots=changed.Keys.Append((int)slot);
         if(coins) slots=slots.Append(1);
         using var w=new PacketWriter();w.Byte(1);w.U16(slot);
         tx.Commit();
-        return new(0,character with {State=state},slots.Distinct().ToArray(),w.ToArray(),mail);
+        return new(0,character with {State=state},slots.Distinct().ToArray(),w.ToArray(),mail)
+            { ActivatedContracts = contracts };
     }
 }

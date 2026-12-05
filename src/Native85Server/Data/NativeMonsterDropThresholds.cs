@@ -2,7 +2,7 @@ namespace Native85Server.Data;
 
 internal sealed record NativeMonsterDropContext(int CharacterLevel, int MonsterRole,
     int DungeonStandardLevel, int Difficulty, int PartyMemberCount, int BourgeoisRate,
-    int StandardDropRate, int TableRatio=1);
+    int StandardDropRate, int TableRatio=1, int PremiumIndependentRate=0);
 
 /// <summary>PVF-driven probability math before native CMTRand, LuckPoint and item creation owners.</summary>
 internal static class NativeMonsterDropThresholds

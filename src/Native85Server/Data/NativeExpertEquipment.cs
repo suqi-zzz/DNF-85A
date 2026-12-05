@@ -2,11 +2,13 @@ using Native85Server.Runtime;
 
 namespace Native85Server.Data;
 
-internal sealed record NativeExpertEquipment(float Material, float Chance, float ExtraExperienceChance, int ExtraExperience)
+internal sealed record NativeExpertEquipment(float Material, float Chance, float ExtraExperienceChance, int ExtraExperience,
+    float ResultChance,float ResultPercent,float DisjointResultPercent)
 {
     internal static NativeExpertEquipment Equipped(LoadedCharacter owner, NativeItemCatalog items, int level)
     {
-        float material = 0, chance = 0, expChance = 0;
+        float material = 0, chance = 0, expChance = 0, resultChance = 0, resultPercent = 0;
+        float disjointResultPercent = 0;
         int exp = 0, job = owner.State.ExpertJobType;
         if (job != 0)
         {
@@ -16,9 +18,11 @@ internal sealed record NativeExpertEquipment(float Material, float Chance, float
                 if (definition.ExpertModifiers is not { } value || !definition.UsableByProfession(job,level)) continue;
                 material += value.Material; chance += value.Chance; expChance += value.ExtraExperienceChance;
                 exp = checked(exp + value.ExtraExperience);
+                resultChance += value.ResultChance; resultPercent += value.ResultPercent;
+                disjointResultPercent += value.DisjointResultPercent;
             }
         }
-        return new(material,chance,expChance,exp);
+        return new(material,chance,expChance,exp,resultChance,resultPercent,disjointResultPercent);
     }
 
     internal (int Id,int Count)[] AdjustMaterials((int Id,int Count)[] costs)

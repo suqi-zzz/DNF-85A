@@ -55,6 +55,10 @@ internal sealed class NativeQuestRewardRules
         return new(weights, experience.ToArray(), gold.ToArray(), NativeGoldLimits.Load(archive), green, grey, balKunPenalty);
     }
     internal (int Experience, int Gold) Calculate(NativeQuestDefinition quest, int level, int helpControlRatio = 0)
+        => Calculate(quest,level,helpControlRatio,0,out _);
+
+    internal (int Experience, int Gold) Calculate(NativeQuestDefinition quest,int level,int helpControlRatio,
+        int premiumRate,out int premiumBonus)
     {
         int difference = level - quest.MinimumLevel;
         int penalty = quest.IgnoreLevelPenalty ? 100 : difference > 11 ? _grey : difference > 6 ? _green : 100;
@@ -64,6 +68,8 @@ internal sealed class NativeQuestRewardRules
             throw new InvalidDataException("任务奖励等级超出原生表范围。");
         int weight = _weights.GetValueOrDefault(quest.Difficulty, 100); // native getRewardWeight fallback
         Int128 exp = quest.Grade == 4 ? 0 : penalty * ((Int128)weight * _experience[expLevel] / 100) / 100;
+        premiumBonus = checked((int)(exp*premiumRate/100));
+        exp += premiumBonus;
         bool hasMoney = quest.RewardItems.Any(item => item.ItemId == 0);
         Int128 gold = hasMoney ? quest.GoldMultiple * ((Int128)penalty * _gold[goldLevel] / 100) / 100 : 0;
         if (exp < 0 || exp > int.MaxValue || gold < 0 || gold > int.MaxValue)

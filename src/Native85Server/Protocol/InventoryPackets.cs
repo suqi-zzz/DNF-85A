@@ -103,6 +103,7 @@ internal static class InventoryPackets
         w.Byte(item.SealState); w.I32(0); w.Byte(0); w.U16(0); w.Byte(0); w.I32(0); w.Byte(0); w.U16(0); w.Byte(0);
         return w.ToArray();
     }
+    internal static byte[] RemovedSlot(byte space,int slot) => UpdatedItem(space,slot,null,-1,0,0);
     private static byte[] UpdatedItem(byte space, int slot, WorldItem? item, int id, int add, int durability)
     {
         using var w = new PacketWriter(); w.Byte(space); w.U16(1); w.U16(checked((ushort)slot));

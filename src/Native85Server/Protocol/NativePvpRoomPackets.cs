@@ -36,10 +36,12 @@ internal static class NativePvpRoomPackets
         r.EndWithCipherTail();
         return (index, password);
     }
-    internal readonly record struct RankedPlayer(byte Seat, ushort Uid, int Score, int Kills, bool Won, NativePvpWalletReceipt Wallet);
+    internal readonly record struct RankedPlayer(byte Seat, ushort Uid, int Score, int Kills, bool Won, NativePvpWalletReceipt Wallet,
+        int DeathmatchKills = 0, int DeathmatchDeaths = 0);
 
     // Normal-mode PvP_Room::pvp_reward, verified against the 85A VM at 0x8456EB0.
-    internal static byte[] End(RankedPlayer recipient, IReadOnlyList<RankedPlayer> ranking, NativePvpGrades grades)
+    internal static byte[] End(RankedPlayer recipient, IReadOnlyList<RankedPlayer> ranking, NativePvpGrades grades,
+        ushort sweepUid = ushort.MaxValue, byte relayKills = byte.MaxValue)
     {
         using var w = new PacketWriter();
         byte winner = ranking.Where(p => p.Won).Select(p => p.Seat).DefaultIfEmpty(byte.MaxValue).Min();
@@ -52,11 +54,10 @@ internal static class NativePvpRoomPackets
             var range = grades.Range(record.Grade);
             w.U16(player.Uid); w.I32(player.Score); w.Byte(record.Grade); w.I32(record.Points);
             w.I32(range.Current); w.I32(range.Next);
-            // DeathMatchBattleMgr counters belong to modes 4/5; ordinary kills select the ace.
-            w.I32(0); w.I32(0);
+            w.I32(player.DeathmatchKills); w.I32(player.DeathmatchDeaths);
         }
-        w.U16(ace.Uid); w.U16(ushort.MaxValue); w.I32(0); w.Byte(winner == byte.MaxValue ? (byte)1 : (byte)0);
-        w.Byte(recipient.Wallet.Within != 0 ? (byte)1 : (byte)0); w.Byte(byte.MaxValue);
+        w.U16(ace.Uid); w.U16(sweepUid); w.I32(0); w.Byte(winner == byte.MaxValue ? (byte)1 : (byte)0);
+        w.Byte(recipient.Wallet.Within != 0 ? (byte)1 : (byte)0); w.Byte(relayKills);
         return w.ToArray();
     }
 

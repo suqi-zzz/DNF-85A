@@ -6,6 +6,20 @@ namespace Native85Server.Verification;
 
 internal static class NativeRecruitmentSelfTest
 {
+    internal static Dictionary<(int X,int Y),(int X,int Y)> RouteToBoss(NativeDungeonMaze maze,(int X,int Y) boss)
+    {
+        var towardBoss = new Dictionary<(int X,int Y),(int X,int Y)> { [boss] = boss };
+        var frontier = new Queue<(int X,int Y)>();
+        frontier.Enqueue(boss);
+        while (frontier.TryDequeue(out var cell))
+            foreach (var (dx,dy,exit,enter) in new[]{(1,0,1,4),(-1,0,4,1),(0,1,8,2),(0,-1,2,8)})
+            {
+                var next = (cell.X + dx, cell.Y + dy);
+                if ((maze.Grids[cell] & exit) != 0 && (maze.Grids.GetValueOrDefault(next) & enter) != 0
+                    && towardBoss.TryAdd(next, cell)) frontier.Enqueue(next);
+            }
+        return towardBoss;
+    }
     internal static async Task Run(NativePvfArchive archive, string directory, bool dungeonTest = false, bool chatTest = false,
         bool quickPartyTest = false, bool seatTest = false, bool playerDropTest = false, bool routingTest = false, bool linkTest = false, bool teleportTest = false,
         bool revivalTest=false)
@@ -13,6 +27,11 @@ internal static class NativeRecruitmentSelfTest
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         var templates = CharacterTemplates.Load(archive);
         var channel = ChannelCatalog.Enabled(archive).Single(ch => ch.ChannelId == 11);
+        const ushort quickDungeon = 36;
+        var quickGate = quickPartyTest
+            ? (from town in NativeTownCatalog.For(archive).Towns.Values from area in town.Areas.Values
+               where NativeWorldMapCatalog.For(archive).AtArea(NativeTownCatalog.For(archive), town.Id, area.Id)?.HasDungeon(quickDungeon) == true
+               select (Town: town.Id, Area: area.Id)).First() : default;
         var leader = store.Login("party-leader", 20, 1);
         var observer = store.Login("party-observer", 20, 0);
         Check(store.Create(leader, "Leader"u8.ToArray(), templates[0]) == 0);
@@ -35,25 +54,30 @@ internal static class NativeRecruitmentSelfTest
                 store.SetTutorialFlag(account.Id, role.Id, 31);
                 var leveled = store.TutorialLevelUp(account.Id, role.Id, templates[role.Job], archive,
                     NativeTutorial.LevelUpMapIdFor(role.Job));
-                var town = NativeTownCatalog.For(archive).Towns[1];
+                var town = NativeTownCatalog.For(archive).Towns[quickPartyTest ? quickGate.Town : 1];
                 var permission = town.JobPermissions.GetValueOrDefault(role.Job) ?? town.Permission;
                 var quests = leveled.State.ClearedQuests.ToArray();
                 foreach (int quest in permission.CompletedQuests) quests[quest] = 1;
+                if (quickPartyTest)
+                    foreach (int quest in NativeWorldMapCatalog.For(archive).AtArea(NativeTownCatalog.For(archive), quickGate.Town, quickGate.Area)!.HellQuests)
+                        quests[quest] = 1;
                 using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
                     { DataSource = Path.Combine(directory, "native85.db") }.ToString());
                 db.Open();
                 using var setup = db.CreateCommand();
                 setup.CommandText = "UPDATE character_world_state SET document=$state WHERE character_id=$id";
+                if (quickPartyTest)
+                    setup.CommandText += "; UPDATE characters SET level=60 WHERE id=$id";
                 if(teleportTest && account.Id==leader.Id)
                 {
                     var aura=new WorldItem("equipment",9,42700,1,0) { AdditionalInfo=110,Avatar=new(0,new byte[30],0,false) };
                     leveled=leveled with {State=leveled.State with {Items=[..leveled.State.Items,aura]}};
                 }
                 setup.Parameters.AddWithValue("$state", System.Text.Json.JsonSerializer.Serialize(
-                    leveled.State with { Village = 1, Area = town.GateArea, ClearedQuests = quests,
+                    leveled.State with { Village = town.Id, Area = quickPartyTest ? quickGate.Area : town.GateArea, ClearedQuests = quests,
                         Coins=revivalTest ? (account.Id==leader.Id ? 3 : 0) : leveled.State.Coins }));
                 setup.Parameters.AddWithValue("$id", role.Id);
-                Check(setup.ExecuteNonQuery() == 1);
+                Check(setup.ExecuteNonQuery() == (quickPartyTest ? 2 : 1));
             }
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
@@ -82,14 +106,35 @@ internal static class NativeRecruitmentSelfTest
             }
             NativePvfFixture.Write(archive, chatPvf, files);
         }
-        using var chatArchive = chatTest || dungeonTest || routingTest ? new NativePvfArchive(chatPvf) : null;
+        if (quickPartyTest)
+        {
+            const string quick = "etc/quickparty.etc", hell = "etc/hellparty.etc";
+            var baseRules = new NativeQuickPartyRules(archive);
+            Check(baseRules.RandomHellWeights(quickDungeon, 2, 60) == (20, 80));
+            Check(baseRules.RandomHellWeights(quickDungeon, 2, 59) == null);
+            Check(baseRules.ResultCardGold(100, 1) == 100 && baseRules.ResultCardGold(100, 2) == 110
+                && baseRules.ResultCardGold(100, 3) == 114 && baseRules.ResultCardGold(100, 4) == 120);
+            byte[] quickData = NativePvfFixture.ChangeAfter(archive, quick, "[hell ratio]", 5, 0);
+            NativePvfFixture.ChangeAfter(archive, quick, "[hell ratio]", 6, 100, quickData);
+            NativePvfFixture.ChangeAfter(archive, quick, "[increase gold card]", 2, 125, quickData);
+            byte[] hellData = NativePvfFixture.SetIntegerTags(archive, hell,
+                new Dictionary<string, int> { ["[base value]"] = 100, ["[guide line value]"] = 0 });
+            NativePvfFixture.Write(archive, chatPvf, new Dictionary<string, byte[]> { [quick] = quickData, [hell] = hellData });
+        }
+        using var chatArchive = chatTest || dungeonTest || routingTest || quickPartyTest ? new NativePvfArchive(chatPvf) : null;
+        if (quickPartyTest)
+        {
+            var changed = new NativeQuickPartyRules(chatArchive!);
+            Check(changed.RandomHellWeights(quickDungeon, 2, 60) == (100, 0) && changed.ResultCardGold(100, 2) == 225);
+        }
         var routeClock = new RoutingClock();
         await using var host = new ServerHost(chatArchive ?? archive, directory, log, routingTest || revivalTest ? routeClock : null);
         // ServerHost owns its snapshots after construction. Release the fixture's source handle before replacement.
         chatArchive?.Dispose();
         if (quickPartyTest)
         {
-            await CheckQuickParty(host, channel, leader, observer, timeout.Token);
+            await CheckQuickParty(host, channel, leader, observer, quickDungeon, quickGate, timeout.Token);
+            await CheckFullPartySettlement(host, channel, store, chatPvf, directory, timeout.Token);
             return;
         }
         await using var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
@@ -167,6 +212,39 @@ internal static class NativeRecruitmentSelfTest
                     foreach(var viewer in new[]{first,second})
                         Check((await viewer.ReadUntil(0,32)).Body.AsSpan().StartsWith(new byte[]{(byte)target,(byte)(target>>8),0}));
                 }
+                var targetRole=store.Characters(observer.Id).Single();
+                var leaderRole=store.Characters(leader.Id).Single();
+                byte[] Doll(LocalAccount acc,LocalCharacter role,int id)
+                {
+                    var supply=store.PickupMonsterStackable(acc.Id,role.Id,templates[role.Job],archive,
+                        NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(id),2,0));
+                    Check(supply.Error==0);
+                    using var body=new PacketWriter();body.U16((ushort)supply.DestinationSlot);body.Byte(0);body.I32(1);body.I32(id);body.I32(0);
+                    return body.ToArray();
+                }
+                var leaderDoll=Doll(leader,leaderRole,2600029);
+                var memberDoll=Doll(observer,targetRole,2600030);
+                await second.Send(44,memberDoll);
+                Check((await second.ReadUntil(1,44)).Body[0]==1);
+                await first.Send(44,leaderDoll);
+                Check((await first.ReadUntil(1,44)).Body.AsSpan().StartsWith(new byte[]{0,7}));
+                var potion=NativeItemCatalog.For(archive).Get(2600020);
+                var granted=store.PickupMonsterStackable(observer.Id,targetRole.Id,templates[targetRole.Job],archive,
+                    NativeItemFactory.Standalone.CreateDefault(potion,1,0));
+                Check(granted.Error==0);
+                using var use=new PacketWriter();use.U16((ushort)granted.DestinationSlot);use.Byte(0);use.I32(1);use.I32(potion.Id);use.I32(0);
+                await second.Send(44,use.ToArray());Check((await second.ReadUntil(1,44)).Body[0]==1);
+                await Die(second,observerUid);
+                foreach(var viewer in new[]{first,second})
+                    Check((await viewer.ReadUntil(0,32)).Body.AsSpan().StartsWith(new byte[]{(byte)observerUid,(byte)(observerUid>>8),2}));
+                await Task.WhenAll(first.Send(44,leaderDoll),second.Send(44,memberDoll));
+                var outcomes=await Task.WhenAll(first.ReadUntil(1,44),second.ReadUntil(1,44));
+                Check(outcomes.Count(p=>p.Body[0]==1)==1 && outcomes.Count(p=>p.Body.AsSpan().StartsWith(new byte[]{0,7}))==1);
+                int Left(LocalAccount acc,LocalCharacter role,int id)=>store.LoadCharacter(acc.Id,role.Id,templates[role.Job],archive)
+                    .State.Items.Where(i=>i.ItemId==id).Sum(i=>i.Count);
+                Check(Left(leader,leaderRole,2600029)==2-outcomes[0].Body[0] &&
+                    Left(observer,targetRole,2600030)==1-outcomes[1].Body[0]);
+                Console.WriteLine("PASS APC doll party cooldown: another member blocked, owner's death releases, simultaneous requests consume one item");
                 await Die(second,observerUid);
                 await second.Send(41,BitConverter.GetBytes(observerUid)); Check((await second.ReadUntil(1,41)).Body[1]==17);
                 var charge=first.Encode(41,BitConverter.GetBytes(observerUid));
@@ -628,7 +706,7 @@ internal static class NativeRecruitmentSelfTest
     }
 
     private static async Task CheckQuickParty(ServerHost host, ChannelDefinition channel, LocalAccount leader,
-        LocalAccount observer, CancellationToken token)
+        LocalAccount observer, ushort dungeon, (int Town, int Area) gate, CancellationToken token)
     {
         await using var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
         await using var second = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
@@ -636,13 +714,15 @@ internal static class NativeRecruitmentSelfTest
         {
             await client.Login(login);
             await client.Select();
-            await client.Send(36, NativeTownDirectionWireSelfTest.Area(2,5));
+            byte[] travel = NativeTownDirectionWireSelfTest.Area((byte)gate.Area, 5);
+            travel[0] = (byte)gate.Town;
+            await client.Send(36, travel);
             await client.Send(15, []);
             await client.ReadUntil(0,27);
         }
         async Task Queue(NativeNetworkRecoverySelfTest.Client client)
         {
-            await client.Send(441,[1,0,0]);
+            await client.Send(441,[(byte)dungeon,(byte)(dungeon >> 8),0]);
             Check((await client.ReadUntil(1,441)).Body[0] == 1);
         }
         await EnterSelector(first, leader.Login);
@@ -658,13 +738,107 @@ internal static class NativeRecruitmentSelfTest
         Check((await first.ReadUntil(1,443)).Body[0] == 1);
         byte[] room = (await first.ReadUntil(0,29)).Body;
         byte[] otherRoom = (await second.ReadUntil(0,29)).Body;
-        Check(room.SequenceEqual(otherRoom));
+        Check(room.SequenceEqual(otherRoom) && room[7] == 1);
         await first.Send(37,new byte[8]);
         await second.Send(37,new byte[8]);
         byte[] firstLoaded = (await first.ReadUntil(0,30)).Body;
         byte[] secondLoaded = (await second.ReadUntil(0,30)).Body;
         Check(firstLoaded.SequenceEqual(secondLoaded));
-        Console.WriteLine("PASS quick party register, solo direct-entry rejection, cancel, requeue, independent players and shared room");
+        Console.WriteLine("PASS quick party register, cancel, requeue and two level-60 members entering a shared random Hell Party with difficulty A from the changed PVF");
+    }
+
+    private static async Task CheckFullPartySettlement(ServerHost host, ChannelDefinition channel, LocalStore store,
+        string pvfPath, string directory, CancellationToken token)
+    {
+        using var archive = new NativePvfArchive(pvfPath);
+        var clients = new List<NativeNetworkRecoverySelfTest.Client>();
+        var characters = new List<LocalCharacter>();
+        var templates = CharacterTemplates.Load(archive);
+        var town = NativeTownCatalog.For(archive).Towns[1];
+        try
+        {
+            foreach (byte job in new byte[] { 0, 3, 7, 11 })
+            {
+                var account = store.Login("full-party-" + job, 20, 1);
+                var name = System.Text.Encoding.ASCII.GetBytes("LootHero" + (char)('A' + job));
+                Check(store.Create(account, name, templates[job]) == 0);
+                var role = store.Characters(account.Id).Single();
+                characters.Add(role);
+                store.SetTutorialFlag(account.Id, role.Id, 31);
+                var owner = store.TutorialLevelUp(account.Id, role.Id, templates[job], archive, NativeTutorial.LevelUpMapIdFor(job));
+                var flags = owner.State.ClearedQuests.ToArray();
+                foreach (int q in (town.JobPermissions.GetValueOrDefault(job) ?? town.Permission).CompletedQuests) flags[q] = 1;
+                using var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                    { DataSource = Path.Combine(directory, "native85.db") }.ToString());
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText = "UPDATE character_world_state SET document=$state WHERE character_id=$id";
+                command.Parameters.AddWithValue("$state", System.Text.Json.JsonSerializer.Serialize(owner.State with
+                    { Village = town.Id, Area = town.GateArea, ClearedQuests = flags }));
+                command.Parameters.AddWithValue("$id", role.Id);
+                Check(command.ExecuteNonQuery() == 1);
+                var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
+                clients.Add(client);
+                await client.Login(account.Login); await client.Select();
+                await client.Send(36, NativeTownDirectionWireSelfTest.Area(2, 5));
+                await client.Send(15, []); await client.ReadUntil(0, 27);
+                await client.Send(441, [1, 0, 0]);
+                Check((await client.ReadUntil(1, 441)).Body[0] == 1);
+            }
+            var leader = clients[0];
+            byte[] room = (await leader.ReadUntil(0, 29)).Body;
+            foreach (var peer in clients.Skip(1)) Check((await peer.ReadUntil(0, 29)).Body.SequenceEqual(room));
+            var info = leader.Seen.Last(p => p.Class == 0 && p.Id == 28).Body;
+            var maze = NativeDungeonCatalog.For(archive).Get(1).Mazes.Single(m => m.Index == info[3]);
+            var boss = (X: (int)info[4], Y: (int)info[5]);
+            var towardBoss = RouteToBoss(maze,boss);
+            while (true)
+            {
+                foreach (var peer in clients) await peer.Send(37, new byte[8]);
+                foreach (var peer in clients) await peer.ReadUntil(0, 30);
+                for (int i = 0; i < room[16]; i++)
+                {
+                    var uid = BitConverter.ToUInt16(room, 23 + i * 16);
+                    await leader.Send(39, NativeNetworkGlobalTutorialSelfTest.DieMonster(uid, suppressDrops: true));
+                    foreach (var peer in clients) await peer.ReadUntil(0, 38);
+                }
+                var here = ((int)room[0], (int)room[1]);
+                if (here == boss) break;
+                var next = towardBoss[here];
+                await leader.Send(45, NativeNetworkGlobalTutorialSelfTest.Move(next.Item1, next.Item2));
+                room = (await leader.ReadUntil(0, 29)).Body;
+                foreach (var peer in clients.Skip(1)) await peer.ReadUntil(0, 29);
+            }
+            foreach (var peer in clients) await peer.ReadUntil(0, 31);
+            using var score = new PacketWriter();
+            score.Byte(0); score.U16(0); score.Byte(4);
+            foreach (var client in clients)
+            {
+                var detail = client.Seen.First(p => p.Class == 0 && p.Id == 2 && p.Body[0] == 1);
+                score.U16(BitConverter.ToUInt16(detail.Body, 3)); score.I32(0); score.Byte(95);
+            }
+            score.Byte(95); score.I32(1); score.I32(0); score.Zeros(20); score.Byte(0);
+            await leader.Send(46, score.ToArray());
+            foreach (var peer in clients) await peer.ReadUntil(0, 35);
+            var runId = store.PendingDungeonRounds(characters[0].AccountId, characters[0].Id).Single().RunId;
+            var prepared = store.LoadDungeonRound(runId, archive);
+            Check(prepared.Document.Members.All(member => member is { Normal.Gold: 0 }));
+            foreach (ushort op in new ushort[] { 69, 70 })
+            {
+                foreach (var peer in clients) await peer.Send(op, []);
+                foreach (var peer in clients) await peer.ReadUntil(1, op);
+            }
+            for (int seat = 0; seat < clients.Count; seat++)
+            {
+                await clients[seat].Send(71, [0, (byte)seat]);
+                await clients[seat].ReadUntil(1, 71);
+            }
+            while (!store.LoadDungeonRound(runId, archive).Settled) await Task.Delay(100, token);
+            Check(store.LoadDungeonRound(runId, archive).Document.ExperienceCredits.Select(c => c.CharacterId)
+                .Order().SequenceEqual(characters.Select(c => c.Id).Order()));
+            Console.WriteLine("PASS four quick-party seats clear Lorien: four reward previews, zero-gold cards, four EXP credits and settled round");
+        }
+        finally { foreach (var peer in clients) await peer.DisposeAsync(); }
     }
 
     private static void Check(bool ok)

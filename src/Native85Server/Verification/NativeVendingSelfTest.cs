@@ -126,6 +126,11 @@ internal static class NativeVendingSelfTest
             NativePvfFixture.ChangeToken(source,script,tokens[pos+offset],value,data);
         }
         First("[item]",1,3055); First("[cnt]",1,6); First("[pickRatio]",1,100); First("[material]",2,2);
+        const int weapon=29154;
+        var prizes=Enumerable.Range(0,tokens.Count).Where(i=>tokens[i].Text=="[item]").ToArray();
+        short weaponIndex=checked((short)Array.FindIndex(prizes,i=>tokens[i+1].Integer==weapon));
+        int ratio=Enumerable.Range(prizes[weaponIndex],prizes[weaponIndex+1]-prizes[weaponIndex]).Single(i=>tokens[i].Text=="[pickRatio]");
+        NativePvfFixture.ChangeToken(source,script,tokens[ratio+1],100,data);
         NativePvfFixture.Write(source,path,new Dictionary<string,byte[]> { [script]=data });
         using var archive = new NativePvfArchive(path);
         string database = Path.Combine(directory,"native85.db");
@@ -144,9 +149,9 @@ internal static class NativeVendingSelfTest
         await using var host = new ServerHost(archive,directory,TextWriter.Null);
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,ChannelCatalog.Enabled(archive).First(c=>c.ChannelId==11),limit.Token);
         await client.Login(account.Login); await client.Select();
-        async Task<PacketReader> Pick(int id)
+        async Task<PacketReader> Pick(int id,short index=0)
         {
-            using var w = new PacketWriter(); w.U16(0); w.I32(id);
+            using var w = new PacketWriter(); w.U16((ushort)index); w.I32(id);
             await client.Send(484,w.ToArray());
             return new((await client.ReadUntil(1,484)).Body);
         }
@@ -164,6 +169,68 @@ internal static class NativeVendingSelfTest
         var won = await Pick(3055); Check(won.Byte()==1 && won.I32()==3055 && won.U16()==6);
         var duplicate = await Pick(3055); Check(duplicate.Byte()==0 && duplicate.Byte()==17 && Quantity()==initial+6);
         Console.WriteLine("PASS crane: paid attempts, configured cost and prize, mismatch, direct inventory and duplicate pickup");
+
+        supply=store.PickupMonsterStackable(account.Id,role.Id,template,archive,new("ground",0,material,3,0,true,item.StackLimit));
+        Check(supply.Error==0);
+        await Start(1);
+        const int nextWeapon=29746;
+        First("[material]",2,1);
+        NativePvfFixture.ChangeToken(source,script,tokens[prizes[weaponIndex]+1],nextWeapon,data);
+        string next=Path.Combine(directory,"crane-mail.pvf");
+        NativePvfFixture.Write(source,next,new Dictionary<string,byte[]>{[script]=data});
+        string paidHash=archive.ContentHash;
+        archive.Dispose();
+        File.Move(next,path,true);
+        using var published=new NativePvfArchive(path);
+        async Task WinWeapon(int id)
+        {
+            var result=await Pick(id,weaponIndex);
+            Check(result.Byte()==1 && result.I32()==id && result.U16()==1);
+        }
+        WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,published).State;
+        WorldItem[] Weapons()=>Load().Items.Where(i=>i.ItemId is weapon or nextWeapon).ToArray();
+        await WinWeapon(weapon);
+        var direct=Weapons().Single();
+        await Start(0);
+        var bag=Load();
+        var filler=NativeItemCatalog.For(published).Get(31149);
+        var free=filler.StorageSlots(bag.InventoryCapacity).Concat(Enumerable.Range(3,6))
+            .Except(bag.Items.Where(i=>i.Location=="main").Select(i=>i.Slot)).ToArray();
+        foreach(int slot in free)
+        {
+            var drop=NativeItemFactory.Standalone.CreateDefault(filler,1,0);
+            var pickup=store.PickupMonsterEquipment(account.Id,role.Id,template,published,drop);
+            Check(pickup.Error==0 && pickup.DestinationSlot==slot);
+        }
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            db.Open();using var fault=db.CreateCommand();
+            fault.CommandText="CREATE TRIGGER crane_mail_fault BEFORE INSERT ON native_mail BEGIN SELECT RAISE(ABORT,'crane mail fixture'); END";
+            fault.ExecuteNonQuery();
+            try
+            {
+                var rejected=await Pick(nextWeapon,weaponIndex);
+                Check(rejected.Byte()==0 && rejected.Byte()==17 && Weapons().Length==1 &&
+                    !store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false).Rows.Any(r=>r.Item?.ItemId==nextWeapon));
+            }
+            finally {fault.CommandText="DROP TRIGGER crane_mail_fault";fault.ExecuteNonQuery();}
+        }
+        await WinWeapon(nextWeapon);
+        Check(Weapons().Length==1);
+        var letter=store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false).Rows.Single(r=>r.Item?.ItemId==nextWeapon);
+        var mailed=letter.Item!;
+        using var claim=new PacketWriter();claim.U32((uint)letter.Id);
+        const ushort extract=(ushort)CommandType.ENUM_CMDPACKET_MAILBOX_EXTRACT_ITEM;
+        await client.Send(extract,claim.ToArray());Check((await client.ReadUntil(1,extract)).Body.AsSpan().StartsWith(new byte[]{0,4}));
+        using var sell=new PacketWriter();sell.Byte(0);sell.U16((ushort)free[0]);sell.U16(1);sell.U32((uint)(free[0]+1));
+        await client.Send(22,sell.ToArray());Check((await client.ReadUntil(1,22)).Body[0]==1);
+        await client.Send(extract,claim.ToArray());Check((await client.ReadUntil(1,extract)).Body[0]==1);
+        await client.Send(extract,claim.ToArray());Check((await client.ReadUntil(1,extract)).Body.AsSpan().StartsWith(new byte[]{0,21}));
+        var saved=Weapons();
+        Check(saved.Length==2 && direct.Identity!=null && mailed.Identity!=null && direct.Identity!=mailed.Identity &&
+            saved.Single(i=>i.Identity==mailed.Identity).AdditionalInfo==mailed.AdditionalInfo);
+        if(saved.All(i=>i.AdditionalInfo==1)) throw new InvalidDataException("Crane equipment kept the prize count as both prototype seeds");
+        Console.WriteLine($"PASS paid crane generation, direct {weapon} and full-bag mail {nextWeapon}, claim after sale: {direct.AdditionalInfo}/{mailed.AdditionalInfo}, PVFs {paidHash}/{published.ContentHash}");
     }
 
     internal static async Task Run(NativePvfArchive source,string directory)
@@ -197,9 +264,9 @@ internal static class NativeVendingSelfTest
         var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login); await client.Select();
-        byte[] Request(ushort slot)
+        byte[] Request(ushort slot,uint machine=1)
         {
-            using var w=new PacketWriter(); w.U32(1); w.U32(1); w.U16(slot); return w.ToArray();
+            using var w=new PacketWriter(); w.U32(machine); w.U32(1); w.U16(slot); return w.ToArray();
         }
         await client.Send(215,Request(0)); Check((await client.ReadUntil(1,215)).Body[1]==17);
         var frame=client.Encode(215,Request((ushort)purchased.DestinationSlot));
@@ -217,6 +284,41 @@ internal static class NativeVendingSelfTest
         var state=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         Check(state.Items.Single(i=>i.ItemId==material).Count==1 && state.Items.Single(i=>i.Location=="main" && i.Slot==slot).Count==before+7);
         Console.WriteLine("PASS vending: machine and group from PVF, altered prize, wrong material, rollback, same-frame retry, packed item and replay");
+        const string titleMachine="etc/pcroom4.vm";
+        const int title=26526;
+        var titleTokens=source.Tokens(titleMachine);
+        int row=NativePvfSections.FindUnique(titleTokens,titleMachine,"[output]")+1;
+        byte[] titleTable=source.Read(titleMachine);
+        for(;row<titleTokens.Count && titleTokens[row].Type!=5;row+=4)
+            NativePvfFixture.ChangeToken(source,titleMachine,titleTokens[row+1],titleTokens[row].Integer==title ? 1u : 0u,titleTable);
+        int tokenId=titleTokens[NativePvfSections.FindUnique(titleTokens,titleMachine,"[material]")+1].ScanInt(titleMachine);
+        var tokenDef=NativeItemCatalog.For(archive).Get(tokenId);
+        var tickets=store.PickupMonsterStackable(account.Id,role.Id,template,archive,new("ground",0,tokenId,2,0,true,tokenDef.StackLimit));
+        Check(tickets.Error==0);
+        string next=Path.Combine(directory,"vending-title.pvf");
+        NativePvfFixture.Write(source,next,new Dictionary<string,byte[]>{[path]=raw,[titleMachine]=titleTable});
+        archive.Dispose();
+        File.Move(next,pvf,true);
+        using var published=new NativePvfArchive(pvf);
+        var definition=NativeItemCatalog.For(published).Get(title);
+        int ticketsBefore=tickets.Loaded.State.Items.Single(i=>i.Location=="main" && i.Slot==tickets.DestinationSlot).Count;
+        var awards=new List<WorldItem>();
+        for(int i=1;i<=2;i++)
+        {
+            await client.Send(215,Request((ushort)tickets.DestinationSlot,3));
+            var reply=new PacketReader((await client.ReadUntil(1,215)).Body);
+            Check(reply.Byte()==1 && reply.U16()==tickets.DestinationSlot && reply.I32()==ticketsBefore-i &&
+                reply.I32()==title && reply.I32()==1 && reply.I32()==-1 && reply.I32()==0 && reply.U16()==1 && reply.Byte()==0);
+            int position=reply.U16();
+            var restored=store.LoadCharacter(account.Id,role.Id,template,published).State;
+            var award=restored.Items.Single(item=>item.Location=="main" && item.Slot==position);
+            Check(award.ItemId==title && award.Count==1 && award.Identity!=null && reply.I32()==title && reply.I32()==award.AdditionalInfo &&
+                award.Durability==NativeItemFactory.EncodeExpiration(award.Identity.CreatedUtc+definition.PeriodDays*86400));
+            awards.Add(award);
+        }
+        Check(awards[0].Identity!=awards[1].Identity);
+        if(awards.All(a=>a.AdditionalInfo==1)) throw new InvalidDataException("Vending titles kept prize count as both prototype seeds");
+        Console.WriteLine($"PASS vending machine 3: two {title} titles, packed and persisted seeds {awards[0].AdditionalInfo}/{awards[1].AdditionalInfo}, period {definition.PeriodDays} days; PVF {published.ContentHash}");
     }
 
     private static void Check(bool value,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression=null)

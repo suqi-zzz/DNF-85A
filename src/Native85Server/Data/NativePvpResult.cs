@@ -73,7 +73,7 @@ internal sealed class NativePvpResult
     }
 }
 
-internal enum NativePvpScoreMode { Duel, Team, Individual }
+internal enum NativePvpScoreMode { Duel, Team, Individual, Relay }
 internal sealed record WorldPvpMissions(ushort History, ushort TeamHistory, ushort OtherHistory, int Within, int[] Cleared);
 internal readonly record struct NativePvpScoreAward(int Character, NativePvpScoreMode Mode, bool Won, bool Lost, int Kills,
     int WinPoints, int RatingDelta, NativePvpBattleRules Rules);
@@ -230,9 +230,9 @@ internal sealed partial class LocalStore
         }
         else
         {
-            bool team = award.Mode == NativePvpScoreMode.Team;
-            string group = team ? "team_battle" : "individual_battle";
-            string multi = team ? "team_battle_double_kills" : "individual_battle_multi_kills";
+            bool team = award.Mode != NativePvpScoreMode.Individual;
+            string group = award.Mode switch {NativePvpScoreMode.Team=>"team_battle",NativePvpScoreMode.Relay=>"leader_battle",_=>"individual_battle"};
+            string multi = group + (team ? "_double_kills" : "_multi_kills");
             cmd.CommandText = $"""
                 UPDATE integrated_match_pvp_score_0828 SET
                   {group}_wins=min({group}_wins+$win,4294967295),

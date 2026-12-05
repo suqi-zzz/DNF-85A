@@ -8,7 +8,214 @@ namespace Native85Server.Verification;
 
 internal static class NativeOrdinaryHellMapSelfTest
 {
-    internal static async Task Run(NativePvfArchive archive, string directory, bool blood=false, bool fight=false,bool hell=false)
+    private static void VerifySealExit(TutorialScene scene)
+    {
+        var seal = scene.SealCell!.Value;
+        int map = scene.Maps[seal].Single();
+        var run = new TutorialRun(scene with { StartX = seal.X, StartY = seal.Y }, 1000, startMapForTest: map);
+        run.FinishLoading();
+        var room = run.Current;
+        ushort[] special = room.Monsters.Where(p => p.Value.HellGroupOrder != 0).Select(p => p.Key).ToArray();
+        if (special.Length == 0) throw new InvalidDataException("封印房夹具没有深渊怪物。");
+        foreach (var (uid, mob) in room.Monsters.Where(p => p.Value.Team == 100 && !p.Value.IsSpecialMapActor).ToArray())
+        {
+            if (room.Cleared || !run.TryKill(new(uid, (ushort)mob.Id, 0, 0, 1, 0, 0, 0), out _))
+                throw new InvalidDataException("普通敌人必须先清理。");
+        }
+        if (!room.Cleared || special.Any(uid => !room.Monsters.ContainsKey(uid)))
+            throw new InvalidDataException("清图应保留未击杀的封印组。");
+        foreach (var (dx,dy,mask) in new[]{(1,0,1),(-1,0,4),(0,1,8),(0,-1,2)})
+        {
+            if ((scene.GridTypes[seal] & mask) == 0) continue;
+            var move = new TutorialMoveMapRequest((byte)(seal.X + dx), (byte)(seal.Y + dy), 0);
+            if (run.Move(move) != 0) continue;
+            run.FinishLoading();
+            Console.WriteLine($"PASS seal room {map}: left with {special.Length} unengaged Hell Party actors");
+            return;
+        }
+        throw new InvalidDataException("封印房没有可通行的出口。");
+    }
+
+    private static async Task VerifySealDrops(NativePvfArchive archive, string directory, TutorialScene scene)
+    {
+        const string file = "etc/itemdropinfo_monster_hell.etc";
+        var tokens = archive.Tokens(file);
+        int first = NativePvfSections.FindUnique(tokens, file, "[dungeon difficulty drop prob]") + 1;
+        byte[] changed = archive.Read(file);
+        for (int i = first; i < tokens.Count && tokens[i].Type != 5; i += 7)
+            NativePvfFixture.ChangeToken(archive, file, tokens[i + 2 + scene.Difficulty], 1000, changed);
+        string path = Path.Combine(directory, "seal-drops.pvf");
+        NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]> { [file] = changed });
+        using var modified = new NativePvfArchive(path);
+        string inventoryRoot=Path.Combine(directory,"seal-inventory");
+        Directory.CreateDirectory(inventoryRoot);
+        var store = new LocalStore(Path.Combine(inventoryRoot, "native85.db"));
+        var template = CharacterTemplates.Load(modified)[11];
+        var account = store.Login("seal-loot", 20, 1);
+        if (store.Create(account, "SealLoot"u8.ToArray(), template) != 0) throw new InvalidDataException("掉落夹具建角失败。");
+        var role = store.Characters(account.Id).Single();
+        var seal = scene.SealCell!.Value;
+        int map = scene.Maps[seal].Single();
+        TutorialMonster example = scene.Monsters[map].First(m => m.HellGroupOrder != 0);
+        var monster = example with { Id = 1, Kind = 0, SpecificDropCount = 8 };
+        var mapMonsters = scene.Monsters.ToDictionary(k => k.Key, v => v.Value);
+        mapMonsters[map] = [monster, monster with { SpawnOrder = monster.SpawnOrder + 1 }];
+        var fixture = scene with { ArchiveHash = modified.ContentHash, StartX = seal.X, StartY = seal.Y, Monsters = mapMonsters };
+        var generator=NativeTutorialMonsterDropGenerator.CreateForTest(modified,11,new NativeItemFactory(17,1));
+        var run = new TutorialRun(fixture, 1000, monsterDrops: generator, startMapForTest: map);
+        run.FinishLoading();
+        var ids = run.Current.Monsters.Keys.ToArray();
+        var ordinaryEquipment=new List<WorldItem>();
+        for (int i = 0; i < ids.Length; i++)
+        {
+            var death = new TutorialDieMonsterRequest(ids[i], 1, 0, 0, 0, 0, 0, 0);
+            run.Current.DropLimitExcluded.Add(ids[i]);
+            if (!run.CanKill(death, out var mob) || mob == null) throw new InvalidDataException("封印组成员缺失。");
+            var drops = run.GenerateMonsterDrops(death, mob, scene.BasisLevel, 0, 100);
+            var ground = run.PrepareGroundItems(drops, 1, amplifierResolved: true);
+            var catalog = NativeItemCatalog.For(modified);
+            var rows = MonsterDropPackets.DropList(ground, catalog);
+            if (!run.CommitGroundItems(ground)) throw new InvalidDataException("深渊掉落未落地。");
+            foreach (var drop in ground.Where(d => d.Item.ItemId > 0 && !d.Item.Stackable))
+            {
+                var pickup = store.PickupMonsterEquipment(account.Id, role.Id, template, modified, drop.Item);
+                if (pickup.Error != 0 || !run.RemoveGroundItemAfterCommit(drop.UniqueId, drop))
+                    throw new InvalidDataException($"深渊掉落拾取失败 {drop.Item.ItemId} / {pickup.Error}");
+                var definition=catalog.Get(drop.Item.ItemId);
+                if (!definition.IsCreatureArtifact)
+                {
+                    var stored=store.LoadCharacter(account.Id,role.Id,template,modified).State.Items
+                        .Single(item=>item.Location=="main" && item.Slot==pickup.DestinationSlot);
+                    int row=1+Array.IndexOf(ground,drop)*29;
+                    if (BitConverter.ToInt32(rows,row+7)!=stored.AdditionalInfo || stored!=
+                        (drop.Item with {Location="main",Slot=pickup.DestinationSlot}))
+                        throw new InvalidDataException($"深渊装备 {stored.ItemId} 的地面、拾取与重载记录不一致。");
+                    ordinaryEquipment.Add(stored);
+                    continue;
+                }
+                var saved = store.LoadCharacter(account.Id, role.Id, template, modified).State;
+                var page = WorldPackets.CreatureFeedList(saved, pickup.DestinationSlot);
+                if (pickup.NotificationCategory != 7 || pickup.DestinationSlot is < 140 or > 188
+                    || page[0] != 7 || BitConverter.ToInt32(page, 5) != drop.Item.ItemId)
+                    throw new InvalidDataException("重载后的宠物装备背包与拾取回执不符。");
+                Console.WriteLine($"PASS seal artifact {drop.Item.ItemId}: ground row, pickup and persisted pet inventory slot {pickup.DestinationSlot}");
+            }
+            int equipment = drops.Count(item => !item.Stackable);
+            if ((i == 0 && equipment != 0) || (i == 1 && equipment == 0))
+                throw new InvalidDataException($"封印组击杀 {i+1} 装备数异常 {equipment}。");
+            if (!run.TryKill(death, out _) || run.CanKill(death, out _)) throw new InvalidDataException("深渊死亡重放。");
+            if (i == 1) Console.WriteLine($"PASS final Hell Party group kill on drop-limited map: {equipment} equipment drops; duplicate death rejected");
+        }
+        if (!ordinaryEquipment.Any(item=>item.AdditionalInfo>1))
+            throw new InvalidDataException($"深渊组末普通装备未得到原型随机附加值，实际 {string.Join(',',ordinaryEquipment.Select(item=>$"{item.ItemId}={item.AdditionalInfo}"))}。");
+        var prototype=NativeItemCatalog.For(modified).Get(ordinaryEquipment[0].ItemId);
+        var seeded=new NativeItemFactory(17,1).CreateHellEquipment(prototype,100,modified);
+        if (seeded.AdditionalInfo!=new NativeLibcRandom(1).GetRandInt(0) || seeded.Durability!=prototype.Durability)
+            throw new InvalidDataException("深渊装备原型附加值与原生种子首抽或满耐久不符。");
+        using var log=new StringWriter();
+        using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host=new ServerHost(modified,inventoryRoot,log);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,ChannelCatalog.Enabled(modified).Single(c=>c.ChannelId==11),deadline.Token);
+        await client.Login(account.Login);await client.Select();
+        var inventory=client.Seen.Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==0);
+        foreach(var item in ordinaryEquipment)
+        {
+            using var prefix=new PacketWriter();
+            prefix.U16((ushort)item.Slot);prefix.I32(item.ItemId);prefix.I32(item.AdditionalInfo);
+            prefix.Byte(item.Attributes);prefix.U16((ushort)item.Durability);prefix.Byte(item.SealState);
+            if(inventory.Body.AsSpan().IndexOf(prefix.ToArray())<0)
+                throw new InvalidDataException($"选角背包缺少深渊装备 {item.ItemId} 的原始实例字段。");
+        }
+        Console.WriteLine($"PASS final Hell Party equipment: {ordinaryEquipment.Count} prototype seeds, ground/pickup/selection, seed 1 gives {seeded.AdditionalInfo}; PVF {modified.ContentHash}");
+    }
+
+    internal static async Task DragonRanking(NativePvfArchive source,string directory)
+    {
+        const string refill="etc/chn_server_limititemusageinfo.etc";
+        var map=NativeWorldMapCatalog.For(source).Maps[98];
+        if(map.HasDungeon(3539)) throw new InvalidDataException("rank fixture expects the packaged map without trial entry");
+        var row=source.Tokens(map.Resource).Single(t=>t.Type==2 && t.Integer==3538);
+        var daily=NativePvfFixture.ChangeAfter(source,refill,"[refill item]",4,10002519);
+        NativePvfFixture.ChangeAfter(source,refill,"[refill item]",5,2,daily);
+        var path=Path.Combine(directory,"dragon-trial.pvf");
+        NativePvfFixture.Write(source,path,new Dictionary<string,byte[]>{[map.Resource]=NativePvfFixture.ChangeToken(source,map.Resource,row,3539),[refill]=daily});
+        using var variant=new NativePvfArchive(path);
+        await Run(variant,directory,ranking:true);
+        VerifyDragonRankingOrder(variant,directory);
+        using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var restoredHost=new ServerHost(source,directory,TextWriter.Null);
+        await using var restoredClient=await NativeNetworkRecoverySelfTest.Client.Connect(restoredHost,
+            ChannelCatalog.Enabled(source).Single(c=>c.ChannelId==11),deadline.Token);
+        await restoredClient.Login("rank-order-0");await restoredClient.Select();
+        await restoredClient.Send(696,[1,0]);
+        var restored=new PacketReader((await restoredClient.ReadUntil(1,696)).Body);
+        if(restored.Byte()!=1 || restored.Byte()!=100) throw new InvalidDataException("reopened Dragon board size");
+        for(int place=1;place<=100;place++) {restored.Dstr(29);restored.Bytes(4);restored.I32();}
+        if(restored.I32()!=2000000 || restored.I32()!=102) throw new InvalidDataException("reopened Dragon personal record");
+        Console.WriteLine($"PASS Dragon time attack isolated entry and ticket PVF {variant.ContentHash}");
+    }
+
+    private static void VerifyDragonRankingOrder(NativePvfArchive archive,string directory)
+    {
+        var time=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        string path=Path.Combine(directory,"native85.db");
+        var store=new LocalStore(path,time);
+        var template=CharacterTemplates.Load(archive)[0];
+        LocalCharacter NewRunner(int number)
+        {
+            var account=store.Login($"rank-order-{number}",20,1);
+            if(store.Create(account,System.Text.Encoding.ASCII.GetBytes($"Rank{number:D3}"),template)!=0)
+                throw new InvalidDataException("Create Dragon ranking role "+number);
+            return store.Characters(account.Id).Single();
+        }
+        var slow=NewRunner(0);
+        var result=new NativeDungeonResult(3539,2,2000000,0,0,95,false);
+        void Score(LocalCharacter role, NativeDungeonResult score)=>store.RecordDungeonBestTime(role.AccountId,role.Id,template,archive,score);
+        var account=store.Login("DragonRank",20,1);
+        var real=store.Characters(account.Id).Single();
+        int original=store.LoadCharacter(account.Id,real.Id,template,archive).State.DragonTimeAttack!.Milliseconds;
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path}.ToString());
+        db.Open();using var sql=db.CreateCommand();
+        sql.CommandText="UPDATE characters SET name=$newName WHERE id=$id";
+        sql.Parameters.AddWithValue("$newName","Renamed"u8.ToArray());sql.Parameters.AddWithValue("$id",real.Id);
+        if(sql.ExecuteNonQuery()!=1) throw new InvalidDataException("Dragon ranking rename fixture");
+        Score(real,result with {ClearMilliseconds=original});Score(real,result with {ClearMilliseconds=original+1});
+        var old=store.LoadCharacter(account.Id,real.Id,template,archive).State.DragonTimeAttack!;
+        if(!old.Name.SequenceEqual(real.Name) || old.Milliseconds!=original) throw new InvalidDataException("equal/slower run replaced best identity");
+        Score(slow,result with {Difficulty=1});Score(slow,result with {DungeonId=3538});
+        Score(slow,result with {QuestMaze=true});Score(slow,result with {ClearMilliseconds=0});
+        if(store.LoadCharacter(slow.AccountId,slow.Id,template,archive).State.DragonTimeAttack!=null)
+            throw new InvalidDataException("out-of-scope score entered Dragon ranking");
+        sql.CommandText="CREATE TRIGGER reject_dragon_best BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'dragon ranking fixture'); END";
+        sql.ExecuteNonQuery();
+        try {Score(real,result with {ClearMilliseconds=original-1});throw new InvalidDataException("Dragon ranking expected storage failure");}
+        catch(SqliteException e) when(e.SqliteExtendedErrorCode==1811) { }
+        finally {sql.CommandText="DROP TRIGGER reject_dragon_best";sql.ExecuteNonQuery();}
+        if(store.LoadCharacter(account.Id,real.Id,template,archive).State.DragonTimeAttack!.Milliseconds!=original)
+            throw new InvalidDataException("Dragon best escaped rollback");
+        Score(real,result with {ClearMilliseconds=original-1});
+        var improved=store.LoadCharacter(account.Id,real.Id,template,archive).State.DragonTimeAttack!;
+        if(!improved.Name.AsSpan().SequenceEqual("Renamed"u8) || improved.Milliseconds!=original-1)
+            throw new InvalidDataException("better time did not capture current identity");
+        Score(slow,result);
+        var tiedA=NewRunner(1);var tiedB=NewRunner(2);var tiedC=NewRunner(3);
+        int tied=1000000;
+        Score(tiedC,result with {ClearMilliseconds=tied});
+        time.Advance(1000);Score(tiedB,result with {ClearMilliseconds=tied});Score(tiedA,result with {ClearMilliseconds=tied});
+        for(int n=4;n<=100;n++) Score(NewRunner(n),result with {ClearMilliseconds=tied+n});
+        var board=new PacketReader(new LocalStore(path).DragonRanking(slow.Id,0));
+        if(board.Byte()!=1 || board.Byte()!=100) throw new InvalidDataException("Dragon ranking top 100");
+        var ties=new List<string>();
+        for(int n=0;n<100;n++)
+        {
+            var name=board.Ascii(29);board.Bytes(4);if(board.I32()==tied) ties.Add(name);
+        }
+        if(!ties.SequenceEqual(new[]{"Rank003","Rank001","Rank002"}) || board.I32()!=result.ClearMilliseconds || board.I32()!=102)
+            throw new InvalidDataException("Dragon ranking time, timestamp, character ID or personal rank outside top 100");
+        Console.WriteLine("PASS Dragon ranking: record-time name, slower/equal runs, rollback and improvement, time/ID ties, top 100 and personal rank 102");
+    }
+
+    internal static async Task Run(NativePvfArchive archive, string directory, bool blood=false, bool fight=false,bool hell=false,bool ranking=false)
     {
         using var resources = new NativePvfResources(archive.Path, 1);
         string database = Path.Combine(directory, "native85.db");
@@ -17,8 +224,9 @@ internal static class NativeOrdinaryHellMapSelfTest
         using var log = File.CreateText(Path.Combine(directory, "normal-mode.log"));
         log.AutoFlush = true;
         await using var host = new ServerHost(archive, directory, log);
-        var cases = hell ? new[]{(36,(byte)0,"SealHunter")} : blood ? new[] { (11006,(byte)4,"BloodTemple"),(11007,(byte)8,"Ultimate") }
-            : new[] { (36, (byte)0, "Underfoot"), (44, (byte)11, "IcePalace") };
+        var cases = ranking ? new[]{(3539,(byte)0,"DragonRank")} : hell ? new[]{(36,(byte)0,"SealHunter")} : blood ? new[] { (11006,(byte)4,"BloodTemple"),(11007,(byte)8,"Ultimate") }
+            : new[] { (36, (byte)0, "Underfoot"), (44, (byte)11, "IcePalace"), (3536,(byte)0,"DragonTraining"),
+                (3537,(byte)0,"DragonCave"), (3538,(byte)0,"DragonNest"), (3540,(byte)0,"DragonQuest") };
         foreach (var (id, job, name) in cases)
         {
             var dungeon = resources.Dungeons.Get(id);
@@ -35,6 +243,21 @@ internal static class NativeOrdinaryHellMapSelfTest
             foreach (int quest in (gate.town.JobPermissions.GetValueOrDefault(job) ?? gate.town.Permission).CompletedQuests)
                 flags[quest] = 1;
             var world=resources.WorldMaps.AtArea(resources.Towns,gate.town.Id,gate.area.Id)!;
+            int[] expectedMaps=id switch
+            {
+                3536=>[25275,25276,25277,25278,25279],3537=>[25280,25281,25282,25283,25284],
+                3538=>[25285,25286,25296],3539=>[25292,25293,25297],3540=>[25290,25291],_=>[]
+            };
+            if(expectedMaps.Length>0)
+            {
+                var visibility=world.Dungeons.Single(row=>row.DungeonId==id);
+                if(visibility.InProgress)
+                {
+                    if(visibility.ConditionId!=20727) throw new InvalidDataException("Dragon Nest quest gate changed");
+                    flags[20726]=1;
+                }
+                else flags[visibility.ConditionId]=1;
+            }
             if(hell) foreach(int quest in world.HellQuests) flags[quest]=1;
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString());
             db.Open();
@@ -42,7 +265,8 @@ internal static class NativeOrdinaryHellMapSelfTest
             sql.CommandText = "UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$state WHERE character_id=$id";
             sql.Parameters.AddWithValue("$level", dungeon.MinimumRequiredLevel);
             sql.Parameters.AddWithValue("$id", role.Id);
-            int startingMoney = blood ? 40000 : state.Money;
+            int startingMoney = blood ? 40000 : expectedMaps.Length>0 ? 1000000 : state.Money;
+            if(expectedMaps.Length>0) state=state with {FatigueDayStartUtc=NativeChannelSchedule.Load(directory).DayStart(DateTimeOffset.UtcNow.AddDays(-1))};
             sql.Parameters.AddWithValue("$state", JsonSerializer.Serialize(state with { Money=startingMoney,Village = gate.town.Id,
                 Area = gate.area.Id, ClearedQuests = flags }));
             sql.ExecuteNonQuery();
@@ -58,6 +282,30 @@ internal static class NativeOrdinaryHellMapSelfTest
             await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token);
             await client.Login(account.Login);
             await client.Select();
+            async Task<PacketReader> Rank(byte action,byte partition)
+            {
+                int first=client.Seen.Count;
+                await client.Send(696,[action,partition]);await client.Send(439,[]);await client.ReadUntil(1,439);
+                var response=client.Seen.Skip(first).SingleOrDefault(p=>p.Class==1 && p.Id==696);
+                if(response==null) throw new InvalidDataException("Dragon time attack CMD696 missing response");
+                return new(response.Body);
+            }
+            if(ranking)
+            {
+                var empty=await Rank(1,job);
+                if(empty.Byte()!=1 || empty.Byte()!=0 || empty.I32()!=0 || empty.I32()!=0) throw new InvalidDataException("empty Dragon ranking");
+                foreach(var invalid in new[]{(Action:(byte)0,Job:job),(Action:(byte)1,Job:(byte)12)})
+                {
+                    var refused=await Rank(invalid.Action,invalid.Job);
+                    if(refused.Byte()!=0 || refused.Byte()!=1) throw new InvalidDataException("invalid Dragon ranking query");
+                }
+            }
+            byte[] questId=BitConverter.GetBytes((ushort)20727);
+            if(id==3540)
+            {
+                await client.Send(31,[31,0,..questId]);
+                if((await client.ReadUntil(1,31)).Body[0]!=1) throw new InvalidDataException("Quest 20727 could not be accepted");
+            }
             byte[] travel = NativeTownDirectionWireSelfTest.Area((byte)gate.area.Id, 5);
             travel[0] = (byte)gate.town.Id;
             await client.Send(36, travel);
@@ -70,6 +318,95 @@ internal static class NativeOrdinaryHellMapSelfTest
             pick.Byte((byte)(dungeon.FixedDifficulty ?? 0));
             pick.Byte(hell ? (byte)1 : (byte)0);
             pick.Byte(0);
+            if(expectedMaps.Length>0)
+            {
+                int Passes()=>store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive).State.Items
+                    .Where(i=>i.Location=="main" && i.ItemId==(ranking ? 10002519 : 10002520)).Sum(i=>i.Count);
+                int startPasses=ranking ? 2 : 3;
+                if(Passes()!=startPasses) throw new InvalidDataException("Dragon Nest daily passes missing");
+                int mark=client.Seen.Count;
+                await client.Send(16,pick.ToArray());await client.Send(439,[]);await client.ReadUntil(1,439);
+                var entry=client.Seen.Skip(mark).SingleOrDefault(p=>p.Class==0 && p.Id==29);
+                if(entry==null) throw new InvalidDataException($"Dungeon {id} entry refused; passes {Passes()}, see {Path.Combine(directory,"normal-mode.log")}");
+                if(Passes()!=startPasses) throw new InvalidDataException("Dragon Nest charged before first load");
+                int expectedPasses=startPasses-(dungeon.RequiredItem is {Consume:true} pass ? pass.Count : 0);
+                var dragonRoom=entry.Body;
+                for(byte x=0;x<expectedMaps.Length;x++)
+                {
+                    int expected=expectedMaps[x];
+                    if(BitConverter.ToUInt16(dragonRoom,14)!=expected || dragonRoom[0]!=x || dragonRoom[1]!=0)
+                        throw new InvalidDataException($"Dragon Nest room {x}, map {BitConverter.ToUInt16(dragonRoom,14)}, expected {expected}");
+                    await client.Send(37,new byte[8]);await client.ReadUntil(0,30);
+                    if(Passes()!=expectedPasses) throw new InvalidDataException($"Dungeon {id} pass debit for room {x}");
+                    bool last=x==expectedMaps.Length-1;
+                    if(last && id!=3540)
+                    {
+                        int boss=Enumerable.Range(0,dragonRoom[16]).Select(i=>17+i*16)
+                            .Single(offset=>NativeDungeonKillStatistics.MonsterRole(dragonRoom[offset+13])==3);
+                        using var confirmation=new PacketWriter();confirmation.U16(1);confirmation.U16(BitConverter.ToUInt16(dragonRoom,boss+6));confirmation.U32(0);
+                        await client.Send(117,confirmation.ToArray());await client.ReadUntil(0,31);
+                        break;
+                    }
+                    for(int i=0;i<dragonRoom[16];i++)
+                    {
+                        await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(BitConverter.ToUInt16(dragonRoom,23+i*16),suppressDrops:true));
+                        await client.ReadUntil(0,38);
+                    }
+                    if(last) {await client.ReadUntil(0,31);break;}
+                    await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(x+1,0));dragonRoom=(await client.ReadUntil(0,29)).Body;
+                }
+                var beforeResult=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
+                ushort uid=BitConverter.ToUInt16(client.Seen.Last(p=>p.Class==0 && p.Id==2 && p.Body[0]==0).Body,3);
+                using var result=new PacketWriter();result.Byte(0);result.U16(37);result.Byte(1);result.U16(uid);
+                result.U32(0);result.Byte(95);result.Byte(95);result.I32(1);result.I32(0);result.Zeros(20);result.Byte(0);
+                await client.Send(46,result.ToArray());await client.ReadUntil(0,34);await client.ReadUntil(0,35);
+                var pending=store.PendingDungeonRounds(account.Id,role.Id).Single();
+                await client.Send(69,[]);await client.ReadUntil(1,69);await client.Send(70,[]);await client.ReadUntil(1,70);
+                await client.Send(71,[0,1]);await client.ReadUntil(1,71);await client.Send(71,[1,2]);await client.ReadUntil(1,71);
+                await client.Send(439,[]);await client.ReadUntil(1,439);
+                var round=store.LoadDungeonRound(pending.RunId,archive);
+                var credit=round.Document.Members[0]!;
+                var paid=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
+                if(!round.Settled || round.Document.Cards.Owners[0][1]!=0 || round.Document.Cards.Owners[1][2]!=0 ||
+                    paid.State.Experience!=beforeResult.State.Experience+credit.Experience.Total ||
+                    paid.State.Money!=beforeResult.State.Money+credit.Normal.Gold+credit.Paid.Gold-credit.PaidCost)
+                    throw new InvalidDataException("Dragon Nest persisted clear reward or card selection");
+                await client.Send(71,[1,2]);await client.Send(439,[]);await client.ReadUntil(1,439);
+                var replay=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
+                if(JsonSerializer.Serialize(replay.State)!=JsonSerializer.Serialize(paid.State) || Passes()!=expectedPasses)
+                    throw new InvalidDataException("Dragon Nest repeated card altered inventory");
+                if(ranking)
+                {
+                    var board=await Rank(1,job);
+                    int ms=round.Document.Result.ClearMilliseconds;
+                    if(ms<=0 || board.Byte()!=1 || board.Byte()!=1 || !board.Dstr(29).SequenceEqual(role.Name) ||
+                        board.Byte()!=job || board.Byte()!=beforeResult.Character.FirstGrowType || board.Byte()!=beforeResult.Character.SecondGrowType ||
+                        board.Byte()!=beforeResult.Character.Level || board.I32()!=ms || board.I32()!=ms || board.I32()!=1)
+                        throw new InvalidDataException("Dragon ranking and stored clear disagree");
+                    var other=await Rank(1,1);
+                    if(other.Byte()!=1 || other.Byte()!=0 || other.I32()!=0 || other.I32()!=0) throw new InvalidDataException("Dragon ranking partition");
+                }
+                if(id==3540)
+                {
+                    await client.Send(33,[33,0,..questId,0]);
+                    if((await client.ReadUntil(1,33)).Body[0]!=1) throw new InvalidDataException("Quest 20727 clear report failed");
+                    await client.Send(72,[1,2]);await client.ReadUntil(0,24);
+                    await client.Send(34,[34,0,..questId,255,255,1,0]);
+                    var receipt=(await client.ReadUntil(1,34)).Body;
+                    var submitted=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive).State;
+                    int Quantity(WorldState owner,int item)=>owner.Items.Where(i=>i.Location=="main" && i.ItemId==item).Sum(i=>i.Count);
+                    if(receipt[0]!=1 || submitted.ClearedQuests[20727]!=1 ||
+                        Quantity(submitted,3326)!=Quantity(paid.State,3326)+5 || Quantity(submitted,10002515)!=Quantity(paid.State,10002515)+3)
+                        throw new InvalidDataException($"Quest 20727 turn-in: {Convert.ToHexString(receipt)}");
+                    byte[] followup=BitConverter.GetBytes((ushort)20728);
+                    await client.Send(31,[31,0,..followup]);
+                    if((await client.ReadUntil(1,31)).Body[0]!=1 ||
+                        !store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive).State.ActiveQuests.Any(q=>q.QuestId==20728))
+                        throw new InvalidDataException("Quest 20728 was not persisted after the story dungeon");
+                }
+                Console.WriteLine($"PASS solo dungeon {id}, maps {string.Join(',',expectedMaps)}, last room {(id==3540 ? "CMD39" : "CMD117")}, passes {expectedPasses}, score 95, EXP {credit.Experience.Total}, normal/paid gold {credit.Normal.Gold}/{credit.Paid.Gold}, fee {credit.PaidCost}");
+                continue;
+            }
             await client.Send(16, pick.ToArray());
             if(hell)
             {
@@ -84,6 +421,8 @@ internal static class NativeOrdinaryHellMapSelfTest
                 var seal=scene.Monsters[layout.SealMap].Where(m=>m.HellGroupOrder!=0).ToArray();
                 if(seal.Length==0 || seal.Any(m=>m.HellDifficulty!=scene.HellDifficulty))
                     throw new InvalidDataException("封印房怪物未按难度生成。");
+                VerifySealExit(scene);
+                await VerifySealDrops(archive, directory, scene);
                 Console.WriteLine($"PASS active Hell Party: actual CMD16, consumed pass, seal coordinates {layout.SealX},{layout.SealY}, map {layout.SealMap}, {seal.Length} group members");
                 continue;
             }

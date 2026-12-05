@@ -21,17 +21,17 @@ internal sealed partial class NativeWorldSessions
     private sealed record MachineStore(Binding Owner,MachineOffer Offer);
     private readonly Dictionary<Guid,MachineStore> _machines = [];
 
-    private void MachineNotice(Binding owner,NotificationType type,byte[] body)
+    private void MachineNotice(Binding owner,NotificationType type,byte[] body,Guid? except=null)
     {
         foreach (var peer in _inWorld.Values.Select(v=>v.Member))
-            if (!peer.InDungeon && peer.ServerGroup==owner.ServerGroup && peer.ChannelId==owner.ChannelId &&
+            if (peer.SelectionId!=except && !peer.InDungeon && peer.ServerGroup==owner.ServerGroup && peer.ChannelId==owner.ChannelId &&
                 peer.Village==owner.Village && peer.Area==owner.Area) Notify(peer,type,body);
     }
-    private bool CloseMachine(Guid selection)
+    private bool CloseMachine(Guid selection,Guid? except=null)
     {
         if (!_machines.Remove(selection,out var machine)) return false;
         using var w = new PacketWriter(); w.U16(machine.Owner.WorldUid);
-        MachineNotice(machine.Owner,NotificationType.ENUM_NOTIPACKET_CLOSE_DISJOINT_STORE,w.ToArray());
+        MachineNotice(machine.Owner,NotificationType.ENUM_NOTIPACKET_CLOSE_DISJOINT_STORE,w.ToArray(),except);
         return true;
     }
     internal sealed partial class Selection
@@ -86,8 +86,16 @@ internal sealed partial class NativeWorldSessions
                 if (_binding==null || FindMachine(uid) is not { } m) return new(19);
                 var result=owner.DungeonStore.UseDisjointMachine(owner._inWorld[_binding.SelectionId].Character.Character,
                     owner._inWorld[m.Owner.SelectionId].Character.Character,item,m.Offer.Fee,resources);
+                if (result.Error is 10 or 189)
+                {
+                    if (uid!=worldUid) Notify(m.Owner,NotificationType.ENUM_NOTIPACKET_REQUEST_DISJOINT_ITEM,[0,result.Error]);
+                    if (result.Error==10) owner.CloseMachine(m.Owner.SelectionId,_binding.SelectionId);
+                    return result;
+                }
                 if (result.Merchant != null && uid!=worldUid)
                 {
+                    if(NativeExpertProgressNotice.Create(m.Owner.SelectionId,result.Merchant,result.Progress,resources) is { } progress)
+                        m.Owner.Queue.TryWrite(progress);
                     using var w=new PacketWriter(); w.Byte(1); w.I32(result.Merchant.State.Money); w.I32(result.Merchant.State.DisjointEndurance);
                     Notify(m.Owner,NotificationType.ENUM_NOTIPACKET_REQUEST_DISJOINT_ITEM,w.ToArray());
                     m.Owner.Queue.TryWrite(new NativeTradeInventoryReload(m.Owner.SelectionId));

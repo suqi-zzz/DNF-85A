@@ -37,6 +37,16 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         internal int WinningSide { get; set; } = -1;
         internal NativePvpRating? Rating { get; set; }
         internal HashSet<Guid> Dead { get; } = [];
+        internal int[] DeathmatchKills { get; } = new int[8];
+        internal int[] DeathmatchDeaths { get; } = new int[8];
+        internal int[] BattleTeams { get; } = new int[8];
+        internal Dictionary<Guid, ITimer> Revivals { get; } = [];
+        internal HashSet<Guid> FightRequests { get; } = [];
+        internal HashSet<int> Fighters { get; } = [];
+        internal int[] RelaySequence { get; } = new int[8];
+        internal int[] RelayKills { get; } = new int[8];
+        internal ITimer? RelayTimer { get; set; }
+        internal bool Deathmatch => BattleMode is 4 or 5;
         internal Dictionary<Guid, NativePvpResult> RankReports { get; } = [];
         internal byte State { get; set; } = 1;
         internal bool Settled { get; set; }
@@ -184,10 +194,15 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         }
     }
 
-    private static void BeginRound(Match match, byte mode)
+    private void BeginRound(Match match, byte mode)
     {
         match.State = 2;
         match.BattleMode = mode;
+        Array.Clear(match.DeathmatchKills);
+        Array.Clear(match.DeathmatchDeaths);
+        Array.Clear(match.RelaySequence);
+        Array.Clear(match.RelayKills);
+        match.Fighters.Clear();
         match.StartCount = match.Confirmed.Count;
         var sides = new int[match.Members.Length];
         var grades = new byte[match.Members.Length];
@@ -197,7 +212,9 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
             { sides[seat] = Side(match, seat); grades[seat] = participant.Grade; }
             else sides[seat] = -1;
         }
+        Array.Copy(sides,match.BattleTeams,sides.Length);
         match.Rating = new(sides, grades);
+        if (mode == 3) ScheduleRelayTurn(match,true);
     }
 
     internal byte SetReady(Guid selection, bool ready, NativePvpBattleRules currentRules)
@@ -243,10 +260,11 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         {
             if (!_matched.TryGetValue(selection, out var match) || match.Room == null || match.State != 2) return 0;
             if (match.RankRequested) return 0;
-            if (match.BattleMode is not (1 or 2)) return 19;
+            if (match.BattleMode is < 1 or > 5) return 19;
             var occupied = OccupiedSeats(match);
             // The native test compares all eight wire scores, including unused seats.
-            if (scores.Any(score => score != scores[0]))
+            if (match.Deathmatch) match.WinningSide = DeathmatchWinner(match, occupied);
+            else if (scores.Any(score => score != scores[0]))
             {
                 int lowest = int.MaxValue;
                 int winner = 0;
@@ -261,6 +279,8 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
                 match.WinningSide = winner;
             }
             match.RankRequested = true;
+            CancelRelayTurn(match);
+            CancelRevivals(match);
             foreach (int seat in occupied)
                 match.Occupant(seat).SendRoomPacket?.Invoke(match.Token,
                     new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REQ_PVP_RANK, []));
@@ -274,14 +294,28 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         {
             if (!_matched.TryGetValue(selection, out var match) || match.Room == null) return 0;
             if (match.State != 2) return 19;
-            if (match.BattleMode is not (1 or 2)) return 19;
-            if (!match.Dead.Add(selection)) return 18;
+            if (match.BattleMode is < 1 or > 5) return 19;
+            if (match.Dead.Contains(selection)) return 18;
+            if (match.RankRequested) return 19;
+            match.Dead.Add(selection);
             int dead = Array.FindIndex(match.Members, m => m?.Selection == selection);
             int killer = Array.FindIndex(match.Members, m => m != null && m.Uid == killerUid && match.Confirmed.ContainsKey(m.Selection));
             var death = new NativePacket(0, (ushort)NotificationType.ENUM_NOTIPACKET_DIE_PVP_CHARACTER,
                 [(byte)dead, unchecked((byte)killer)]);
             var occupied = OccupiedSeats(match);
+            if (match.Deathmatch)
+            {
+                match.DeathmatchDeaths[dead]++;
+                if (killer >= 0) match.DeathmatchKills[killer]++;
+            }
+            if (match.BattleMode == 3)
+            {
+                match.Fighters.Remove(dead);
+                if (killer >= 0) match.RelayKills[killer]++;
+            }
             bool rank = RequestRankIfDecided(match, occupied);
+            if (match.Deathmatch && !rank) ScheduleRevival(match, selection, dead);
+            if (match.BattleMode == 3 && !rank) ScheduleRelayTurn(match,false);
             foreach (int i in occupied)
             {
                 var send = match.Occupant(i).SendRoomPacket;
@@ -298,7 +332,7 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         lock (_gate)
         {
             if (!_matched.TryGetValue(selection, out var match) || match.State != 2 || match.Settled || !match.RankRequested ||
-                !match.Confirmed.ContainsKey(selection) || match.BattleMode is not (1 or 2) ||
+                !match.Confirmed.ContainsKey(selection) || match.BattleMode is < 1 or > 5 ||
                 match.RankReports.ContainsKey(selection)) return;
             var occupied = OccupiedSeats(match);
             bool complete = occupied.All(i => match.Occupant(i).Selection == selection || match.RankReports.ContainsKey(match.Occupant(i).Selection));
@@ -316,10 +350,11 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         var awards = new List<NativePvpScoreAward>();
         int left = occupied.Count(i => match.Team(i) == 1);
         bool duel = match.StartCount == 2 || (left == 1 && occupied.Length - left == 1);
-        var category = match.BattleMode == 1 ? NativePvpScoreMode.Individual :
+        var category = match.BattleMode == 3 ? NativePvpScoreMode.Relay : match.BattleMode is 1 or 4 ? NativePvpScoreMode.Individual :
             duel ? NativePvpScoreMode.Duel : NativePvpScoreMode.Team;
-        int[] ranking = occupied.OrderByDescending(i => stats(i).BattleScore).ToArray();
-        var changes = match.Rating!.Changes(match.WinningSide, match.BattleMode == 2);
+        int[] ranking = occupied.OrderByDescending(i => match.Deathmatch ? match.DeathmatchKills[i] : stats(i).BattleScore).ToArray();
+        var changes = match.Rating!.Changes(match.WinningSide, match.BattleMode is 2 or 3 or 5);
+        int sweep = RelaySweep(match, occupied);
         bool winnerPresent = occupied.Any(i => Side(match, i) == match.WinningSide);
         for (int rank = 0; rank < ranking.Length; rank++)
         {
@@ -331,7 +366,7 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
             if (match.BattleRules.PaysWinPoints)
             {
                 int count = match.StartCount;
-                if (match.BattleMode == 1)
+                if (match.BattleMode is 1 or 4)
                     points = won ? count + 1 : rank == 0 ? 1 : (count + 1) >> rank;
                 else
                 {
@@ -340,8 +375,12 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
                 }
                 if (won) points++; // CUser::add_pvp_result
             }
-            awards.Add(new(match.Confirmed[player].CharacterId, category, won, winnerPresent && !won, Math.Max(0, stats(seat).Kills),
-                points, changes[seat], match.BattleRules));
+            int delta = changes[seat];
+            if (sweep >= 0 && match.Team(seat) == match.Team(sweep))
+                delta += delta * 5 * left / 100;
+            awards.Add(new(match.Confirmed[player].CharacterId, category, won, winnerPresent && !won,
+                match.BattleMode == 3 ? match.RelayKills[seat] : match.Deathmatch ? match.DeathmatchKills[seat] : Math.Max(0, stats(seat).Kills),
+                points, delta, match.BattleRules));
         }
         return awards;
     }
@@ -358,9 +397,11 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
             var wallet = wallets.Single(w => w.Character == match.Confirmed[member.Selection].CharacterId);
             var stats = match.RankReports[member.Selection];
             match.Confirmed[member.Selection] = match.Confirmed[member.Selection] with { Grade = wallet.Record.Grade };
-            ranked.Add(new((byte)seat, member.Uid, stats.BattleScore, stats.Kills, Side(match, seat) == match.WinningSide, wallet));
+            ranked.Add(new((byte)seat, member.Uid, stats.BattleScore, stats.Kills, Side(match, seat) == match.WinningSide, wallet,
+                match.DeathmatchKills[seat],match.DeathmatchDeaths[seat]));
         }
-        var publishedRanking = ranked.OrderByDescending(player => player.Score).ToArray();
+        var publishedRanking = ranked.OrderByDescending(player => match.Deathmatch ? player.DeathmatchKills : player.Score).ToArray();
+        int sweep = RelaySweep(match,occupied);
         foreach (var player in publishedRanking)
         {
             var member = match.Occupant(player.Seat);
@@ -369,14 +410,61 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
             member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REMATCH_REMAIN_COUNT, remaining.ToArray()));
             member.SendWinPoints?.Invoke(match.Token, player.Wallet, match.BattleRules.Grades);
             member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_END_PVP,
-                NativePvpRoomPackets.End(player, publishedRanking, match.BattleRules.Grades)));
+                NativePvpRoomPackets.End(player, publishedRanking, match.BattleRules.Grades,
+                    sweep < 0 ? ushort.MaxValue : match.Occupant(sweep).Uid,
+                    match.BattleMode == 3 ? (byte)match.RelayKills[player.Seat] : byte.MaxValue)));
         }
     }
 
     private static int[] OccupiedSeats(Match match) => Enumerable.Range(0, match.Members.Length)
         .Where(i => match.Members[i] is { } member && match.Confirmed.ContainsKey(member.Selection)).ToArray();
 
-    private static int Side(Match match, int seat) => match.BattleMode == 1 ? seat : match.Team(seat);
+    private static int Side(Match match, int seat) => match.BattleMode is 1 or 4 ? seat : match.Team(seat);
+
+    private void ScheduleRevival(Match match, Guid selection, int seat)
+    {
+        ITimer? timer = null;
+        timer = (clock ?? TimeProvider.System).CreateTimer(_ =>
+        {
+            lock (_gate)
+            {
+                if (match.Revivals.GetValueOrDefault(selection) != timer) return;
+                match.Revivals.Remove(selection);
+                timer!.Dispose();
+                if (match.State != 2 || match.RankRequested || !match.Confirmed.ContainsKey(selection) || !match.Dead.Remove(selection)) return;
+                var packet = new NativePacket(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_REVIVE,
+                    [(byte)seat, (byte)(NativeLibcRandom.Shared.NextInt31() % 256)]);
+                foreach (int index in OccupiedSeats(match)) match.Occupant(index).SendRoomPacket?.Invoke(match.Token,packet);
+            }
+        },null,TimeSpan.FromSeconds(3),Timeout.InfiniteTimeSpan);
+        match.Revivals.Add(selection,timer);
+    }
+
+    private static void CancelRevivals(Match match)
+    {
+        foreach (var timer in match.Revivals.Values) timer.Dispose();
+        match.Revivals.Clear();
+    }
+
+    private static int DeathmatchWinner(Match match, int[] occupied)
+    {
+        if (match.BattleMode == 4) return occupied.MaxBy(i=>match.DeathmatchKills[i]);
+        int difference = occupied.Sum(i => (match.Team(i)==1 ? 1 : -1)*match.DeathmatchKills[i]);
+        if (difference == 0)
+            difference = occupied.Where(i => !match.Dead.Contains(match.Occupant(i).Selection)).Sum(i=>match.Team(i)==1 ? 1 : -1);
+        return difference > 0 ? 1 : difference < 0 ? 2 : 1 + (NativeLibcRandom.Shared.NextInt31() & 1);
+    }
+
+    private static bool DeathmatchFinished(Match match, int[] occupied)
+    {
+        if (match.BattleMode == 4) return occupied.Length <= 1 ||
+            match.DeathmatchKills.Max() >= Math.Max(2, occupied.Length - 1);
+        int size = occupied.Count(i=>match.Team(i)==1);
+        if (size * 2 != occupied.Length) return true;
+        int target = size switch { 1 => 2, 2 => 5, 3 => 8, 4 => 10, _ => 0 };
+        return Enumerable.Range(1,2).Any(team => Enumerable.Range(0,match.BattleTeams.Length)
+            .Where(i=>match.BattleTeams[i]==team).Sum(i=>match.DeathmatchKills[i])>=target);
+    }
 
     private static void CancelDeadline(Match match)
     {
@@ -515,6 +603,7 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         publishChannel?.Invoke(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_STATE, state);
         match.Dead.Clear();
         match.Ready.Clear();
+        match.FightRequests.Clear();
         match.RankReports.Clear();
         match.EndConfirmations.Clear();
         match.Choices.Clear();
@@ -533,12 +622,17 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         {
             1 => live.Length == 1,
             2 or 3 => live.Length > 0 && live.All(i => match.Team(i) == match.Team(live[0])),
-            4 => occupied.Length == 1,
-            5 => occupied.Length > 0 && occupied.All(i => match.Team(i) == match.Team(occupied[0])),
+            4 or 5 => DeathmatchFinished(match, occupied),
             _ => false
         };
         match.RankRequested = decided;
-        if (decided && live.Length > 0) match.WinningSide = Side(match, live[0]);
+        if (decided) CancelRelayTurn(match);
+        if (decided && match.Deathmatch)
+        {
+            CancelRevivals(match);
+            if (occupied.Length > 0) match.WinningSide = DeathmatchWinner(match, occupied);
+        }
+        else if (decided && live.Length > 0) match.WinningSide = Side(match, live[0]);
         return decided;
     }
 
@@ -563,9 +657,13 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         }
         _matched.Remove(selection);
         match.Confirmed.Remove(selection);
+        if (match.Revivals.Remove(selection,out var revival)) revival.Dispose();
+        bool activeRelay = match.Fighters.Remove(seat);
+        match.FightRequests.Remove(selection);
         if (match.Confirmed.Count == 0)
         {
             CancelDeadline(match);
+            CancelRelayTurn(match);
             _rooms.Remove(room);
             return;
         }
@@ -574,6 +672,7 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
         bool managerLeft = seat == match.ManagerSeat;
         if (managerLeft) match.ManagerSeat = (byte)occupied[0];
         bool requestRank = match.State == 2 && RequestRankIfDecided(match, occupied);
+        if (activeRelay && !match.RankRequested && match.State == 2) ScheduleRelayTurn(match,false);
         foreach (int i in occupied)
         {
             var send = match.Occupant(i).SendRoomPacket;

@@ -24,6 +24,12 @@ internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Na
     internal int BlacklistPoints { get; init; }
     internal uint BlacklistSince { get; init; }
     internal NativePvpRecord PvpRecord { get; init; }
+    internal int GuildExperienceSkillLevel { get; init; }
+    internal int ContractSkillLevels { get; init; }
+    internal long GrowthContractUntil { get; init; }
+    internal NativePremiumProduct? GrowthContract(NativePvfArchive archive,long now) =>
+        GrowthContractUntil>now ? NativeCeraCatalog.For(archive).GrowthContract : null;
+    internal IReadOnlyDictionary<string,int>? ContractEquipmentLevels { get; init; }
     internal int FirstGrowType => unchecked((sbyte)(GrowType << 4)) >> 4;
     internal int SecondGrowType => unchecked((sbyte)(GrowType * 2)) >> 5;
 }
@@ -179,6 +185,17 @@ internal sealed partial class LocalStore
                 departed INTEGER NOT NULL DEFAULT 0) STRICT;
             CREATE TABLE IF NOT EXISTS native_guild_finance(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id),
                 fund INTEGER NOT NULL DEFAULT 0 CHECK(fund>=0), level INTEGER NOT NULL DEFAULT 1) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_agit(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id) ON DELETE CASCADE,
+                level INTEGER NOT NULL CHECK(level>0), capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 120)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_war_points(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id) ON DELETE CASCADE,
+                points INTEGER NOT NULL CHECK(points BETWEEN 0 AND 4294967295)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_cargo(guild_id INTEGER NOT NULL REFERENCES native_guild_agit(guild_id) ON DELETE CASCADE,
+                slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 119), record BLOB NOT NULL CHECK(length(record)=53),
+                PRIMARY KEY(guild_id,slot)) STRICT;
+            CREATE TABLE IF NOT EXISTS native_guild_cargo_log(id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL REFERENCES native_guild_agit(guild_id) ON DELETE CASCADE,
+                created INTEGER NOT NULL, behavior INTEGER NOT NULL, name BLOB NOT NULL,
+                item INTEGER NOT NULL, quantity INTEGER NOT NULL, options BLOB NOT NULL CHECK(length(options)=14)) STRICT;
             CREATE TABLE IF NOT EXISTS native_guild_progress(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id),
                 experience INTEGER NOT NULL DEFAULT 0 CHECK(experience>=0), skill_points INTEGER NOT NULL DEFAULT 0 CHECK(skill_points>=0)) STRICT;
             CREATE TABLE IF NOT EXISTS native_guild_profile(guild_id INTEGER PRIMARY KEY REFERENCES native_guild(id) ON DELETE CASCADE,
@@ -291,6 +308,16 @@ internal sealed partial class LocalStore
                 if (words.GetBoolean(1)) _mailWords.Add(word);
             }
         InitializeCeraSchema(db, migration);
+        using (var cargoSchema = db.CreateCommand())
+        {
+            cargoSchema.Transaction = migration;
+            cargoSchema.CommandText = "SELECT COUNT(*) FROM pragma_table_info('native_guild_cargo') WHERE name='document'";
+            if ((long)cargoSchema.ExecuteScalar()! == 0)
+            {
+                cargoSchema.CommandText = "ALTER TABLE native_guild_cargo ADD COLUMN document TEXT CHECK(document IS NULL OR json_valid(document))";
+                cargoSchema.ExecuteNonQuery();
+            }
+        }
         var ceraParameter = LoadEventParameter(db, migration, 17);
         CeraBonusRate = ceraParameter is > 1000 ? 0 : ceraParameter;
         ClearRewardEvents = new(LoadEventParameter(db, migration, 16).HasValue,

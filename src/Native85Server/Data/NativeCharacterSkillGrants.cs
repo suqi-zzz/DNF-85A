@@ -88,16 +88,24 @@ internal sealed class NativeCharacterSkillGrants
 
     internal IReadOnlyDictionary<byte, int> Mandatory(LoadedCharacter loaded)
     {
-        byte job = loaded.Character.Job;
+        var result = new Dictionary<byte,int>();
+        foreach (var (id,level) in GrantedSkills(loaded.Character,includeInitial:true))
+            result[id] = Math.Max(level,result.GetValueOrDefault(id));
+        return result;
+    }
+
+    private IEnumerable<(byte Id,int Level)> GrantedSkills(LocalCharacter character,bool includeInitial)
+    {
+        byte job = character.Job;
         var groups = GetGroups(job);
-        int first = loaded.Character.FirstGrowType, second = loaded.Character.SecondGrowType;
+        int first = character.FirstGrowType, second = character.SecondGrowType;
         if (first is < 0 or > 5 || second is < 0 or > 2) throw new InvalidDataException("角色转职/觉醒类型超出原生技能表范围。");
         var selected = new List<(byte Id, int Level)>();
-        selected.AddRange(groups.GetValueOrDefault((0, 0), []));
+        if (includeInitial) selected.AddRange(groups.GetValueOrDefault((0, 0), []));
         selected.AddRange(groups.GetValueOrDefault((first + 1, 0), []));
         for (int stage = 1; stage <= second; stage++) selected.AddRange(groups.GetValueOrDefault((first + 1, stage), []));
         var firstAwakening = groups.GetValueOrDefault((first + 1, 1), []).Select(pair => pair.Id).ToHashSet();
-        var result = new Dictionary<byte, int>(); var skills = NativeSkillCatalog.For(_archive);
+        var skills = NativeSkillCatalog.For(_archive);
         foreach (var (id, givenLevel) in selected)
         {
             int level = givenLevel;
@@ -105,11 +113,10 @@ internal sealed class NativeCharacterSkillGrants
             {
                 var skill = skills.Find(job, id);
                 if (skill?.Active == true && skill.Learning.FixedLevel != null)
-                    level = skill.Learning.FixedGiveLevel(loaded.Character.Level, first, second, givenLevel);
+                    level = skill.Learning.FixedGiveLevel(character, givenLevel);
             }
-            result[id] = Math.Max(level, result.GetValueOrDefault(id));
+            yield return (id,level);
         }
-        return result;
     }
 
     internal WorldState ReconcileAwakening(LocalCharacter character, WorldState state)
@@ -127,6 +134,8 @@ internal sealed class NativeCharacterSkillGrants
 
     internal WorldState ReconcileOwnedSkills(LocalCharacter character, WorldState state, List<NativeTreeRefund>? refunds)
     {
+        // A fixed awakening rank granted by a contract never cost SP. Normalize it before paid refunds.
+        state = ReconcileAwakening(character,state);
         var catalog = NativeSkillCatalog.For(_archive);
         var profession = NativeExpertJobCatalog.For(_archive);
         int expertLevel = profession.Level(character.Level, state.ExpertJobType, state.ExpertJobExperience);
@@ -145,7 +154,7 @@ internal sealed class NativeCharacterSkillGrants
                 // Native checkOverLevelSkill ends this tree at an unknown definition.
                 if (skill == null) break;
                 var rules = skill.Learning;
-                int cap = rules.OwnedMaximum(character.Level, first, second);
+                int cap = rules.OwnedMaximum(character.Level + character.ContractSkillLevels, first, second);
                 if (cap == -1) { slots.Remove(owned.Slot); continue; }
                 if (!profession.IsGivenSkill(state.ExpertJobType, owned.Id)
                     && rules.Prerequisites.Any(p => catalog.Get(character.Job, p.Skill)
@@ -153,13 +162,7 @@ internal sealed class NativeCharacterSkillGrants
                     cap = 0;
                 cap = Math.Max(cap, minimums.GetValueOrDefault(owned.Id));
                 if (owned.Level <= cap) continue;
-                int returned = 0;
-                for (int rank = cap + 1; rank <= owned.Level; rank++)
-                {
-                    int cost = rules.Cost(rank - 1, rank, first, second);
-                    if (cost < 0) break;
-                    returned = checked(returned + cost);
-                }
+                int returned = RankCost(rules,cap,owned.Level,character);
                 var row = new NativeSkillReturn(owned.Id, owned.Level - cap, rules.Special ? 0 : returned, rules.Special ? returned : 0);
                 rows.Add(row);
                 sp = checked(sp + row.Sp); sfp = checked(sfp + row.Sfp);
@@ -187,6 +190,57 @@ internal sealed class NativeCharacterSkillGrants
             InactiveSkillTree = InitialDungeonTree(owner,template) };
     }
 
+    private static int RankCost(NativeSkillLearning rules,int freeLevel,int level,LocalCharacter character)
+    {
+        int spent = 0;
+        for (int rank = freeLevel + 1; rank <= level; rank++)
+        {
+            int cost = rules.Cost(rank - 1,rank,character.FirstGrowType,character.SecondGrowType);
+            if (cost < 0) break;
+            spent = checked(spent + cost);
+        }
+        return spent;
+    }
+
+    internal WorldSkillTree RestoreLetheTree(LocalCharacter character,WorldState state,int index)
+    {
+        byte flag = index == 0 ? state.OneDayLetheState : state.OneDayLetheSecondState;
+        var current = state.GetSkillTree(index);
+        if (flag is not (1 or 2)) return current;
+        var backup = (index == 0 ? state.OneDayLetheBackup : state.OneDayLetheSecondBackup)
+            ?? throw new InvalidDataException($"遗忘契约恢复技能树 {index} 缺少状态 {flag} 的备份。");
+        if (state.DungeonSkillData != null) return backup;
+
+        var minimums = Mandatory(new(character,state));
+        var catalog = NativeSkillCatalog.For(_archive);
+        int sp = BaseSp(character.Level);
+        int sfp = character.Level > 49 ? character.Level - 49 : current.Sfp;
+        foreach (var owned in backup.Skills.OrderBy(s=>s.Slot))
+        {
+            var rules = catalog.Get(character.Job,owned.Id).Learning;
+            int spent = RankCost(rules,minimums.GetValueOrDefault(owned.Id),owned.Level,character);
+            if (rules.Special) sfp = Math.Max(0,sfp-spent);
+            else sp = Math.Max(0,sp-spent);
+        }
+        var restored = backup with { Sp=sp, Sfp=sfp };
+        if (character.FirstGrowType == 0 && character.SecondGrowType == 0) return restored;
+        var slots = backup.Skills.ToDictionary(skill => (int)skill.Slot);
+        var occupied = slots.Keys.ToHashSet();
+        foreach (var (id,level) in GrantedSkills(character,includeInitial:false))
+        {
+            var skill = catalog.Get(character.Job,id);
+            if (level == 0 || skill.IsMastered(slots,1,checkExtensionBeforeGroup:true)) continue;
+            int slot = skill.FindFreeSlot(character.Job,occupied);
+            if (slot < 0) continue;
+            slots.Add(slot,new WorldSkill((byte)slot,id,checked((byte)level)));
+            occupied.Add(slot);
+        }
+        return slots.Count == backup.Skills.Length ? restored : restored with { Skills=slots.Values.OrderBy(s=>s.Slot).ToArray() };
+    }
+
+    private int BaseSp(int level) =>
+        Enumerable.Range(1,level).Sum(rank => NativeCharacterInitialData.SpAtLevelUp(_archive,rank));
+
     internal WorldSkillTree InitialDungeonTree(LoadedCharacter owner, CharacterTemplate template)
     {
         var character = owner.Character;
@@ -202,7 +256,7 @@ internal sealed class NativeCharacterSkillGrants
         int professionLevel = profession.Level(character.Level, owner.State.ExpertJobType, owner.State.ExpertJobExperience);
         var expertGrants = profession.GivenSkills(owner.State.ExpertJobType).Select(id => (id, professionLevel));
         skills = ApplyGrants(character, skills, expertGrants);
-        int sp = Enumerable.Range(1, character.Level).Sum(level => NativeCharacterInitialData.SpAtLevelUp(_archive, level));
+        int sp = BaseSp(character.Level);
         return new(skills,sp,Math.Max(0,character.Level-49));
     }
 
@@ -258,8 +312,7 @@ internal sealed class NativeCharacterSkillGrants
         {
             var definition = catalog.Find(character.Job, id);
             if (definition == null || (fixedAwakeningOnly && (!definition.Active || definition.Learning.FixedLevel == null))) continue;
-            byte target = checked((byte)(fixedAwakeningOnly ? definition.Learning.FixedGiveLevel(character.Level,
-                character.FirstGrowType, character.SecondGrowType, minimum) : minimum));
+            byte target = checked((byte)(fixedAwakeningOnly ? definition.Learning.FixedGiveLevel(character, minimum) : minimum));
             var owned = skills.Where(skill => skill.Id == id).MinBy(skill => skill.Slot);
             if ((owned?.Level ?? 0) == target) continue;
             if (owned != null)

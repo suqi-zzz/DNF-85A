@@ -7,6 +7,20 @@ internal sealed record NativePacket(byte Class, ushort Id, byte[] Body);
 
 internal static class WorldPackets
 {
+    internal static IEnumerable<NativePacket> LetheTreeChanges(WorldState before, WorldState after)
+    {
+        int count = after.SkillTreeIndex == -1 ? 1 : 2;
+        for (byte tree = 1; tree <= count; tree++)
+        {
+            byte prior = tree == 1 ? before.OneDayLetheState : before.OneDayLetheSecondState;
+            byte current = tree == 1 ? after.OneDayLetheState : after.OneDayLetheSecondState;
+            if (current == 1 && prior != 1)
+                yield return new(0, (ushort)NotificationType.ENUM_NOTIPACKET_ONE_DAY_LETHE_INIT, [2, tree]);
+            else if (prior == 1 && current == byte.MaxValue)
+                yield return new(0, (ushort)NotificationType.ENUM_NOTIPACKET_ONE_DAY_LETHE_INIT, [1, tree]);
+        }
+    }
+
     internal static IReadOnlyList<NativePacket> Enter(LoadedCharacter loaded, ushort uid, ChannelDefinition channel,
         LocalAccount account, NativeTownDefinition town, NativeQuestCatalog quests, NativeSkillCatalog skills, NativePvpGrades grades,
         byte[]? pvpRooms,
@@ -162,7 +176,7 @@ internal static class WorldPackets
         w.U16(unchecked((ushort)first.Sp)); w.U16(unchecked((ushort)second.Sp));
         w.U16(unchecked((ushort)first.Sfp)); w.U16(unchecked((ushort)second.Sfp));
         w.I32(0); w.I32(hunting.AccelerationBonus); w.I32(0); // PvP, fatigue acceleration, Seria
-        w.I32(hunting.WeekendBonus); w.I32(0); w.I32(0); w.I32(0);
+        w.I32(hunting.WeekendBonus); w.I32(hunting.PremiumBonus); w.I32(0); w.I32(0);
         return w.ToArray();
     }
 
@@ -387,7 +401,7 @@ internal static class WorldPackets
                 w.I32(monster.SpawnOrder);
                 w.U16(pair.Key);
                 w.I32(monster.Id); w.Byte(monster.Level); w.Byte(monster.Kind);
-                w.Byte(monster.SpecialObjectIndex.HasValue || monster.HellGroupOrder!=0 ? (byte)1 : (byte)0);
+                w.Byte(monster.IsSpecialMapActor ? (byte)1 : (byte)0);
                 w.Byte(monster.SpecialObjectIndex.GetValueOrDefault());
             }
             var groundItems = room.GroundItems.Snapshot;
@@ -398,7 +412,8 @@ internal static class WorldPackets
             {
                 if (!groundItem.AmplifierResolved || groundItem.AmplifyType != groundItem.Item.DisplayAmplifyType
                     || groundItem.AmplifyValue != groundItem.Item.DisplayAmplifyValue
-                    || !groundItem.PlayerDropped && ((groundItem.Item.Attributes & 0xE0) != 0 || groundItem.Item.SealState != 0)
+                    || !groundItem.PlayerDropped && ((groundItem.Item.Attributes & 0xE0) != 0 ||
+                        groundItem.Item.SealState > (groundItem.Item.Stackable ? 0 : 1))
                     || groundItem.Item.Count <= 0)
                     throw new InvalidDataException($"Tutorial ground item {groundItem.UniqueId} requires an unsupported START_MAP item owner.");
                 w.Byte(unchecked((byte)groundItem.PacketValue01)); // object action index; monster drops keep the native zero

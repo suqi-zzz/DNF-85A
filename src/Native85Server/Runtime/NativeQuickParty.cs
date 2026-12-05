@@ -113,7 +113,7 @@ internal sealed partial class NativeWorldSessions
             if (owner._recruitments.Count >= ushort.MaxValue) { owner.EndQuickPool(pool,true);return 4; }
             while(owner._nextPartyId==ushort.MaxValue || owner._recruitments.ContainsKey(owner._nextPartyId))
                 owner._nextPartyId=unchecked((ushort)(owner._nextPartyId+1));
-            var joined=new Recruitment(owner._nextPartyId++,members[0],new(1,[],4,pool.Dungeon,pool.Difficulty));
+            var joined=new Recruitment(owner._nextPartyId++,members[0],new(1,[],4,pool.Dungeon,pool.Difficulty)) { QuickMatched = true };
             for(int seat=1;seat<members.Length;seat++) joined.Seats[seat]=members[seat];
             var dungeon=new PartyDungeon(pool.Lease.Retain(),members.Select(m=>m.Member.SelectionId));
             bool attached=false;

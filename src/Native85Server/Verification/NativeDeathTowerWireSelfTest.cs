@@ -40,7 +40,9 @@ internal static class NativeDeathTowerWireSelfTest
         NativePvfFixture.Write(source, archivePath, files);
         using var settings = new NativePvfResources(archivePath, 1);
         string database = Path.Combine(directory, "native85.db");
-        var store = new LocalStore(database);
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        TimeProvider towerTime=settlement ? TimeProvider.System : clock;
+        var store = new LocalStore(database,towerTime);
         var account = store.Login("tower-wire", 20, 1);
         var template = settings.Templates[11];
         Check(store.Create(account, "TowerWire"u8.ToArray(), template) == 0);
@@ -76,8 +78,13 @@ internal static class NativeDeathTowerWireSelfTest
             Items=state.Items.Where(i => i.ItemId != ticket).ToArray() });
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var log = new StringWriter();
-        await using var host = new ServerHost(settings.Archive, directory, log);
+        string live=Path.Combine(directory,"live-tower.pvf");
+        File.Copy(archivePath,live);
+        using var startup=new NativePvfArchive(live);
+        await using var host = new ServerHost(startup, directory, log,towerTime);
+        startup.Dispose();
         var channel = settings.Channels.Single(c => c.ChannelId == 11);
+        if(!settlement) await VerifyInvitationLevel(store,settings,db,host,channel,deadline.Token);
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token);
         await client.Login(account.Login);
         await client.Select();
@@ -91,8 +98,14 @@ internal static class NativeDeathTowerWireSelfTest
         var failure = await client.ReadUntil(1, 16);
         if (!failure.Body.AsSpan().StartsWith(new byte[] {0,17,0}))
             throw new InvalidDataException("塔门票不足应答 " + Convert.ToHexString(failure.Body) + " " + log);
-        var inventory = LocalStore.InsertNativeItems(Reload(), [(ticket, 3)], NativeItemCatalog.For(settings.Archive));
-        Seed(inventory.State);
+        if(settlement) Seed(LocalStore.InsertNativeItems(Reload(),[(ticket,3)],NativeItemCatalog.For(settings.Archive)).State);
+        else
+        {
+            int beforeDay=client.Seen.Count;
+            clock.Advance(86400000);await client.Send(439,[]);await client.ReadUntil(1,439);
+            Check(Reload().Items.SingleOrDefault(i=>i.ItemId==ticket)?.Count==3);
+            Check(HasStackNotice(client,beforeDay,ticket,3));
+        }
         var enter = client.Encode(16, select);
         await client.Write(enter);
         var info = new PacketReader((await client.ReadUntil(0, 142)).Body);
@@ -107,6 +120,12 @@ internal static class NativeDeathTowerWireSelfTest
             uids.Add(floor.U16());
             Check(floor.I32() == 55001);
             floor.I32(); // Four one-byte monster attributes.
+        }
+        if(!settlement)
+        {
+            var revisions=new Dictionary<string,byte[]>(files){[dgn]=NativePvfFixture.ChangeAfter(source,dgn,"[required item]",2,1,changed.ToArray())};
+            string next=Path.Combine(directory,"one-ticket.pvf");
+            NativePvfFixture.Write(source,next,revisions);File.Move(next,live,true);
         }
         await client.Write(enter);
         await client.Send(37, new byte[8]); await client.ReadUntil(1,37); await client.ReadUntil(0,30);
@@ -187,7 +206,88 @@ internal static class NativeDeathTowerWireSelfTest
         await client.Send(42, []); await client.ReadUntil(0, 23);
         Check(!Reload().InDeathTower && !Reload().Items.Any(i => i.ItemId == 6500));
         Check(Reload().Fatigue == state.Fatigue);
+        int afterTower=client.Seen.Count;
+        clock.Advance(86400000);await client.Send(439,[]);await client.ReadUntil(1,439);
+        Check(Reload().Items.Single(i=>i.ItemId==ticket).Count==3 && HasStackNotice(client,afterTower,ticket,3));
+        await client.Send(36,move);await client.Send(439,[]);await client.ReadUntil(1,439);
+        await client.Send(15,[]);await client.ReadUntil(0,27);await client.Send(16,select);await client.ReadUntil(0,143);
+        Check(Reload().Items.Single(i=>i.ItemId==ticket).Count==2);
+        using var published=new NativePvfArchive(live);
+        Console.WriteLine($"PASS tower daily refill, old entry cost two, new entry cost one; PVFs {settings.Archive.ContentHash}/{published.ContentHash}");
         Console.WriteLine("PASS death tower ticket, three committed kills, replay rejection, second floor and town return");
+    }
+
+    private static bool HasStackNotice(NativeNetworkRecoverySelfTest.Client client,int mark,int id,int count) =>
+        client.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id==14 && p.Body.Length>=13 && p.Body[0]==0 &&
+            BitConverter.ToInt32(p.Body,5)==id && BitConverter.ToInt32(p.Body,9)==count);
+
+    private static async Task VerifyInvitationLevel(LocalStore store,NativePvfResources settings,SqliteConnection db,
+        ServerHost host,ChannelDefinition channel,CancellationToken token)
+    {
+        var archive=settings.Archive;var template=settings.Templates[0];
+        var account=store.Login("tower-level",20,1);
+        Check(store.Create(account,"TowerLevel"u8.ToArray(),template)==0);
+        var role=store.Characters(account.Id).Single();
+        store.SetTutorialFlag(account.Id,role.Id,31);
+        LoadedCharacter Load()=>store.LoadCharacter(account.Id,role.Id,template,archive);
+        var baseState=Load().State;
+        var catalog=NativeItemCatalog.For(archive);
+        var staged=LocalStore.InsertNativeItems(baseState,[(1034,1)],catalog).State;
+        int bookSlot=staged.Items.Single(i=>i.ItemId==1034).Slot;
+        using var sql=db.CreateCommand();
+        sql.CommandText="UPDATE characters SET level=19 WHERE id=$id; UPDATE character_world_state SET document=$state WHERE character_id=$id";
+        sql.Parameters.AddWithValue("$id",role.Id);
+        int levelBoundary=NativeCharacterInitialData.LevelExperience(archive,20);
+        sql.Parameters.AddWithValue("$state",JsonSerializer.Serialize(staged with {Experience=levelBoundary-1,
+            FatigueDayStartUtc=NativeChannelSchedule.Load(Path.GetDirectoryName(db.DataSource)!).DayStart(DateTimeOffset.UtcNow.AddDays(-2))}));
+        Check(sql.ExecuteNonQuery()==2);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await client.Login(account.Login);await client.Select();
+        var level19=Load();
+        Check(!level19.State.Items.Any(i=>i.ItemId==4183));
+        var jumped=NativeExperience.Add(level19,NativeCharacterInitialData.LevelExperience(archive,21)-level19.State.Experience,template,archive);
+        Check(jumped.Character.Level==21 && jumped.State.Items.Single(i=>i.ItemId==4183).Count==3);
+        int mark=client.Seen.Count;
+        var use=client.Encode(30,BitConverter.GetBytes((ushort)bookSlot));
+        sql.CommandText="CREATE TRIGGER fail_invitation BEFORE INSERT ON character_items WHEN NEW.item_id=4183 BEGIN SELECT RAISE(ABORT,'invitation fixture'); END";
+        sql.ExecuteNonQuery();
+        try
+        {
+            await client.Write(use);Check((await client.ReadUntil(1,30)).Body.AsSpan().StartsWith(new byte[]{0,17}));
+            var rolled=Load();
+            Check(rolled.Character.Level==19 && rolled.State.Items.Any(i=>i.ItemId==1034) && !rolled.State.Items.Any(i=>i.ItemId==4183));
+        }
+        finally {sql.CommandText="DROP TRIGGER fail_invitation";sql.ExecuteNonQuery();}
+        await client.Write(use);Check((await client.ReadUntil(1,30)).Body[0]==1);
+        var after=Load();
+        if(after.Character.Level!=20 || after.State.Items.SingleOrDefault(i=>i.ItemId==4183)?.Count!=3)
+            throw new InvalidDataException($"Tower invitation at level {after.Character.Level}: expected 3, stored {after.State.Items.Where(i=>i.ItemId==4183).Sum(i=>i.Count)}");
+        Check(HasStackNotice(client,mark,4183,3));
+        await client.Write(use);await client.Send(439,[]);await client.ReadUntil(1,439);
+        Check(Load().State.Items.Single(i=>i.ItemId==4183).Count==3);
+        var first=after.State.Items.Single(i=>i.ItemId==4183);
+        var original=after.State.Items.Where(i=>i!=first && !(i.Location=="main" && i.Slot is >=3 and <=8)).ToArray();
+        async Task<WorldState> CrossDay(WorldItem[] items)
+        {
+            await client.Send(7,[]);await client.ReadUntil(1,7);
+            sql.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            sql.Parameters["$state"].Value=JsonSerializer.Serialize(after.State with {
+                FatigueDayStartUtc=after.State.FatigueDayStartUtc-86400, Items=items});
+            Check(sql.ExecuteNonQuery()==1);await client.Select();return Load().State;
+        }
+        var enough=await CrossDay([..original,first with {Count=5},first with {Slot=3,Count=1}]);
+        Check(enough.Items.Single(i=>i.Slot==first.Slot && i.Location=="main").Count==5 &&
+            enough.Items.Single(i=>i.Slot==3 && i.Location=="main").Count==1);
+        var topped=await CrossDay([..original,first with {Count=1},first with {Slot=3,Count=1}]);
+        Check(topped.Items.Single(i=>i.Slot==first.Slot && i.Location=="main").Count==3 &&
+            topped.Items.Single(i=>i.Slot==3 && i.Location=="main").Count==1);
+        var slots=catalog.Get(4183).StorageSlots(after.State.InventoryCapacity).Concat(Enumerable.Range(3,6)).ToHashSet();
+        var full=original.Where(i=>i.Location!="main" || !slots.Contains(i.Slot)).Concat(slots.Select(s=>
+            NativeItemFactory.Standalone.CreateDefault(catalog.Get(s<=8 ? 1055 : 4182),1,s))).ToArray();
+        var packed=await CrossDay(full);
+        Check(!packed.Items.Any(i=>i.ItemId==4183) && packed.Items.Length==full.Length &&
+            store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false).Rows.All(m=>m.Item?.ItemId!=4183));
+        Console.WriteLine("PASS tower invitations: EXP book rollback and retry, replay, old stacks, first matching quest slot, full inventory and reselection");
     }
 
     private static void Check(bool ok, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(ok))] string? expr=null)

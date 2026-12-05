@@ -14,6 +14,14 @@ internal static class NativeProfessionSelfTest
         string path = Path.Combine(directory,"profession.pvf");
         byte[] rules = NativePvfFixture.ChangeAfter(source,profession,"[giveup cost]",1,33);
         rules = NativePvfFixture.ChangeAfter(source,profession,"[compound rate]",10,101,rules);
+        var professionTokens=source.Tokens(profession);
+        int rateStart=NativePvfSections.FindUnique(professionTokens,profession,"[compound rate]")+1;
+        for(int i=rateStart;i<professionTokens.Count && professionTokens[i].Type!=5;i+=4)
+        {
+            NativePvfFixture.ChangeToken(source,profession,professionTokens[i+1],101,rules);
+            NativePvfFixture.ChangeToken(source,profession,professionTokens[i+2],10,rules);
+            NativePvfFixture.ChangeToken(source,profession,professionTokens[i+3],10,rules);
+        }
         NativePvfFixture.Write(source,path,new Dictionary<string,byte[]> { [profession] = rules });
         using var resources = new NativePvfResources(path,1);
         var archive = resources.Archive;
@@ -37,7 +45,10 @@ internal static class NativeProfessionSelfTest
                 new WorldItem("ground",0,item,def.Conditions[i+1],0,true,itemDef.StackLimit)).Error!=0) throw new InvalidDataException("材料夹具");
         }
         using var log=new StringWriter(); using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
-        await using var host=new ServerHost(archive,directory,log);
+        string live=Path.Combine(directory,"live.pvf");File.Copy(path,live);
+        using var startup=new NativePvfArchive(live);
+        await using var host=new ServerHost(startup,directory,log);
+        startup.Dispose();
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),timeout.Token);
         await client.Login(account.Login); await client.Select();
         await client.Send(31,[31,0,unchecked((byte)quest),(byte)(quest>>8)]);
@@ -70,8 +81,83 @@ internal static class NativeProfessionSelfTest
         var crafted=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         if (crafted.Items.Single(i=>i.ItemId==1110).Count!=2 || crafted.ExpertJobExperience<=0 ||
             crafted.Items.Any(i=>i.ItemId is 2610001 or 2610002 or bookId)) throw new InvalidDataException("制作归属或经验错误。");
+        using var one=new PacketWriter();one.I32(bookId);one.U16(1);
+        void StageExperience(int roleLevel,int starting,int? characterExperience=null)
+        {
+            var loaded=store.LoadCharacter(account.Id,role.Id,template,archive);
+            var character=loaded.Character with {Level=(byte)roleLevel};
+            int previous=resources.ExpertJobs.Level(roleLevel,2,starting);
+            var grants=NativeCharacterSkillGrants.For(archive);
+            var state=loaded.State with {ExpertJobExperience=starting,Experience=characterExperience ?? loaded.State.Experience,
+                Skills=grants.ApplyGrants(character,loaded.State.Skills,[(193,previous)]),
+                InactiveSkillTree=loaded.State.InactiveSkillTree! with {
+                    Skills=grants.ApplyGrants(character,loaded.State.GetSkillTree(1).Skills,[(193,previous)])}};
+            using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=dbPath}.ToString()))
+            {
+                db.Open();using var tx=db.BeginTransaction();using var cmd=db.CreateCommand();cmd.Transaction=tx;
+                cmd.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                cmd.Parameters.AddWithValue("$id",role.Id);cmd.Parameters.AddWithValue("$level",roleLevel);
+                cmd.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(state));
+                if(cmd.ExecuteNonQuery()!=2) throw new InvalidDataException("stage profession boundary");tx.Commit();
+            }
+        }
+        async Task VerifyExperience(int roleLevel,int starting,int expected,int skillLevel,params ushort[] notices)
+        {
+            StageExperience(roleLevel,starting);
+            Give(2610001,2);Give(2610002,2);
+            int start=client.Seen.Count;
+            await client.Send(238,one.ToArray());
+            if((await client.ReadUntil(1,238)).Body[0]!=1) throw new InvalidDataException("boundary craft failed");
+            var saved=store.LoadCharacter(account.Id,role.Id,template,archive);
+            var sent=client.Seen.Skip(start).Where(p=>p.Class==0 && p.Id is 2 or 19 or 21).ToArray();
+            if(saved.State.ExpertJobExperience!=expected || !sent.Select(p=>p.Id).SequenceEqual(notices) ||
+                Enumerable.Range(0,2).Any(t=>saved.State.GetSkillTree(t).Skills.Single(s=>s.Id==193).Level!=skillLevel))
+                throw new InvalidDataException($"副职业经验 {starting}，角色 {roleLevel} 级，应保存 {expected}，实际 {saved.State.ExpertJobExperience}，通知 {string.Join(',',sent.Select(p=>p.Id))}");
+            if(notices.Contains((ushort)19) && (!sent.Single(p=>p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(saved,resources.Skills)) ||
+                !sent.Single(p=>p.Id==21).Body.AsSpan().StartsWith(QuestPackets.AcceptableList(saved,resources.Quests))))
+                throw new InvalidDataException("职业升级的技能和任务通知与存档不符");
+        }
+        await VerifyExperience(20,448,449,2,2);
+        await VerifyExperience(20,449,449,2);
+        await VerifyExperience(20,439,449,2,2,19,21);
+        await VerifyExperience(30,448,458,3,2,19,21);
+        await VerifyExperience(85,2563,2564,11,2);
+        await VerifyExperience(85,2564,2564,11);
+        const string gates="character/expertjob.etc";
+        var levels=source.Tokens(gates);
+        int gate=NativePvfSections.FindUnique(levels,gates,"[expertjob level limit]")+1;
+        while (levels[gate].Type!=5 && levels[gate].Integer!=3) gate+=2;
+        if(levels[gate].Type==5) throw new InvalidDataException("missing level-three PVF gate");
+        string next=Path.Combine(directory,"earlier.pvf");
+        NativePvfFixture.Write(source,next,new Dictionary<string,byte[]>{[profession]=rules,
+            [gates]=NativePvfFixture.ChangeToken(source,gates,levels[gate+1],20)});
+        File.Move(next,live,true);
+        await client.Send(439,[]);await client.ReadUntil(1,439);
+        await VerifyExperience(20,448,458,3,2,19,21);
+        await client.DisposeAsync();
+        await using var relog=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.Single(c=>c.ChannelId==11),timeout.Token);
+        await relog.Login(account.Login);await relog.Select();
+        using var published=new NativePvfArchive(live);
+        var reselected=store.LoadCharacter(account.Id,role.Id,template,published);
+        if(reselected.State.ExpertJobExperience!=458 || !relog.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan()
+            .StartsWith(WorldPackets.Skills(reselected,NativeSkillCatalog.For(published)))) throw new InvalidDataException("reselected profession skills");
+        Console.WriteLine($"PASS revised PVF moves the level-three gate to character level 20, both trees persist; PVF {published.ContentHash}");
+        Console.WriteLine("PASS profession craft: character-level gate, dual-tree promotion, maximum proficiency and native notification order");
+        await relog.DisposeAsync();
+        StageExperience(39,899,NativeCharacterInitialData.LevelExperience(published,40)-1);
+        int bookSlotForLevel=Give(10000616,1);
+        await using var levelClient=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.Single(c=>c.ChannelId==11),timeout.Token);
+        await levelClient.Login(account.Login);await levelClient.Select();
+        int startLevel=levelClient.Seen.Count;
+        await levelClient.Send(30,BitConverter.GetBytes((ushort)bookSlotForLevel));
+        if((await levelClient.ReadUntil(1,30)).Body[0]!=1) throw new InvalidDataException("use level-gate EXP book");
+        var advanced=store.LoadCharacter(account.Id,role.Id,template,published);
+        if(advanced.Character.Level!=40 || advanced.State.ExpertJobExperience!=899 ||
+            Enumerable.Range(0,2).Any(i=>advanced.State.GetSkillTree(i).Skills.Single(s=>s.Id==193).Level!=5) ||
+            !levelClient.Seen.Skip(startLevel).Any(p=>p.Class==0 && p.Id==19 && p.Body.AsSpan().StartsWith(WorldPackets.Skills(advanced,resources.Skills))))
+            throw new InvalidDataException("角色升至 40 级时，已卡在 899 熟练度的炼金师未获得两树 5 级技能与通知。");
         int money=store.PickupMonsterGold(account.Id,role.Id,template,archive,50).Loaded.State.Money;
-        await client.Send(239,[]); var giveup=new PacketReader((await client.ReadUntil(1,239)).Body);
+        await levelClient.Send(239,[]); var giveup=new PacketReader((await levelClient.ReadUntil(1,239)).Body);
         if (giveup.Byte()!=1 || giveup.I32()!=money-33 || giveup.Byte()!=1) throw new InvalidDataException("放弃副职业费用不符。");
         var after=store.LoadCharacter(account.Id,role.Id,template,archive);
         if (after.State.ExpertJobType!=0 || after.State.ClearedQuests[quest]!=0 ||

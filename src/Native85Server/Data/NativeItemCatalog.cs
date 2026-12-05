@@ -67,6 +67,7 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal int OptionGrade { get; init; }
     internal string? OptionPart { get; init; }
     internal bool RandomOption { get; init; }
+    internal bool UnsealsRewardOptions { get; init; }
     internal bool Packagable { get; init; } = true;
     internal bool AuctionFree { get; init; }
     internal bool ImpossibleUpgrade { get; init; }
@@ -131,7 +132,8 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
         // IsEquipable owns restrictions, not [suitable job] (a preference set).
         if (Stackable || EquipmentSlot == 23 || EquipmentSlot != slot || !(UsableJobs.Contains(NativeJobIds.AllTag) || UsableJobs.Contains(character.Job))) return 17;
         if (ControlRateLimit >= 0 && (state?.HelpControlRatio ?? 0) / 10000 > ControlRateLimit) return 17;
-        if (character.Level < MinimumLevel || AttachType == "[account]" && character.Level > MaximumLevel)
+        int equipLevel = character.Level + (character.ContractEquipmentLevels?.GetValueOrDefault(EquipmentType) ?? 0);
+        if (equipLevel < MinimumLevel || AttachType == "[account]" && character.Level > MaximumLevel)
             return revisedLevelChannel ? (byte)7 : (byte)14;
         if (RequiredSkill != -1 && (state == null || !state.Skills.Any(skill => skill.Id == RequiredSkill && skill.Level > 0))) return 17;
         if (ExpertJobs.Length != 0)
@@ -144,7 +146,8 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
         return 0;
     }
     internal bool CanEquip(LocalCharacter character, int slot, WorldState? state = null) => EquipError(character, slot, state) == 0;
-    internal int InventoryCategory => !Stackable ? (Avatar != null ? 8 : EquipmentSlot == 23 ? 5 : 1) : StackableType switch
+    internal bool IsCreatureArtifact => EquipmentSlot is >= 24 and <= 26;
+    internal int InventoryCategory => !Stackable ? (Avatar != null ? 8 : EquipmentSlot == 23 ? 5 : IsCreatureArtifact ? 6 : 1) : StackableType switch
     {
         // CStackableItem::make_item / CInventory::GetItemType project the
         // stackable subtype into an inventory category. [etc] is subtype11,
@@ -269,6 +272,7 @@ internal sealed class NativeItemCatalog
                 "[weapon]" => 11, "[title name]" => 12, "[coat]" => 13, "[shoulder]" => 14, "[pants]" => 15,
                 "[shoes]" => 16, "[waist]" => 17, "[amulet]" => 18, "[wrist]" => 19, "[ring]" => 20,
                 "[support]" => 21, "[magic stone]" => 22, "[creature]" => 23,
+                "[artifact red]" => 24, "[artifact blue]" => 25, "[artifact green]" => 26,
                 _ when NativeAvatarDefinition.Slot(type)>=0 => NativeAvatarDefinition.Slot(type),
                 _ => throw new InvalidDataException($"物品 {id} 的装备分类尚未核验：{type}")
             } : -1;
@@ -310,6 +314,7 @@ internal sealed class NativeItemCatalog
             int needMaterialId = -1, needMaterialCount = 0;
             bool impossibleUpgrade = false, impossibleAmplify = false, banRedeem = false, packagable = true;
             bool cannotStoreInCharacterCargo = false;
+            bool unsealsRewardOptions = false;
             bool impossibleDisjoint = false,uncompoundable=false;
             int portableDisjointIndex = -1;
             int shopDollIndex = -1;
@@ -318,6 +323,7 @@ internal sealed class NativeItemCatalog
             int lotteryCost=0, lotteryGoldAnnouncement=0;
             var priorityJobs = new HashSet<(int,int)>();
             float professionMaterial = 0, professionChance = 0, professionExpChance = 0;
+            float resultChance = 0, resultPercent = 0, disjointResultPercent = 0;
             int professionExp = 0;
             var upgradeLevels = new Dictionary<int, (int, int)>();
             int usableWorlds = 1;
@@ -333,6 +339,11 @@ internal sealed class NativeItemCatalog
                         break;
                     case "[prof compound rate]" when equipment:
                         professionChance = NumericFloat(at+1,"[prof compound rate]"); break;
+                    case "[prof result variation]" when equipment:
+                        resultChance = NumericFloat(at+1,"[prof result variation]");
+                        resultPercent = NumericFloat(at+2,"[prof result variation]"); break;
+                    case "[prof disjoint result variation]" when equipment:
+                        disjointResultPercent = NumericFloat(at+1,"[prof disjoint result variation]"); break;
                     case "[prof additional gain exp]" when equipment:
                         professionExpChance = NumericFloat(at+1,"[prof additional gain exp]");
                         professionExp = ReadInt(at+2,"[prof additional gain exp]"); break;
@@ -488,6 +499,7 @@ internal sealed class NativeItemCatalog
                     case "[guild power war point]": guildPoints = ReadInt(at + 1, "[guild power war point]"); break;
                     case "[user power war point]": userPoints = ReadInt(at + 1, "[user power war point]"); break;
                     case "[usable period]": period = ReadInt(at + 1, "[usable period]"); break;
+                    case "[random option unseal]" when stackable: unsealsRewardOptions = ReadInt(at + 1, "[random option unseal]") != 0; break;
                     case "[expiration date]": expirationDate = ReadInt(at + 1, "[expiration date]"); break;
                     case "[maximum level]" when equipment: maximumLevel = ReadInt(at + 1, "[maximum level]"); break;
                     case "[usable period after unsealing]" when equipment: unsealPeriod = ReadInt(at + 1, "[usable period after unsealing]"); break;
@@ -649,6 +661,7 @@ internal sealed class NativeItemCatalog
                 TradeLimitCount = tradeLimit,
                 UnsealScroll=unsealScroll, OptionGrade=optionGrade, OptionPart=giftGroup,
                 RandomOption = equipment && tokens.Any(token => token.Type == 5 && token.Text == "[random option]"),
+                UnsealsRewardOptions = unsealsRewardOptions,
                 Packagable = packagable,
                 AuctionFree = tokens.Any(token => token.Type == 5 && token.Text == "[auction free]"),
                 ImpossibleUpgrade = impossibleUpgrade,
@@ -678,7 +691,8 @@ internal sealed class NativeItemCatalog
                 ControlRateLimit = controlIndex,
                 ExpertJobs = expertJobs.ToArray(),
                 ExpertModifiers = professionMaterial == 0 && professionChance == 0 && professionExpChance == 0 && professionExp == 0
-                    ? null : new(professionMaterial,professionChance,professionExpChance,professionExp),
+                    && resultChance == 0 && resultPercent == 0 && disjointResultPercent == 0 ? null
+                    : new(professionMaterial,professionChance,professionExpChance,professionExp,resultChance,resultPercent,disjointResultPercent),
                 ResolveExpertLevel = (character, state) => NativeExpertJobCatalog.For(_archive)
                     .Level(character.Level, state.ExpertJobType, state.ExpertJobExperience)
             };

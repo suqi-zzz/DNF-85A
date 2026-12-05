@@ -10,7 +10,7 @@ internal sealed partial class LocalStore
         using var tx = db.BeginTransaction(deferred:false);
         var template = resources.Templates[role.Job];
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,template,resources.Archive);
-        var quest = NativeQuestMonsterRewards.Apply(owner,resources,dungeon,difficulty,monster,NativeItemFactory.Standalone);
+        var quest = NativeQuestMonsterRewards.Apply(owner,resources,dungeon,difficulty,monster,NativeItemFactory.Standalone,_clock.GetUtcNow().ToUnixTimeSeconds());
         var after = NativeExperience.Add(owner with { State = quest.State with
             { WinPoints = checked(quest.State.WinPoints + points) } },gain,template,resources.Archive);
         if (finish != null) after = PrepareDeathTowerSettlement(db,tx,after,resources,channel,manage,finish);

@@ -240,6 +240,29 @@ internal sealed partial class LocalStore
         }
     }
 
+    private static int[] RetireExpiredItemMail(SqliteConnection db,SqliteTransaction tx,int character,
+        IReadOnlySet<int> loadedPackages,NativePvfArchive archive,long now)
+    {
+        if(loadedPackages.Count==0) return [];
+        using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"SELECT {MailProjection} FROM native_mail WHERE receiver_id=$id AND id IN (SELECT value FROM json_each($packages)) AND {AvailableMailAttachment} ORDER BY id";
+        cmd.Parameters.AddWithValue("$id",character);cmd.Parameters.AddWithValue("$now",now);
+        cmd.Parameters.AddWithValue("$packages",JsonSerializer.Serialize(loadedPackages));
+        var catalog=NativeItemCatalog.For(archive);
+        var resetItems=NativeDailyItemRules.For(archive).ResetItems(now);
+        var expired=ReadMailPageRows(cmd).Where(r=>r.Item is { } item && (resetItems.Contains(item.ItemId) ||
+            IsExpiredDailyItem(item,catalog,now))).Select(r=>r.Id).ToArray();
+        // ReqDBRemoveMail(...,false) retires the package just as extraction does; its letter remains accessible.
+        if(expired.Length!=0)
+        {
+            cmd.CommandText="UPDATE native_mail SET claimed=1 WHERE receiver_id=$id AND claimed=0 AND id IN (SELECT value FROM json_each($packages))";
+            cmd.Parameters.RemoveAt("$now");cmd.Parameters["$packages"].Value=JsonSerializer.Serialize(expired);
+            int changed=cmd.ExecuteNonQuery();
+            if(changed!=expired.Length) throw new InvalidDataException($"过期附件清理数量应为 {expired.Length}，实际为 {changed}。");
+        }
+        return expired;
+    }
+
     private static List<NativeMailRow> ReadMailPageRows(SqliteCommand command)
     {
         using var reader = command.ExecuteReader();
@@ -590,7 +613,8 @@ internal sealed partial class LocalStore
     private static bool CanStoreMailAttachment(WorldItem attachment, NativeItemDefinition definition,
         ushort inventoryCapacity, out string reason)
     {
-        if (attachment.Stackable != definition.Stackable || definition.RandomOption
+        if (attachment.Stackable != definition.Stackable || attachment.RandomOptions != null && !definition.RandomOption
+            || definition.RandomOption && (definition.InventoryCategory != 1 || attachment.Stackable || attachment.Count != 1)
             || attachment.Identity != null && attachment.Count > definition.StackLimit)
         {
             reason = $"物品 {attachment.ItemId} 的附件类型或实例数量与当前 PVF 冲突。";

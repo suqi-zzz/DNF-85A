@@ -32,6 +32,11 @@ internal sealed record NativeStackableUseDefinition(
     int[] TeleportVillages)
 {
     internal bool AllowsGeneralServer { get; init; } = true;
+    internal int? EffectDurationMilliseconds { get; init; }
+    internal float ExperienceBonusRate { get; init; }
+    internal bool EffectTimerEnabled { get; init; }
+    internal bool HasStatChange { get; init; }
+    internal bool IsApcPotion { get; init; }
 }
 
 /// <summary>Reads ordinary stackable recovery effects from the current native PVF generation.</summary>
@@ -75,11 +80,29 @@ internal sealed class NativeStackableUseCatalog
         return _definitions.Count;
     }
 
+    internal float PeriodExperienceRate(WorldState state, long now)
+    {
+        // SetExpAffectItemEffect replaces the current multiplier. Do not add the rates together.
+        foreach (var effect in state.EffectItems.Reverse())
+        {
+            if (effect.ExpireUtcSecond <= now || !_resources.ContainsKey(effect.ItemId)) continue;
+            var definition = Get(effect.ItemId);
+            if (definition.EffectItemEnabled && definition.ExperienceBonusRate > 0)
+                return definition.ExperienceBonusRate;
+        }
+        return 0;
+    }
+
     internal static NativeStackableUseDefinition Parse(IReadOnlyList<ScriptToken> tokens, int itemId, string resource)
     {
         NativeStackableRecovery? hp = null, mp = null;
         int cooldown = 0;
         bool maintainCooldown = false, maintainEffect = false;
+        int? duration = null;
+        float experienceRate = 0;
+        bool effectTimer = false;
+        bool hasStatChange = false;
+        bool apcPotion = false;
         bool allowsGeneralServer = true;
         var places = new List<int>();
         int[] villages = [];
@@ -102,13 +125,34 @@ internal sealed class NativeStackableUseCatalog
                     Expect(1);
                     cooldown = Number(first);
                     break;
+                case "[sub type]":
+                    Expect(1);
+                    apcPotion = Number(first)==2;
+                    break;
                 case "[cooltime maintenance]":
                 case "[effect maintenance]":
                     bool isCooldown = header.Text == "[cooltime maintenance]";
                     Expect(isCooldown ? 3 : 4);
                     for (int i = first; i < at; i++) _ = Number(i);
                     bool enabled = Number(first + 2) != 0;
-                    if (isCooldown) maintainCooldown = enabled; else maintainEffect = enabled;
+                    if (isCooldown) maintainCooldown = enabled;
+                    else
+                    {
+                        maintainEffect = enabled;
+                        effectTimer = Number(first + 3) != 0;
+                    }
+                    break;
+                case "[stat change duration]":
+                    Expect(2);
+                    duration = Number(first);
+                    _ = Text(first + 1);
+                    break;
+                case "[stat change]":
+                    hasStatChange |= at > first;
+                    break;
+                case "[exp bonus rate]":
+                    Expect(1);
+                    experienceRate = tokens[first].ScanFloat(resource);
                     break;
                 case "[action usable place]":
                     for (int i = first; i < at; i++)
@@ -139,6 +183,7 @@ internal sealed class NativeStackableUseCatalog
             }
         }
         return new(itemId, resource, hp, mp, cooldown, maintainCooldown, maintainEffect, places.ToArray(), villages)
-            { AllowsGeneralServer = allowsGeneralServer };
+            { AllowsGeneralServer = allowsGeneralServer, EffectDurationMilliseconds = duration,
+                ExperienceBonusRate = experienceRate, EffectTimerEnabled = effectTimer, HasStatChange = hasStatChange, IsApcPotion=apcPotion };
     }
 }

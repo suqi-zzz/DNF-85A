@@ -154,6 +154,15 @@ internal static class NativeAvatarSelfTest
             if(result.Body[0]!=1)throw new InvalidDataException($"时装换位失败 {Convert.ToHexString(result.Body)}。{log}");
         }
         WorldState Reload()=>store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        using var rewardResources = new NativePvfResources(path,1);
+        var clearRun = NativeNetworkRecoverySelfTest.CompletedLorien(rewardResources.Archive);
+        NativeClearExperienceResult ClearReward()
+        {
+            var character = store.LoadCharacter(account.Id,role.Id,template,rewardResources.Archive);
+            return NativeSoloClearPlan.ClearExperience(clearRun,character,channel,rewardResources,store.MonsterRewards,
+                store.ClearRewardEvents,store.CharacterManage(account.Id,rewardResources.CharacterManage),1,0,0);
+        }
+        var ordinaryReward = ClearReward();
         int key;
         await using(var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token))
         {
@@ -172,12 +181,18 @@ internal static class NativeAvatarSelfTest
             if(key<=0 || owned.Avatar?.Sockets.Length!=30 || store.GetCeraWallet(account.Id).Cera!=66)
                 throw new InvalidDataException("时装实例或计价错误。");
             await Move(client,1,0,3,8);
+            var wornReward = ClearReward();
+            uint expected = Math.Max(1u,(uint)(ordinaryReward.BaseAfterDeathPenalty * (double)0.02f));
+            if (ordinaryReward.Components[3] != 0 || wornReward.Components[3] != expected || wornReward.Total != ordinaryReward.Total + expected)
+                throw new InvalidDataException("单人通关时装经验与原生结算明细不一致。");
             if(Reload().Items.Single(i=>i.Location=="equipment" && i.Slot==8).AdditionalInfo!=key)
                 throw new InvalidDataException("穿戴后时装实例变化。");
         }
         await using var again=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
         await again.Login(account.Login);await again.Select();
         await Move(again,3,8,1,4);await Move(again,1,4,1,7);
+        if (ClearReward().Total != ordinaryReward.Total) throw new InvalidDataException("卸下时装后通关经验未恢复。");
+        Console.WriteLine("PASS solo Lorien clear EXP: original avatar slot equipped and unequipped through CMD19, total and avatar component matched");
         if(Reload().Items.Single(i=>i.Location=="avatar") is not { Slot:7 } final || final.AdditionalInfo!=key ||
             store.Characters(account.Id)[0].EquipmentView.Any(e=>e.Slot==8))
             throw new InvalidDataException("卸下或重登后的时装与角色外观不一致。");

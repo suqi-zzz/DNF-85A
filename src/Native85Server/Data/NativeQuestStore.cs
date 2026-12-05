@@ -13,6 +13,7 @@ internal sealed record QuestFinishResult(LoadedCharacter Loaded, byte Error, int
 {
     internal IReadOnlyList<NativeItemRemoval> Consumed { get; init; } = [];
     internal LoadedCharacter? ProgressBeforeQuestCompletion { get; init; }
+    internal int PremiumExperience { get; init; }
     internal QuestMoneyFull? MoneyFull { get; init; }
 }
 internal sealed record UrgentQuestRequestResult(LoadedCharacter Loaded, byte Error, int? QuestId);
@@ -94,7 +95,9 @@ internal sealed partial class LocalStore
                 if (!removed.Complete || removed.Removed.Count is 0 or > byte.MaxValue) return Reject(17);
                 beforeReward = removed.State; consumed = removed.Removed;
             }
-            var reward = rules.Calculate(definition, loaded.Character.Level, loaded.State.HelpControlRatio);
+            var now = _clock.GetUtcNow();
+            int premiumRate = loaded.Character.GrowthContract(archive,now.ToUnixTimeSeconds())?.ExperiencePercent ?? 0;
+            var reward = rules.Calculate(definition, loaded.Character.Level, loaded.State.HelpControlRatio,premiumRate,out int premiumBonus);
             var upgraded = NativeExperience.Add(loaded with { State = beforeReward }, reward.Experience, template, archive);
             // CUser::quest_reward restores stamina before sending the level-up USERINFO.
             if (upgraded.Character.Level > loaded.Character.Level && upgraded.State.Stamina < 100)
@@ -166,7 +169,6 @@ internal sealed partial class LocalStore
             command.Parameters.AddWithValue("$level", upgraded.Character.Level); command.Parameters.AddWithValue("$id", characterId);
             command.Parameters.AddWithValue("$account", accountId); command.Parameters.AddWithValue("$before", loaded.Character.Level);
             if (command.ExecuteNonQuery() != 1) throw new InvalidDataException("任务领奖角色事务竞争失败。");
-            var now = _clock.GetUtcNow();
             bool mailSent = PostLevelQuestMail(db, transaction, loaded.Character.Level, upgraded, archive, now);
             if (definition.Mail is { Timing: not 0 } completionMail && definition.CanSendMail(upgraded))
                 mailSent |= PostQuestMail(db, transaction, characterId, completionMail, archive, now);
@@ -176,6 +178,7 @@ internal sealed partial class LocalStore
             {
                 Consumed = consumed,
                 ProgressBeforeQuestCompletion = beforeGrowth,
+                PremiumExperience = premiumBonus,
                 MoneyFull = moneyAdded < requestedMoney ? new QuestMoneyFull(requestedMoney, moneyAdded) : null
             };
         }

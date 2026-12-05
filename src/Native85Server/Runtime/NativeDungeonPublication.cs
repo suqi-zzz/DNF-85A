@@ -8,6 +8,15 @@ namespace Native85Server.Runtime;
 /// leaving that run. Neither message grants anything on receipt.</summary>
 internal abstract record NativeDungeonPublication;
 internal sealed record NativeTradeInventoryReload(Guid Selection) : NativeDungeonPublication;
+internal sealed record NativeExpertProgressNotice(Guid Selection,LoadedCharacter Owner,byte[]? Skills,byte[]? Quests) : NativeDungeonPublication
+{
+    internal static NativeExpertProgressNotice? Create(Guid selection,LoadedCharacter owner,ExpertProgress progress,NativePvfResources resources) =>
+        progress switch {
+            ExpertProgress.Experience => new(selection,owner,null,null),
+            ExpertProgress.Level => new(selection,owner,WorldPackets.Skills(owner,resources.Skills),QuestPackets.AcceptableList(owner,resources.Quests)),
+            _ => null
+        };
+}
 internal sealed record NativePvpReturn(Guid Selection, bool SearchAgain) : NativeDungeonPublication;
 internal sealed record NativePvpWalletPublication(Guid Selection, uint Token, NativePvpWalletReceipt Wallet, NativePvpGrades Grades) : NativeDungeonPublication;
 internal sealed record NativeMatchingPublication(Guid Selection, NotificationType Type, byte[] Body) : NativeDungeonPublication;

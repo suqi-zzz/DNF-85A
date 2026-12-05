@@ -27,8 +27,7 @@ internal static class LobbyPackets
     // CMD4 success is the Inter_LoadEtc::SendResult body, not the generic
     // one-byte SendCmdOkPacket form.  The native loader emits it only after
     // character, inventory and ETC signals have completed.  The 140828
-    // client reads the complete 170-byte record in sub_55E2F0; sending only
-    // [1] leaves its global packet cursor pointed at the next notification.
+    // client reader sub_55E2F0 consumes a 170-byte base plus contract and tutorial entries.
     internal static byte[] SelectResult(LoadedCharacter loaded, long accountCreatedUtc, ushort uid, int cera, IReadOnlyList<NativePremiumTime>? contracts = null)
     {
         var state = loaded.State;
@@ -81,7 +80,7 @@ internal static class LobbyPackets
         writer.U16(0); // grown-up fatigue buff
         writer.Byte(0); // trade punishment over thirty days
         byte[] result = writer.ToArray();
-        if (result.Length != 170 + tutorialFlags.Count)
+        if (result.Length != 170 + 5 * (contracts?.Count ?? 0) + tutorialFlags.Count)
             throw new InvalidDataException("原生 CMD4 成功体长度不符。");
         return result;
     }

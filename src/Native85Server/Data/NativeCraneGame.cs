@@ -99,14 +99,16 @@ internal sealed partial class LocalStore
             var catalog = NativeItemCatalog.For(settings.Archive);
             if (!catalog.Contains(id)) return (null,17,0,false,[]);
             var definition = catalog.Get(id);
-            var reward = NativeItemFactory.Standalone.CreateDefaultForInventoryAttempt(definition,definition.Stackable ? count : 1,count);
+            WorldItem CreatePrize() => NativeItemFactory.Standalone.CreateDefaultForInventoryAttempt(definition,definition.Stackable ? count : 1);
+            var reward = CreatePrize();
             if (rules.Direct && !trading && TryInsertPreparedItems(state,[reward],catalog,out var inserted))
             {
                 state = inserted.State;
                 slots = inserted.Changed.Select(i => i.Slot).ToArray();
                 SaveWorldAndItems(db,tx,role.Id,state);
             }
-            else attachment = reward with { Location = "mail" };
+            // MakeSystemMultiMailPostal creates the posted item from its prototype after the inventory attempt.
+            else attachment = CreatePrize() with { Location = "mail" };
         }
         bool mail = attachment != null || rules.Money > 0;
         if (mail)

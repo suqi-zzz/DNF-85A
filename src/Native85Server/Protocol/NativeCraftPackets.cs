@@ -20,7 +20,7 @@ internal static class NativeCraftPackets
         {
             w.Byte(checked((byte)products.Length));
             foreach (var product in products) { w.I32(product.Id); w.I32(product.Count); }
-            w.I32(result.SuccessfulAttempts); w.I32(result.FailedAttempts); w.Byte(0);
+            w.I32(result.SuccessfulAttempts); w.I32(result.FailedAttempts); w.Byte(unchecked((byte)result.ExtraSuccesses));
         }
         w.Byte((byte)result.Costs.Count);
         foreach (var row in result.Costs) { w.Byte(row.Space); w.U16((ushort)row.Slot); w.I32(row.Count); }

@@ -123,19 +123,22 @@ internal sealed partial class LocalStore
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
-            var planned = PlanSkillActions(loaded, archive, request);
+            var planned = PlanSkillActions(loaded, archive, request,
+                (entry, rules) => BuyGuildSkill(db, transaction, loaded.Character, entry, rules));
             if (planned.Error != 0) return planned;
             SaveWorldAndItems(db, transaction, characterId, planned.Loaded.State); transaction.Commit();
             return planned;
         }
     }
 
-    private static NativeSkillBuyResult PlanSkillActions(LoadedCharacter loaded, NativePvfArchive archive, SkillBuyRequest request)
+    private static NativeSkillBuyResult PlanSkillActions(LoadedCharacter loaded, NativePvfArchive archive, SkillBuyRequest request,
+        Func<SkillBuyEntry, NativeSkillLearning, (byte Error, byte Level)>? guildPurchase = null)
     {
         NativeSkillBuyResult Reject(byte error, byte id, byte refundReason = 0) =>
             new(loaded, error, id, []) { RefundReason = refundReason };
         if (request.Entries.Length is 0 or > 70) throw new InvalidDataException("原生技能学习请求数量无效。");
-        if (!loaded.State.MatchesSkillTree(request.Tree)) return Reject(19, request.Entries[0].Id);
+        if (!loaded.State.MatchesSkillTree(request.Tree) && request.Entries.Any(e => e.Id is < 200 or > 208))
+            return Reject(19, request.Entries[0].Id);
         var catalog = NativeSkillCatalog.For(archive);
         var slots = loaded.State.Skills.ToDictionary(skill => (int)skill.Slot);
         var ownedSkills = slots.Values.Where(skill => NativeSkillCatalog.SlotGroup(skill.Slot) != 4);
@@ -147,9 +150,17 @@ internal sealed partial class LocalStore
         WorldSkill? Find(byte id) => ownedSkills.FirstOrDefault(skill => skill.Id == id);
         foreach (var entry in request.Entries)
         {
-            // Guild authority and the independent second tree require
-            // their own owners; never turn them into normal skill actions.
-            if (entry.Kind > 1 || entry.Id is >= 200 and <= 208) return Reject(19, entry.Id, 7);
+            if (entry.Kind > 1) return Reject(19, entry.Id, 7);
+            if (entry.Id is >= 200 and <= 208)
+            {
+                if (entry.Kind != 0 || guildPurchase == null) return Reject(19, entry.Id, 7);
+                var guildSkill = catalog.Find(loaded.Character.Job, entry.Id);
+                if (guildSkill == null) return Reject(21, entry.Id);
+                var bought = guildPurchase(entry, guildSkill.Learning);
+                if (bought.Error != 0) return Reject(bought.Error, entry.Id);
+                changes.Add(new WorldSkill(byte.MaxValue, entry.Id, bought.Level));
+                continue;
+            }
             var skill = catalog.Find(loaded.Character.Job, entry.Id);
             if (skill == null) return Reject(21, entry.Id, entry.Kind == 1 ? (byte)19 : (byte)0);
             var rules = skill.Learning;
@@ -183,7 +194,7 @@ internal sealed partial class LocalStore
                 changes.Add(new(checked((byte)slot), entry.Id, checked((byte)remaining)));
                 continue;
             }
-            int effectiveLevel = loaded.Character.Level;
+            int effectiveLevel = loaded.Character.Level + loaded.Character.ContractSkillLevels;
             if (rules.IsStealable(first, second))
             {
                 if (loaded.State.ClearedQuests[355] != 1) return Reject(18, entry.Id);

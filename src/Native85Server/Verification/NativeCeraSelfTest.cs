@@ -1556,6 +1556,12 @@ internal static class NativeCeraSelfTest
             Check(rejected, "malformed bonus ranges are rejected with a configuration diagnostic");
         }
     }
+    private sealed class ContractClock(long now) : TimeProvider
+    {
+        internal long Seconds { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(Seconds);
+    }
+
     internal static void VerifyContracts(NativePvfArchive source, string directory)
     {
         var catalog = NativeCeraCatalog.For(source);
@@ -1565,7 +1571,9 @@ internal static class NativeCeraSelfTest
         var auction = Offer(29);
         var registered = catalog.Contracts[cube.ItemId];
         string database = Path.Combine(directory, "native85.db");
-        var store = new LocalStore(database);
+        const long now = 1750000000;
+        var clock = new ContractClock(now);
+        var store = new LocalStore(database,clock);
         var templates = CharacterTemplates.Load(source);
         var owner = store.Login("contracts", 20, 1);
         var other = store.Login("unrelated", 20, 1);
@@ -1573,7 +1581,6 @@ internal static class NativeCeraSelfTest
             store.Create(owner, "ContractTwo"u8.ToArray(),templates[1]) == 0, "two professions");
         var roles = store.Characters(owner.Id).OrderBy(r => r.Id).ToArray();
         int first = roles[0].Id, second = roles[1].Id;
-        const long now = 1750000000;
         var state = store.LoadCharacter(owner.Id, first, templates[0], source).State;
         int funds = checked(auction.Gold + cube.Gold * 3);
         SetState(database, first, state with { Money = funds });
@@ -1608,6 +1615,40 @@ internal static class NativeCeraSelfTest
         Check(store.ActiveContracts(owner.Id,expiry).Count == 0 && Buy(cube,"expired",updated,expiry+3)
             .ActivatedContracts.Single().Seconds == 2*86400*cube.Count, "expired contract starts anew");
         Check(Buy(auction,"auction",source,now).ActivatedContracts.Single().Type == 29, "auction contract registered");
+        var bundle = catalog.Goods[30050];
+        var shopPermit = catalog.Goods[31100];
+        var before = store.LoadCharacter(owner.Id,first,templates[0],source).State;
+        SetState(database,first,before with {Money=120});
+        var beforeTokens=store.AvatarCoins(owner.Id);
+        var order=Buy(bundle,"master-contract-bundle",source,now+5);
+        var registeredTypes=order.ActivatedContracts.OrderBy(p=>p.Type).ToArray();
+        Check(order.Lines.Single().Error==0 && registeredTypes.Select(p=>(int)p.Type).SequenceEqual(new[]{22,27}) &&
+            registeredTypes.All(p=>p.Seconds==30*86400) && order.Loaded.State.Coins==before.Coins+10 &&
+            order.Loaded.State.Money==120-bundle.Gold && store.AvatarCoins(owner.Id)==beforeTokens+1,
+            "Taiwan master contract package delivers both active terms, paid coins and avatar currency");
+        Check(Buy(bundle,"master-contract-bundle",source,now+6).Replayed && store.AvatarCoins(owner.Id)==beforeTokens+1,
+            "bundle replay does not extend contracts or duplicate currency");
+        Check(Buy(shopPermit,"shop-permit",source,now+5).ActivatedContracts.Single().Type==8,
+            "private shop permit is registered for its PVF term");
+        clock.Seconds = now+6;
+        var activeRole = store.LoadCharacter(owner.Id,second,templates[1],source);
+        var skills = NativeSkillCatalog.For(source);
+        var skill = Enumerable.Range(1,199).Select(i=>skills.Find(1,(byte)i)).Where(s=>s!=null)
+            .First(s=>s!.Learning.RequiredLevel > activeRole.Character.Level && s.Learning.Prerequisites.Length==0 &&
+                !s.Learning.IsStealable(0,0) && !activeRole.State.Skills.Any(old=>old.Id==s.Id) &&
+                s.Learning.CanLearn(activeRole.Character.Level+5,0,0,1) && s.Learning.Cost(0,1,0,0)>=0)!;
+        SetState(database,second,activeRole.State with {Sp=1000});
+        var purchase = store.BuySkills(owner.Id,second,templates[1],source,new(0,[new(skill.Id,0,1)]));
+        Check(purchase.Error==0 && purchase.Loaded.State.Skills.Any(s=>s.Id==skill.Id && s.Level==1),
+            "active account contract allows a different profession to learn above its character level");
+        var equipped = activeRole.State.Items.Single(i=>i.Location=="equipment" && i.Slot==11);
+        var weapon = NativeItemCatalog.For(source).Get(equipped.ItemId) with { MinimumLevel=activeRole.Character.Level+5 };
+        Check(weapon.CanEquip(activeRole.Character,11,activeRole.State),"equipment threshold while the contract is active");
+        clock.Seconds = now+5+30*86400;
+        var expired = new LocalStore(database,clock).LoadCharacter(owner.Id,second,templates[1],source);
+        Check(expired.Character.ContractSkillLevels==0 && !weapon.CanEquip(expired.Character,11,expired.State),
+            "contract equipment and skill-level eligibility expires at the stored deadline");
+        Console.WriteLine("PASS master contract: both entitlements, extra learning/equip levels, both currencies, expiry and replay");
         Console.WriteLine($"PASS premium contracts: auction={auction.GoodsNo} cube={cube.GoodsNo} term={registered.Days}->2, expiry, replay, cross-character selection");
     }
 

@@ -73,9 +73,9 @@ internal sealed partial class LocalStore
         }
     }
 
-    private static InventoryMoveResult MoveCreature(LoadedCharacter loaded, InventoryMoveRequest move)
+    private static InventoryMoveResult MoveCreature(LoadedCharacter loaded, InventoryMoveRequest move, NativePvfArchive archive)
     {
-        static bool Valid(byte space, int slot) => space == 3 && slot == 23 || space == 7 && slot is >= 0 and < 140;
+        static bool Valid(byte space, int slot) => space == 3 && slot is >= 23 and <= 26 || space == 7 && slot is >= 0 and <= 188;
         if (!Valid(move.SourceSpace, move.SourceSlot) || !Valid(move.DestinationSpace, move.DestinationSlot)
             || move.ChannelSwitch != 0 || move.ExpansionSwitch != 0)
             return new(loaded, 17, move.DestinationSlot);
@@ -84,17 +84,38 @@ internal sealed partial class LocalStore
         string to = move.DestinationSpace == 3 ? "equipment" : "creature";
         int left = Array.FindIndex(items, item => item.Location == from && item.Slot == move.SourceSlot);
         int right = Array.FindIndex(items, item => item.Location == to && item.Slot == move.DestinationSlot);
-        bool Fits(int index, string location) => index < 0 || items[index].Creature is { } pet && (location != "equipment" || !pet.Egg);
+        bool Fits(int index, string location, int slot)
+        {
+            if (index < 0) return true;
+            var item = items[index];
+            if (item.Creature is { } pet)
+                return location == "equipment" ? slot == 23 && !pet.Egg : slot < 140;
+            var catalog = NativeItemCatalog.For(archive);
+            var definition = catalog.Get(item.ItemId);
+            if (!definition.IsCreatureArtifact) return false;
+            if (location == "creature") return slot is >= 140 and <= 188;
+            return slot == definition.EquipmentSlot && loaded.State.EquippedCreature is { } equipped
+                && NativeCreatureCatalog.For(archive).Get(catalog.Get(equipped.ItemId).CreatureSpecies).ArtifactSlots.Contains(slot);
+        }
         if (left < 0 && right < 0 || (left < 0 ? 0 : items[left].ItemId) != move.SourceItem
-            || (right < 0 ? 0 : items[right].ItemId) != move.DestinationItem || !Fits(left, to) || !Fits(right, from))
+            || (right < 0 ? 0 : items[right].ItemId) != move.DestinationItem
+            || !Fits(left, to, move.DestinationSlot) || !Fits(right, from, move.SourceSlot))
             return new(loaded, 17, move.DestinationSlot);
-        if (left >= 0) items[left] = items[left] with { Location = to, Slot = move.DestinationSlot };
-        if (right >= 0) items[right] = items[right] with { Location = from, Slot = move.SourceSlot };
+        WorldItem Place(WorldItem item, string location, int slot) => item with
+        {
+            Location = location, Slot = slot,
+            SealState = location == "equipment" && slot is >= 24 and <= 26 ? (byte)0 : item.SealState
+        };
+        if (left >= 0) items[left] = Place(items[left], to, move.DestinationSlot);
+        if (right >= 0) items[right] = Place(items[right], from, move.SourceSlot);
         return new(loaded with { State = loaded.State with { Items = items } }, 0, move.DestinationSlot);
     }
 }
 internal sealed record NativeCreatureScript(int MaximumLevel, bool UsesGrowthItems, int ItemsPerLevel,
-    int EvolutionLevel, int SelectLevel, bool EvolutionQuest, int EvolutionSpecies, int[] Alternatives);
+    int EvolutionLevel, int SelectLevel, bool EvolutionQuest, int EvolutionSpecies, int[] Alternatives)
+{
+    internal HashSet<int> ArtifactSlots { get; init; } = [];
+}
 
 internal sealed class NativeCreatureCatalog
 {
@@ -172,6 +193,7 @@ internal sealed class NativeCreatureCatalog
         int evolution = 0, level = 0, selectLevel = -1;
         bool quest = false;
         int[] alternatives = [];
+        var artifactSlots = new HashSet<int>();
         bool inGrowth = false, useItems = false;
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -180,6 +202,16 @@ internal sealed class NativeCreatureCatalog
                 : throw new InvalidDataException($"宠物脚本缺少数值：{path}");
             switch (tokens[i].Text)
             {
+                case "[artifact slot]":
+                    artifactSlots.Clear();
+                    while (++i < tokens.Count && tokens[i].Type != 5)
+                        artifactSlots.Add(tokens[i].Text switch
+                        {
+                            "red" => 24, "blue" => 25, "green" => 26,
+                            _ => throw new InvalidDataException($"宠物装备槽颜色无效：{path}")
+                        });
+                    if (i >= tokens.Count || tokens[i].Text != "[/artifact slot]") throw new InvalidDataException(path);
+                    break;
                 case "[evolution quest]": quest = Number() != 0; break;
                 case "[evolution level]": level = Number(); break;
                 case "[evolution creature id]": evolution = Number(); break;
@@ -202,6 +234,7 @@ internal sealed class NativeCreatureCatalog
         }
         if (inGrowth || maximum is < 0 or > 255 || itemsPerLevel < 0)
             throw new InvalidDataException($"宠物等级或成长段无效：{path}");
-        return new(maximum, useItems && (a != -1 || b != -1), itemsPerLevel, level, selectLevel, quest, evolution, alternatives);
+        return new(maximum, useItems && (a != -1 || b != -1), itemsPerLevel, level, selectLevel, quest, evolution, alternatives)
+            { ArtifactSlots = artifactSlots };
     }
 }

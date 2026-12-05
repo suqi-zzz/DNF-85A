@@ -300,7 +300,7 @@ internal static class NativePvfRuntimeSelfTest
             && BinaryPrimitives.ReadUInt16LittleEndian(deathRow.AsSpan(27)) == 2,
             "a dungeon-assigned monster drop conceals the true ability and retains its monster source");
         var pickup = store.PickupMonsterEquipment(account.Id, role, template, current.Archive, monsterDrop.Item);
-        Check(pickup.Error == 0, "pick up a real type1 assigned equipment instance with add_info 1");
+        Check(pickup.Error == 0, "pick up the assigned type1 equipment with its prototype-generated add_info");
         var packed = InventoryPackets.UpdatedSlot(pickup.Loaded.State, new(0, pickup.DestinationSlot, 1));
         Check(packed[21] == 0x80 && BinaryPrimitives.ReadUInt16LittleEndian(packed.AsSpan(22)) == 0,
             "the inventory update hides the ability while the stored item remains identifiable");
@@ -1166,22 +1166,23 @@ internal static class NativePvfRuntimeSelfTest
                 { Items = isolatedQuestOwner.State.Items.Where(item => item.ItemId != 3080).ToArray() } };
             var questMob = new TutorialMonster(1, 1, 0, 100, 0);
             var materialFactory = new NativeItemFactory(17, 1);
-            var legacyMaterial = NativeQuestMonsterRewards.Apply(materialOwner, old.Resources, oldLorien.Scene, questMob, materialFactory);
-            var freshMaterial = NativeQuestMonsterRewards.Apply(materialOwner, changed.Resources, newLorien.Scene, questMob, materialFactory);
+            long epoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var legacyMaterial = NativeQuestMonsterRewards.Apply(materialOwner, old.Resources, oldLorien.Scene, questMob, materialFactory, epoch);
+            var freshMaterial = NativeQuestMonsterRewards.Apply(materialOwner, changed.Resources, newLorien.Scene, questMob, materialFactory, epoch);
             var secondMaterial = NativeQuestMonsterRewards.Apply(materialOwner with { State = freshMaterial.State },
-                changed.Resources, newLorien.Scene, questMob, materialFactory);
+                changed.Resources, newLorien.Scene, questMob, materialFactory, epoch);
             Check(legacyMaterial.Updates.Count == 0 && freshMaterial.Updates.Single() is { ItemId: 3080, Count: 2 }
                 && secondMaterial.Updates.Single() is { ItemId: 3080, Count: 3, Slot: >= 177 },
                 "a new quest and weapon PVF changes actual kill rewards while the old run keeps its original table");
             var unchanged = NativeQuestMonsterRewards.Apply(materialOwner with { State = secondMaterial.State },
-                changed.Resources, newLorien.Scene, questMob, materialFactory);
+                changed.Resources, newLorien.Scene, questMob, materialFactory, epoch);
             Check(unchanged.Updates.Count == 0 && NativeQuestMonsterRewards.Apply(materialOwner, changed.Resources,
-                newLorien.Scene, questMob with { Id = 2 }, materialFactory).Updates.Count == 0,
+                newLorien.Scene, questMob with { Id = 2 }, materialFactory, epoch).Updates.Count == 0,
                 "the capped entry and a mismatched enemy type cannot grant an extra quest material");
             var large = freshMaterial.Updates.Single() with { Count = freshMaterial.Updates.Single().StackLimit };
             var cappedState = materialOwner.State with { Items = [..materialOwner.State.Items, large] };
             var overStack = NativeQuestMonsterRewards.Apply(materialOwner with { State = cappedState }, changed.Resources,
-                newLorien.Scene, questMob with { Id = 2, Kind = 5 }, materialFactory);
+                newLorien.Scene, questMob with { Id = 2, Kind = 5 }, materialFactory, epoch);
             Check(overStack.Updates.Single().Count == large.Count + 1 && overStack.Updates.Single().Slot == large.Slot,
                 "the uncapped APC reward updates the existing quest slot directly even at the ordinary insertion limit");
             var beforeQuestClear = NativeQuestClearRewards.Generate(isolatedQuestOwner, 1, 0, old.Resources.Archive, new(17, 1));

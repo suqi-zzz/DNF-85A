@@ -14,6 +14,10 @@ internal sealed class NativeSkillLearning
     internal int[] GrowTypes { get; private init; } = [];
     internal int[] SecondGrowTypes { get; private init; } = [];
     internal int[] PointCosts { get; private init; } = [];
+    internal int[] GuildGoldCosts { get; private init; } = [];
+    internal int[] GuildPointCosts { get; private init; } = [];
+    internal int GuildLevel { get; private init; }
+    internal int GuildLevelInterval { get; private init; }
     internal (byte Skill, int Level)[] Prerequisites { get; private init; } = [];
     internal bool Stealable { get; private init; }
     internal int StealLevelPenalty { get; private init; }
@@ -71,6 +75,8 @@ internal sealed class NativeSkillLearning
         return new()
         {
             RequiredLevel = required, LevelInterval = interval, MaximumLevel = maximum, Special = special,
+            GuildGoldCosts = Ints("[purchase gold]"), GuildPointCosts = Ints("[purchase gsp]"),
+            GuildLevel = Scalar("[required guild level]", 1), GuildLevelInterval = Scalar("[required guild level range]", 1),
             FirstMaximum = firstMaximum, SecondMaximum = Fixed("[second growtype maximum level]", 12),
             FirstFitness = Fixed("[growtype fitness]", 6), SecondFitness = Fixed("[second growtype fitness]", 12),
             GrowTypes = Ints("[skill fitness growtype]"), SecondGrowTypes = Ints("[skill fitness second growtype]"),
@@ -82,7 +88,7 @@ internal sealed class NativeSkillLearning
     }
     internal bool IsStealable(int first, int second) => Stealable && !GrowTypes.Contains(first)
         && !(second > 0 && SecondGrowTypes.Take(2).Contains(second));
-    private int GrowthMaximum(int first, int second)
+    internal int GrowthMaximum(int first, int second)
     {
         int maximum = second > 0 ? SecondMaximum[first * 2 + second - 1] : 0;
         return maximum > 0 ? maximum : FirstMaximum[first];
@@ -103,9 +109,11 @@ internal sealed class NativeSkillLearning
         return target <= maximum && target <= characterLevel - RequiredLevel + 1
             && (long)RequiredLevel + (target - 1L) * LevelInterval <= characterLevel;
     }
-    internal int FixedGiveLevel(int characterLevel, int first, int second, int minimum)
+    internal int FixedGiveLevel(LocalCharacter character, int minimum)
     {
+        int first = character.FirstGrowType, second = character.SecondGrowType;
         if (FixedLevel is not { } policy || minimum <= 0 || first is < 0 or > 5 || second is < 0 or > 2) return minimum;
+        int characterLevel = character.Level + (policy.Contract ? character.ContractSkillLevels : 0);
         int maximum = GrowthMaximum(first, second);
         if (maximum <= minimum || characterLevel < RequiredLevel) return minimum;
         long calculated = minimum + (characterLevel - RequiredLevel) / policy.Interval * (long)policy.Add;

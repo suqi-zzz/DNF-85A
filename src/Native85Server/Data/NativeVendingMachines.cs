@@ -108,7 +108,7 @@ internal sealed partial class LocalStore
                 int balance=group.Material switch {0=>state.Money,1=>state.Coins,_=>state.WinPoints};
                 if(balance<group.Cost) return new(22);
                 remaining=balance-group.Cost;
-                state=group.Material switch {0=>state with {Money=remaining},1=>state with {Coins=remaining,PaidCoins=Math.Min(state.PaidCoins,remaining)},
+                state=group.Material switch {0=>state with {Money=remaining},1=>state.SpendCoins(group.Cost),
                     _=>state with {WinPoints=remaining}};
             }
             else
@@ -128,7 +128,7 @@ internal sealed partial class LocalStore
                 {
                     state=prize.Item switch {0=>state with {Money=checked(state.Money+Math.Min(prize.Count,
                         Math.Max(0,NativeGoldLimits.Load(resources.Archive).AtLevel(role.Level)-state.Money)))},
-                        1=>state with {Coins=checked(state.Coins+prize.Count)},_=>state with {WinPoints=checked(state.WinPoints+prize.Count)}};
+                        1=>state.CreditEventCoins(prize.Count),_=>state with {WinPoints=checked(state.WinPoints+prize.Count)}};
                     slots.Add((0,prize.Item)); return true;
                 }
                 if(!catalog.Contains(prize.Item)) return false;
@@ -164,7 +164,7 @@ internal sealed partial class LocalStore
                 }
                 if(item.InventoryCategory is 5 or 6 or 7 or 8 || item.RandomOption ||
                     NativeCeraSpecialIds.Contains(item.Id) || NativeCeraCatalog.For(resources.Archive).PremiumItems.Contains(item.Id)) return false;
-                var reward=NativeItemFactory.Standalone.CreateDefaultForInventoryAttempt(item,item.Stackable ? prize.Count : 1,prize.Count);
+                var reward=NativeItemFactory.Standalone.CreateDefaultForInventoryAttempt(item,item.Stackable ? prize.Count : 1);
                 if(!TryInsertPreparedItems(state,[reward],catalog,out var grant)) return false;
                 state=grant.State; slots.Add((0,grant.Changed.Single().Slot)); return true;
             }

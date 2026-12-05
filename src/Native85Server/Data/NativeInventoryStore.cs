@@ -6,10 +6,15 @@ namespace Native85Server.Data;
 
 internal sealed record InventoryMoveResult(LoadedCharacter Loaded, byte Error, short DestinationSlot);
 internal sealed record StackableUseResult(LoadedCharacter Loaded, byte Error, bool CoolTimeChanged,
-    bool FatigueChanged, WorldCoolTimeItem? SessionCooldown);
+    bool FatigueChanged, WorldCoolTimeItem? SessionCooldown)
+{
+    internal bool StartsRevivalBlessing { get; init; }
+    internal bool SummonsDelilah { get; init; }
+    internal long? ApcPotionUntil { get; init; }
+}
 internal sealed record MonsterStackablePickupResult(LoadedCharacter Loaded, byte Error,
     short DestinationSlot, byte NotificationCategory);
-internal sealed record MonsterEquipmentPickupResult(LoadedCharacter Loaded, byte Error, short DestinationSlot);
+internal sealed record MonsterEquipmentPickupResult(LoadedCharacter Loaded, byte Error, short DestinationSlot, byte NotificationCategory = 0);
 internal sealed record MonsterGoldPickupResult(LoadedCharacter Loaded, byte Error,
     int Requested, int Gained);
 internal sealed record NativeStatusItemResult(LoadedCharacter Owner, byte Error = 0, byte? Status = null,
@@ -194,9 +199,9 @@ internal sealed partial class LocalStore
             var catalog = NativeItemCatalog.For(archive);
             if (!catalog.Contains(droppedItem.ItemId)) return Reject(23);
             var definition = catalog.Get(droppedItem.ItemId);
-            if (definition.Stackable || droppedItem.Stackable || definition.InventoryCategory != 1
+            if (definition.Stackable || droppedItem.Stackable || definition.InventoryCategory is not (1 or 6)
                 || !droppedItem.HasGroundEquipmentLayout(definition)
-                || droppedItem.Identity == null || droppedItem.Attributes > 31
+                || (!definition.IsCreatureArtifact && droppedItem.Identity == null) || droppedItem.Attributes > 31
                 || droppedItem.Count != 1 || droppedItem.StackLimit != 1 || droppedItem.Durability < 0
                 || (droppedItem.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
                 || droppedItem.Durability > definition.Durability
@@ -204,15 +209,17 @@ internal sealed partial class LocalStore
 
             // insertItemIntoInventory tries the corresponding page before
             // insertInvenItemIntoQuickSlot, which also accepts category1 gear.
-            var slots = definition.StorageSlots(loaded.State.InventoryCapacity).Concat(Enumerable.Range(3, 6));
+            string location = definition.IsCreatureArtifact ? "creature" : "main";
+            var slots = definition.IsCreatureArtifact ? Enumerable.Range(140, 49)
+                : definition.StorageSlots(loaded.State.InventoryCapacity).Concat(Enumerable.Range(3, 6));
             int empty = slots.FirstOrDefault(slot => !loaded.State.Items.Any(item =>
-                item.Location == "main" && item.Slot == slot), -1);
+                item.Location == location && item.Slot == slot), -1);
             if (empty < 0) return Reject(4);
-            var stored = droppedItem with { Location = "main", Slot = empty };
+            var stored = droppedItem with { Location = location, Slot = empty };
             var updated = loaded.State with { Items = [..loaded.State.Items, stored] };
             ValidateWorldState(loaded.Character, updated);
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
-            return new(loaded with { State = updated }, 0, checked((short)empty));
+            return new(loaded with { State = updated }, 0, checked((short)empty), stored.ItemSpace);
         }
     }
 
@@ -266,7 +273,7 @@ internal sealed partial class LocalStore
     internal StackableUseResult UseStackable(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeStackableUseRequest request,
         int userState, int usablePlace, bool village, DateTimeOffset now,
-        IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns = null)
+        IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns = null, bool apcPotionActive = false)
     {
         lock (_gate)
         {
@@ -274,7 +281,7 @@ internal sealed partial class LocalStore
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             if (userState is not (3 or 5 or 6 or 7 or 8 or 10 or 12))
                 return new(loaded, 19, false, false, null);
-            var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns);
+            var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns,apcPotionActive);
             if (result.Error == 0)
                 SaveWorldAndItems(db, transaction, characterId, result.Loaded.State);
             transaction.Commit();
@@ -284,7 +291,7 @@ internal sealed partial class LocalStore
 
     private static StackableUseResult PlanStackableUse(LoadedCharacter loaded, NativePvfArchive archive,
         NativeStackableUseRequest request, int userState, int usablePlace, bool village,
-        DateTimeOffset now, IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns)
+        DateTimeOffset now, IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns,bool apcPotionActive=false)
     {
         StackableUseResult Reject(byte error) => new(loaded, error, false, false, null);
         bool creatureBag = request.ItemSpace == 7;
@@ -301,7 +308,7 @@ internal sealed partial class LocalStore
             && request.Slot is not (>= 3 and <= 8)) return Reject(4);
 
         var useDefinition = NativeStackableUseCatalog.For(archive).Get(item.ItemId);
-        if (useDefinition.EffectItemEnabled) return Reject(19);
+        if (useDefinition.IsApcPotion && apcPotionActive) return Reject(7);
         if (useDefinition.UsablePlaces.Length != 0 && !useDefinition.UsablePlaces.Contains(usablePlace))
             return Reject(19);
         if (village && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))
@@ -331,6 +338,22 @@ internal sealed partial class LocalStore
             .Where(coolTime => coolTime.ExpireUtcSecond >= nowSecond).ToList();
         if (activeCooldowns.Any(coolTime => coolTime.ItemId == item.ItemId
             && coolTime.ExpireUtcSecond > nowSecond)) return Reject(19);
+
+        var effects = loaded.State.EffectItems;
+        if (useDefinition.EffectItemEnabled)
+        {
+            if (useDefinition.ExperienceBonusRate <= 0 && !useDefinition.HasStatChange
+                && !NativeExpertJobCatalog.IsQuestDropPotion(item.ItemId) && item.ItemId!=NativeExpertJobCatalog.ReinforcementPotion
+                || useDefinition.EffectDurationMilliseconds is not int duration || duration <= 0) return Reject(19);
+            var remaining = effects.Where(effect => effect.ExpireUtcSecond > nowSecond).ToList();
+            var previous = remaining.Find(effect => effect.ItemId == item.ItemId);
+            if (previous != null) remaining.Remove(previous);
+            if (remaining.Count >= 50) return Reject(19);
+            long expiry = Math.Max(previous?.ExpireUtcSecond ?? 0, nowSecond + duration / 1000);
+            if (expiry > 0x77359400) return Reject(19);
+            remaining.Add(new(item.ItemId, expiry, useDefinition.EffectTimerEnabled));
+            effects = remaining.ToArray();
+        }
 
         var updatedItems = loaded.State.Items.ToList();
         if (creatureBag)
@@ -375,11 +398,15 @@ internal sealed partial class LocalStore
         {
             Items = updatedItems.ToArray(),
             LearnedRecipeSlots = learnedRecipes,
+            EffectItems = effects,
             CoolTimeItems = activeCooldowns.OrderBy(coolTime => coolTime.ItemId).ToArray(),
             Fatigue = fatigueCost == 0 ? loaded.State.Fatigue : checked((ushort)Math.Max(0, loaded.State.Fatigue - fatigueCost))
         };
         ValidateWorldState(loaded.Character, updated);
-        return new(loaded with { State = updated }, 0, cooldownChanged, fatigueCost != 0, sessionCooldown);
+        return new(loaded with { State = updated }, 0, cooldownChanged, fatigueCost != 0, sessionCooldown)
+            { StartsRevivalBlessing=item.ItemId is 2600020 or 2680783 or 2749063 or 2749165,
+                SummonsDelilah=item.ItemId==2600154,
+                ApcPotionUntil=useDefinition.IsApcPotion ? nowSecond+useDefinition.CoolTimeMilliseconds/1000 : null };
     }
 
     private static int FatigueRecoveryCost(int itemId) => itemId switch
@@ -620,7 +647,7 @@ internal sealed partial class LocalStore
                 return MoveAccountCargoItems(db, transaction, loaded, NativeItemCatalog.For(archive), move);
             if (move.SourceSpace == 7 || move.DestinationSpace == 7)
             {
-                var result = MoveCreature(loaded, move);
+                var result = MoveCreature(loaded, move, archive);
                 if (result.Error != 0) return result;
                 ValidateWorldState(loaded.Character, result.Loaded.State);
                 SaveWorldAndItems(db, transaction, characterId, result.Loaded.State);
@@ -664,10 +691,18 @@ internal sealed partial class LocalStore
                 destinationSlot = catalog.Get(source.ItemId).StorageSlots(loaded.State.InventoryCapacity)
                     .Concat(!source.Stackable ? Enumerable.Range(3, 6) : [])
                     .FirstOrDefault(slot => !loaded.State.Items.Any(item => item.Location == "main" && item.Slot == slot), -1);
-            byte FitError(WorldItem item, string location, int slot) => location is "equipment" or "reserve_equipment"
-                ? catalog.Get(item.ItemId).EquipError(loaded.Character, slot, loaded.State, revisedLevelChannel)
-                : catalog.Get(item.ItemId).StorageSlots(loaded.State.InventoryCapacity).Contains(slot)
-                    || !item.Stackable && slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
+            byte FitError(WorldItem item, string location, int slot)
+            {
+                var definition = catalog.Get(item.ItemId);
+                if (location == "main")
+                    return definition.StorageSlots(loaded.State.InventoryCapacity).Contains(slot)
+                        || !item.Stackable && slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
+                byte error = definition.EquipError(loaded.Character, slot, loaded.State, revisedLevelChannel);
+                if (error != 0) return error;
+                if (location == "equipment" && (move.SourceSpace == 0 || move.DestinationSpace == 0)
+                    && definition.RandomOption && item.RandomOptions is not { First.Index: > 0 }) return 17;
+                return 0;
+            }
             if (destinationSlot < 0) return Reject();
             var target = loaded.State.Items.SingleOrDefault(item => item.Location == destinationLocation && item.Slot == destinationSlot);
             if (sourceLocation != destinationLocation && (source is { Identified: false } || target is { Identified: false }))

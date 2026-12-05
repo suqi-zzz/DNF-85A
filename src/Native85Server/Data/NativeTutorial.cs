@@ -6,6 +6,8 @@ internal sealed record TutorialMonster(int Id, byte Level, byte Kind, byte Team,
     internal byte? SpecialObjectIndex { get; init; }
     internal string SpawnRule {get;init;}="[fixed]";
     internal ushort HellGroupOrder {get;init;}
+    internal ushort HellGroupIndex { get; init; }
+    internal bool IsSpecialMapActor => SpecialObjectIndex.HasValue || HellGroupOrder != 0;
     internal byte HellDifficulty {get;init;}
     internal int Copies(int members)=>SpawnRule switch { "[ratio]"=>members, "[half]" when members>2=>2, _=>1 };
     internal bool IsNamed => Id is >= 50000 and <= 51000 or >= 56000 and <= 60000;
@@ -59,6 +61,7 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     }
     internal IReadOnlyDictionary<int, HashSet<int>> MapPassiveObjectIds { get; init; } = new Dictionary<int, HashSet<int>>();
     internal bool OrdinaryDungeon { get; init; }
+    internal NativeTimeSpiral? TimeSpiral { get; init; }
     internal byte HellDifficulty {get;init;}
     internal byte HellEvent {get;init;}
     internal (int X,int Y)? SealCell {get;init;}

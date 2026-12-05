@@ -115,6 +115,9 @@ internal sealed partial class LocalStore
     private int? CeraBonusRate { get; }
 
     private static int? LoadEventParameter(SqliteConnection db, SqliteTransaction migration, int eventType, long? timestamp = null)
+        => LoadEventWords(db,migration,eventType,timestamp)?.First;
+
+    private static (int First,int Second)? LoadEventWords(SqliteConnection db, SqliteTransaction migration, int eventType,long? timestamp)
     {
         using var command = db.CreateCommand();
         command.Transaction = migration;
@@ -130,7 +133,7 @@ internal sealed partial class LocalStore
         // StartSnapshotRows rejects duplicate active rows and out-of-word parameters.
         if (!rows.Read() || rows.GetValue(0) is not long first || first is < 0 or > ushort.MaxValue
             || rows.GetValue(1) is not long second || second is < 0 or > ushort.MaxValue || rows.Read()) return null;
-        return (int)first;
+        return ((int)first,(int)second);
     }
     private static void InitializeCeraSchema(SqliteConnection db, SqliteTransaction migration)
     {
@@ -364,7 +367,7 @@ internal sealed partial class LocalStore
                 byte currentSlotLimit = 0;
                 NativeItemDefinition? feed = null;
                 NativeCeraPackagePart[]? packageParts=null;
-                bool packageBuy=giftRecipient==null && goods!=null && (goods.Group==7 || edition!=null) &&
+                bool packageBuy=giftRecipient==null && goods!=null && (goods.Group is 7 or 9 || edition!=null) &&
                     items.Contains(goods.ItemId) && items.Get(goods.ItemId).StackableType=="[cera package]";
                 catalog.BuyLimits.TryGetValue(selection.GoodsNo, out var limit);
                 if(edition!=null) limit=null;
@@ -391,9 +394,19 @@ internal sealed partial class LocalStore
                         long count=0;
                         foreach(var part in packageParts)
                         {
+                            if(part.Item == 1)
+                            {
+                                if (part.Ability != 0 || part.Count > 100000 - state.Coins) { error=79; break; }
+                                count++;
+                                continue;
+                            }
                             if(!items.Contains(part.Item)) {error=17;break;}
                             var item=items.Get(part.Item);
-                            if (item.Avatar is { } suit)
+                            if (catalog.Contracts.TryGetValue(part.Item, out var componentContract))
+                            {
+                                if (part.Ability != 0 || !componentContract.SupportsCheckout) {error=17;break;}
+                            }
+                            else if (item.Avatar is { } suit)
                             {
                                 if(part.Ability!=0 && !suit.AbilityKeys.Contains(part.Ability)) {error=17;break;}
                             }
@@ -422,8 +435,21 @@ internal sealed partial class LocalStore
                 }
                 else if (catalog.Contracts.TryGetValue(goods.ItemId, out var contract))
                 {
-                    if (giftRecipient != null || goods.Group is not (2 or 7 or 9) || contract.Type is not (29 or 92)
-                        || contract.Days == 0 || !items.Contains(goods.ItemId)) error = 17;
+                    if (giftRecipient != null || goods.Group is not (2 or 7 or 9) || !contract.SupportsCheckout
+                        || !items.Contains(goods.ItemId)) error = 17;
+                }
+                else if(goods.ItemId==195)
+                {
+                    byte flag=state.SkillTreeIndex==1 ? state.OneDayLetheSecondState : state.OneDayLetheState;
+                    if(giftRecipient!=null || goods.Count!=1 ||
+                        !ActiveContracts(db,transaction,accountId,checkoutUtc).Any(row=>row.Type==33) ||
+                        flag is not (1 or 2)) error=17;
+                }
+                else if (goods.ItemId==195)
+                {
+                    if (giftRecipient!=null || goods.Count!=1 ||
+                        !ActiveContracts(db,transaction,accountId,checkoutUtc).Any(row=>row.Type==33)) error=17;
+                    else if(state.OneDayLetheState is not (1 or 2) && state.OneDayLetheSecondState is not (1 or 2)) error=17;
                 }
                 else if (goods.UnlocksSkillStyle)
                 {
@@ -590,6 +616,18 @@ internal sealed partial class LocalStore
                 {
                     foreach(var part in packageParts)
                     {
+                        if (part.Item == 1)
+                        {
+                            state=state.CreditPaidCoins(part.Count);
+                            packageOutputs.Add(new(part.Item,part.Count));
+                            continue;
+                        }
+                        if (catalog.Contracts.ContainsKey(part.Item))
+                        {
+                            ActivatePackageContract(db,transaction,accountId,catalog,part.Item,part.Count,checkoutUtc,activatedContracts);
+                            packageOutputs.Add(new(part.Item,part.Count));
+                            continue;
+                        }
                         var item=items.Get(part.Item);
                         int copies=item.Stackable ? 1 : part.Count;
                         for(int copy=0;copy<copies;copy++)
@@ -650,6 +688,20 @@ internal sealed partial class LocalStore
                         catalog.RestrictCodes.GetValueOrDefault(contract.TargetItem));
                     activatedContracts.Add(remaining);
                     delivered = state;
+                }
+                else if(goods.ItemId==195)
+                {
+                    loaded=ConfirmLethePurchase(db,transaction,accountId,loaded with {State=state},archive);
+                    state=loaded.State;
+                    activatedContracts.Add(new NativePremiumTime(33,0));
+                    delivered=state;
+                }
+                else if (goods.ItemId==195)
+                {
+                    loaded=ConfirmLethePurchase(db,transaction,accountId,loaded with {State=state},archive);
+                    state=loaded.State;
+                    activatedContracts.Add(new NativePremiumTime(33,0));
+                    delivered=state;
                 }
                 else if (offers[index].SkillStyle)
                     delivered = NativeCharacterSkillGrants.For(archive).ActivateSkillStyle(loaded with { State = state }, template);
@@ -757,6 +809,11 @@ internal sealed partial class LocalStore
                     0, item with { Location = "cashshop" }, checkoutUtc, mailExpiry);
                 newMail = true;
                 return state;
+            }
+            if (activatedContracts.Count > 0)
+            {
+                loaded = ReconcileContractSkills(db,transaction,loaded with { State = state },archive);
+                state = loaded.State;
             }
             ValidateWorldState(loaded.Character, state);
             SaveWorldAndItems(db, transaction, characterId, state);

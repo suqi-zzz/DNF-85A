@@ -4,6 +4,7 @@ using Native85Server.Protocol;
 namespace Native85Server.Runtime;
 
 internal sealed record GuildMembershipChanged(Guid Selection) : NativeDungeonPublication;
+internal sealed record GuildInfoChanged(Guid Selection, int Guild) : NativeDungeonPublication;
 
 internal sealed partial class NativeWorldSessions
 {
@@ -19,6 +20,12 @@ internal sealed partial class NativeWorldSessions
 
     internal sealed partial class Selection
     {
+        internal void PublishGuildInfo(int guild)
+        {
+            lock (owner._worldGate)
+                foreach (var peer in owner._inWorld.Values.Where(p=>p.Member.ServerGroup==serverGroup && p.Character.State.GuildId==guild))
+                    peer.Member.Queue.TryWrite(new GuildInfoChanged(peer.Member.SelectionId,guild));
+        }
         internal void PublishGuildMessage(int guild,byte[] body)
         {
             lock(owner._worldGate)

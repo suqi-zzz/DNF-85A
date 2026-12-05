@@ -44,14 +44,26 @@ internal sealed partial class LocalStore
 
     internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
-        NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false)
+        NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false,
+        List<NativePacket>? letheNotices = null)
     {
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             RefreshBlacklistPoints(db, transaction, characterId, blacklist, now);
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
-            var state = loaded.State.LeaveDeathTower().AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+            var letheState = ResolveLethe(db,transaction,loaded.Character,loaded.State,archive);
+            if (!ReferenceEquals(letheState,loaded.State))
+            {
+                letheNotices?.AddRange(WorldPackets.LetheTreeChanges(loaded.State,letheState));
+                ValidateWorldState(loaded.Character,letheState);
+                SaveWorldDocument(db,transaction,characterId,letheState);
+                loaded=loaded with {State=letheState};
+            }
+            var state = ApplyDailyItems(db,transaction,loaded.Character,loaded.State.LeaveDeathTower(),archive,fatigueDayStartUtc,now,out _,out _)
+                .AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+            if (state.EffectItems.Any(item => item.ExpireUtcSecond <= now))
+                state = state with { EffectItems = state.EffectItems.Where(item => item.ExpireUtcSecond > now).ToArray() };
             var grants = NativeCharacterSkillGrants.For(archive);
             state = pvpSkillTree ? grants.ReconcileAwakening(loaded.Character, state) : grants.ReconcileOwnedSkills(loaded.Character, state, refunds);
             if (!towns.Towns.TryGetValue(state.Village, out var town))
@@ -69,7 +81,7 @@ internal sealed partial class LocalStore
             if (state != loaded.State)
             {
                 ValidateWorldState(loaded.Character, state);
-                if (loaded.State.InDeathTower) SaveWorldAndItems(db, transaction, characterId, state);
+                if (loaded.State.InDeathTower || state.Items!=loaded.State.Items) SaveWorldAndItems(db, transaction, characterId, state);
                 else SaveWorldDocument(db, transaction, characterId, state);
                 loaded = loaded with { State = state };
             }

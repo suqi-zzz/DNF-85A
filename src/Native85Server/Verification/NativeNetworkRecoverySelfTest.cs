@@ -12,7 +12,7 @@ namespace Native85Server.Verification;
 
 internal static class NativeNetworkRecoverySelfTest
 {
-    private sealed class ManualTime(long milliseconds) : TimeProvider
+    internal sealed class ManualTime(long milliseconds) : TimeProvider
     {
         private long _milliseconds = milliseconds;
         private readonly object _gate = new();
@@ -615,11 +615,11 @@ internal static class NativeNetworkRecoverySelfTest
     }
     private static NativeDungeonResult Result(TutorialRun run, NativePvfArchive archive) =>
         NativeDungeonResult.FromCompletedRun(run, NativeDungeonRankRules.Load(archive), new(0, 0, [(0, 0, 95)], 95, 1, 0, new int[5], 0));
-    internal static TutorialRun CompletedLorien(NativePvfArchive archive)
+    internal static TutorialRun CompletedLorien(NativePvfArchive archive, TimeProvider? time = null)
     {
         var dungeon = NativeDungeonCatalog.For(archive).Get(1); var maze = dungeon.Mazes.Single();
         var run = new TutorialRun(NativeDungeonSceneLoader.Load(archive, 0, dungeon, maze, (0, 0), (0, 2)),
-            1000, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
+            1000, time, monsterDrops: NativeTutorialMonsterDropGenerator.For(archive));
         void Clear()
         {
             run.FinishLoading();

@@ -4,7 +4,7 @@ internal sealed record NativeClearExpContext(int KilledMonsters, int StandardLev
     int Members, byte Difficulty, float PartyEventWeight, bool RiskDungeon);
 internal sealed record NativeClearGoldContext(int StandardLevel, int Members, byte Difficulty,
     int RankBonusIndex, ushort OrdinaryWeight, ushort EliteWeight, ushort BossWeight);
-internal readonly record struct NativeHuntingExperience(int Total, int PartyBonus, int WeekendBonus, int AccelerationBonus = 0);
+internal readonly record struct NativeHuntingExperience(int Total, int PartyBonus, int WeekendBonus, int AccelerationBonus = 0, int PremiumBonus = 0);
 
 /// <summary>PVF server-parameter economy weights and the supplied native clear
 /// formulas. Required database values are supplied explicitly by their owner.</summary>
@@ -64,7 +64,7 @@ internal sealed class NativeDungeonEconomyRules
 
     internal NativeHuntingExperience SoloMonsterExperience(NativeDungeonDefinition dungeon, byte difficulty,
         TutorialMonster monster, int characterLevel, NativeMonsterRewardTable table, bool weekendEvent, int members = 1,
-        bool accelerated = false)
+        bool accelerated = false, int guildRate = 0, int premiumRate = 0)
     {
         // CParty::kill_monster uses the character-level reference in dungeon 100.
         bool characterBased = dungeon.Id == 100;
@@ -77,7 +77,9 @@ internal sealed class NativeDungeonEconomyRules
         int weekend = weekendEvent ? checked((int)((long)earned * _weekendExperiencePercent / 100)) : 0;
         int partyBonus = partyWeight == 0 ? 0 : checked(earned - Truncate(earned / (double)partyWeight));
         int acceleration = accelerated ? checked((int)((long)earned*30/100)) : 0;
-        return new(checked(earned + weekend + acceleration), partyBonus, weekend, acceleration);
+        int guild = checked((int)((long)earned * guildRate / 100));
+        int premium = checked((int)((long)earned * premiumRate / 100));
+        return new(checked(earned + weekend + acceleration + guild + premium), partyBonus, weekend, acceleration, premium);
     }
 
     internal uint BaseClearExperience(NativeDungeonDefinition dungeon, NativeMonsterRewardTable table, NativeClearExpContext context)
@@ -108,17 +110,15 @@ internal sealed class NativeDungeonEconomyRules
 
     internal int[] GenerateClearGold(NativeClearRewardRules rewards, NativeClearGoldContext context, Runtime.NativeLibcRandom random)
     {
-        // PrepareGoldRewardReference stores get_member_count() verbatim and
-        // CClearReward::generateSpecificItem indexes party_member_drop_bonus_
-        // with that value. The native array has four entries, so indices 1..3
-        // are representable but a four-seat party reads past the array. Keep
-        // reproducing the proven indexing for supported values and reject the
-        // native out-of-bounds case; do not silently reinterpret it as count-1.
-        if (context.Members < 1 || context.Members >= rewards.PartyGoldBonuses.Count || context.Difficulty > 4)
+        if (context.Members is < 1 or > 4 || context.Difficulty > 4)
             throw new InvalidDataException("原生金币奖励队伍或难度上下文尚未核验。");
         var gold = rewards.GoldRanges[context.StandardLevel is >= 0 and <= 200 ? context.StandardLevel : 0];
+        // VM 0x810E11B uses the actual member count. The four-member slot is the
+        // same word the PVF importer fills with the first rarity threshold at 0x810F476.
+        float partyRate = context.Members == 4 ? BitConverter.Int32BitsToSingle(rewards.RarityThresholds[0])
+            : rewards.PartyGoldBonuses[context.Members];
         float multiplier = (float)((1.0 + RankBonus(context.RankBonusIndex))
-            * rewards.DifficultyGoldBonuses[context.Difficulty] * rewards.PartyGoldBonuses[context.Members]);
+            * rewards.DifficultyGoldBonuses[context.Difficulty] * partyRate);
         int basis = checked(175 * gold.Base) / 1000;
         int weightedKills = checked(context.OrdinaryWeight + 2 * (2 * context.BossWeight + context.EliteWeight));
         int firstWeight = checked(basis * weightedKills) / 2;

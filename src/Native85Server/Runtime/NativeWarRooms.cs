@@ -253,7 +253,7 @@ internal sealed partial class NativeWorldSessions
                 int basis=(int)(room.Field.MonsterExperience(monster.Group)*monster.KillScale);
                 var awards=seats.Select(s=>(owner._inWorld[s.Member.SelectionId].Character.Character,basis,s.Points)).ToArray();
                 var channel=resources.Channels.Single(c=>c.Port==WarPort);
-                owner.DungeonStore.CreditWarExperience(resources,channel,dungeon,awards,false);
+                var credits=owner.DungeonStore.CreditWarExperience(resources,channel,dungeon,awards,false);
                 if(!room.Ground.CommitPrepared(prepared)) throw new InvalidOperationException("战场掉落标识冲突。");
                 long now=owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds();
                 foreach(var drop in prepared) room.DroppedAt[drop.UniqueId]=now/1000;
@@ -262,6 +262,8 @@ internal sealed partial class NativeWorldSessions
                 if(target!=null) target.Points=checked(target.Points+Math.Max(0,points));
                 using var w=new PacketWriter();w.U16(monsterId);w.Bytes(items);w.Byte(1);w.U16(uid);w.U16(unchecked((ushort)points));
                 var packet=w.ToArray();foreach(var seat in seats) Notify(seat.Member,NotificationType.ENUM_NOTIPACKET_DIE_MONSTER,packet);
+                for(int i=0;i<seats.Length;i++)
+                    if(credits[i].InventoryChanged) seats[i].Member.Queue.TryWrite(new NativeTradeInventoryReload(seats[i].Member.SelectionId));
                 if(room.Monsters.Length==0) room.Due=now;
                 return true;
             }

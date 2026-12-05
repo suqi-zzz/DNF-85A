@@ -4,7 +4,7 @@ using Native85Server.Runtime;
 namespace Native85Server.Data;
 
 internal sealed record EnchantResult(byte Error, int Rate = 0, bool Success = false,
-    LoadedCharacter? Artisan = null, LoadedCharacter? Customer = null, byte[]? Report = null);
+    LoadedCharacter? Artisan = null, LoadedCharacter? Customer = null, byte[]? Report = null, ExpertProgress Progress=ExpertProgress.None);
 
 internal sealed partial class LocalStore
 {
@@ -51,8 +51,9 @@ internal sealed partial class LocalStore
             if (!removed.Complete || removed.Removed.Count > byte.MaxValue) return new(21);
             int? gained = bonuses.Draw(rate);
             bool success = gained.HasValue;
-            int experience = checked(crafter.State.ExpertJobExperience + (gained ?? 0));
-            var crafterState = removed.State with { ExpertJobExperience = experience, Money = checked(removed.State.Money+fee) };
+            var progress=ExpertProgress.None;
+            var crafterState = removed.State with { Money = checked(removed.State.Money+fee) };
+            if(gained.HasValue) crafterState=resources.ExpertJobs.AwardExperience(crafter.Character,crafterState,gained.Value,out progress);
             var customerState = self ? crafterState : client.State with { Money = client.State.Money-fee };
             if (success || customerCard)
             {
@@ -66,10 +67,10 @@ internal sealed partial class LocalStore
             if (!self) { ValidateWorldState(customer,customerState); SaveWorldAndItems(db,tx,customer.Id,customerState); }
             using var w = new PacketWriter();
             w.Byte(1); w.Byte(self ? (byte)0 : (byte)1); w.Byte(success ? (byte)1 : (byte)0);
-            w.I32(experience); w.I32(crafterState.Money); w.Byte((byte)removed.Removed.Count);
+            w.I32(crafterState.ExpertJobExperience); w.I32(crafterState.Money); w.Byte((byte)removed.Removed.Count);
             foreach (var cost in removed.Removed) { w.Byte(cost.Space); w.U16(checked((ushort)cost.Slot)); w.I32(cost.Count); }
             tx.Commit();
-            return new(0,rate.Chance,success,crafter with { State=crafterState },client with { State=customerState },w.ToArray());
+            return new(0,rate.Chance,success,crafter with { State=crafterState },client with { State=customerState },w.ToArray(),progress);
         }
     }
 }

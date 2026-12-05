@@ -35,6 +35,10 @@ internal static class NativeExperience
         };
         if (level == loaded.Character.Level) return result;
         var state = NativeCharacterSkillGrants.For(archive).ReconcileAwakening(result.Character, result.State);
+        if(loaded.Character.Level<20 && level>=20)
+            state=LocalStore.RefillTowerInvitations(state,NativeItemCatalog.For(archive));
+        if (state.ExpertJobType != 0)
+            state = NativeExpertJobCatalog.For(archive).AwardExperience(result.Character,state,0,out _);
         return NativeQuestCatalog.Load(archive).ResetUrgentQuestWaitingList(result with { State = state });
     }
 }

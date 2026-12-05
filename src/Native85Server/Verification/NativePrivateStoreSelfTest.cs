@@ -103,5 +103,31 @@ internal static class NativePrivateStoreSelfTest
         if ((long)query.ExecuteScalar()! != 1) throw new InvalidDataException("卖家货款邮件异常。");
         Console.WriteLine("PASS durable listing, buyer preview and partial sale, commission, duplicate request and postal return");
         Console.WriteLine("PASS PVF stall doll, gate, NPC exclusion, create and remove broadcasts, retained doll");
+        var travel=settings.TownTravel.Areas[(1,0)].ServerMap;
+        var point = (from region in travel.VirtualAreas
+                     from px in Enumerable.Range(region.Rectangle.X,region.Rectangle.Width)
+                     let py = region.Rectangle.Y + region.Rectangle.Height/2
+                     where px>=0 && py>=0 && travel.NpcPositions.All(n=>Math.Abs(px-n.X)>=80 || Math.Abs(py-n.Y)>=150)
+                     select (X:(ushort)px,Y:(ushort)py)).First();
+        using var position = new PacketWriter();
+        position.U16(point.X); position.U16(point.Y); position.Byte(1); position.U16(0);
+        await client.Send(35,position.ToArray());
+        using var setupRoom = new PacketWriter(); setupRoom.U16(point.X); setupRoom.U16(point.Y);
+        await client.Send(570,setupRoom.ToArray());
+        var opened = (await client.ReadUntil(1,570)).Body;
+        if (opened[0]!=1) throw new InvalidDataException("强化房建房失败 "+Convert.ToHexString(opened));
+        var roomInfo = client.Seen.Last(p=>p.Class==0 && p.Id==508).Body;
+        ushort roomId=BitConverter.ToUInt16(roomInfo), ownerUid=BitConverter.ToUInt16(roomInfo,3);
+        using var joinRoom=new PacketWriter(); joinRoom.U16(roomId); joinRoom.U16(ownerUid);
+        await visitor.Send(572,joinRoom.ToArray());
+        if ((await visitor.ReadUntil(1,572)).Body[0]!=1) throw new InvalidDataException("加入强化房失败。");
+        await client.ReadUntil(0,519);
+        using var msg=new PacketWriter();msg.Dstr(System.Text.Encoding.Unicode.GetBytes("测试强化"));
+        await client.Send(585,msg.ToArray());
+        if (!(await visitor.ReadUntil(0,523)).Body.AsSpan().StartsWith(msg.ToArray())) throw new InvalidDataException("强化房留言不一致。");
+        await visitor.Send(573,[]); await visitor.ReadUntil(1,573); await client.ReadUntil(0,520);
+        await client.Send(571,[]);
+        if ((await client.ReadUntil(1,571)).Body[0]!=1) throw new InvalidDataException("强化房未正常关闭。");
+        Console.WriteLine("PASS town upgrade room: create at PVF coordinate, join, master message, leave and destroy");
     }
 }

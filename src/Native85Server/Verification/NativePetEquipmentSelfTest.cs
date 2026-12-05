@@ -15,8 +15,10 @@ internal static class NativePetEquipmentSelfTest
         int end = Enumerable.Range(0, tokens.Count - 3).Single(i => tokens[i].Text == "[step]"
             && tokens[i + 1].ScanInt(rewardPath) == 8);
         string path = Path.Combine(directory, "pet.pvf");
+        const string petScript = "creature/2013snake_red/red.cre";
         NativePvfFixture.Write(archive, path, new Dictionary<string, byte[]>
         {
+            [petScript] = NativePvfFixture.ChangeAfter(archive, petScript, "[artifact slot]", 1, NativePvfFixture.StringIndex(archive, "blue")),
             [rewardPath] = NativePvfFixture.ChangeToken(archive, rewardPath, tokens[end + 3], 63006),
             ["equipment/creature/egg_faras.equ"] = NativePvfFixture.ChangeAfter(archive,"equipment/creature/egg_faras.equ","[output index]",1,63229)
         });
@@ -36,6 +38,16 @@ internal static class NativePetEquipmentSelfTest
         var grant = store.ClaimRainbowReward(account.Id, role.Id, template, resources);
         var pet = grant.Owner.State.Items.Single(item => item.Creature != null);
         Check(grant.Error == 0 && pet.Creature!.Egg);
+        var catalog = NativeItemCatalog.For(resources.Archive);
+        var artifacts = new List<WorldItem>();
+        foreach (string color in new[] { "[artifact red]", "[artifact blue]" })
+        {
+            var row = NativeItemDropCatalog.For(resources.Archive).Definitions.Values.First(x => x.Type == color);
+            var item = NativeItemFactory.Standalone.CreateDefault(catalog.Get(row.Id), 1, 0);
+            var pickup = store.PickupMonsterEquipment(account.Id, role.Id, template, resources.Archive, item);
+            Check(pickup.Error == 0 && pickup.NotificationCategory == 7);
+            artifacts.Add(item with { Slot = pickup.DestinationSlot });
+        }
         static byte[] Move(byte from, int sourceSlot, int id, byte to, int destination)
         {
             using var w = new PacketWriter();
@@ -60,6 +72,10 @@ internal static class NativePetEquipmentSelfTest
             Check((await client.ReadUntil(1, 19)).Body[0] == 0);
             await client.Send(19, Move(7, pet.Slot, pet.ItemId, 3, 23));
             Check((await client.ReadUntil(1, 19)).Body[0] == 1);
+            await client.Send(19, Move(7, artifacts[0].Slot, artifacts[0].ItemId, 3, 24));
+            Check((await client.ReadUntil(1, 19)).Body[0] == 0);
+            await client.Send(19, Move(7, artifacts[1].Slot, artifacts[1].ItemId, 3, 25));
+            Check((await client.ReadUntil(1, 19)).Body[0] == 1);
         }
         var saved = new LocalStore(database).LoadCharacter(account.Id, role.Id, template, resources.Archive);
         Check(saved.State.EquippedCreature == (pet with { Location = "equipment", Slot = 23 }));
@@ -69,12 +85,18 @@ internal static class NativePetEquipmentSelfTest
             var metadata = client.Seen.Single(p => p.Class == 0 && p.Id == 105).Body;
             Check(metadata[0] == 1 && BinaryPrimitives.ReadInt32LittleEndian(metadata.AsSpan(1)) == pet.AdditionalInfo);
             var bag = client.Seen.Single(p => p.Class == 0 && p.Id == 13 && p.Body[0] == 7);
-            Check(BinaryPrimitives.ReadUInt16LittleEndian(bag.Body.AsSpan(1)) == 0);
+            Check(BinaryPrimitives.ReadUInt16LittleEndian(bag.Body.AsSpan(1)) == 1);
+            Check(saved.State.Items.Single(i => i.Location == "equipment" && i.Slot == 25).ItemId == artifacts[1].ItemId);
+            await client.Send(19, Move(3, 25, artifacts[1].ItemId, 7, 150));
+            Check((await client.ReadUntil(1, 19)).Body[0] == 1);
             await client.Send(19, Move(3, 23, pet.ItemId, 7, 9));
             Check((await client.ReadUntil(1, 19)).Body[0] == 1);
         }
         var after = store.LoadCharacter(account.Id, role.Id, template, resources.Archive);
         Check(after.State.EquippedCreature == null && after.State.Items.Single(i => i.Creature != null) == (pet with { Slot = 9 }));
+        Check(after.State.Items.Single(i => i.Location == "creature" && i.Slot == 150) ==
+            (artifacts[1] with { Location = "creature", Slot = 150, SealState = 0 }));
+        Console.WriteLine("PASS CMD19 pet artifacts: modified PVF denies red, permits blue, reconnect and unequip preserve instance");
         Console.WriteLine("PASS owned pet equip, invalid equipment slot, reconnect metadata and unequip with original ID and growth state");
     }
 

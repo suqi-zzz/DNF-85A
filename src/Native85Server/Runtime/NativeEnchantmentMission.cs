@@ -163,6 +163,8 @@ internal sealed partial class NativeWorldSessions
                     owner.LeaveEnchant(_binding,false);
                     return [0,result.Error];
                 }
+                if(NativeExpertProgressNotice.Create(m.Enchanter.SelectionId,result.Artisan!,result.Progress,m.Quote.Resources) is { } progress)
+                    m.Enchanter.Queue.TryWrite(progress);
                 m.Enchanter.Queue.TryWrite(new EnchantReply(m.Enchanter.SelectionId,reply,result.Report!));
                 m.Enchanter.Queue.TryWrite(new NativeTradeInventoryReload(m.Enchanter.SelectionId));
                 m.Customer.Queue.TryWrite(new NativeTradeInventoryReload(m.Customer.SelectionId));

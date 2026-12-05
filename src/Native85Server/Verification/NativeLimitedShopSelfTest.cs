@@ -67,6 +67,80 @@ internal static class NativeLimitedShopSelfTest
             Console.WriteLine("PASS selection booster: boxed SAO purchase, wrong category retained, selected aura instance and receipt");
         }
         Console.WriteLine("PASS active SAO cash-shop purchase and later opening, real PVF gold price and contents, failed write and duplicate guard");
+        if (!chooseAura)
+            await VerifyBoxedContracts(archive, store, host, channel, db, timeout.Token);
+    }
+
+    private static async Task VerifyBoxedContracts(NativePvfArchive archive, LocalStore store, ServerHost host,
+        ChannelDefinition channel, SqliteConnection db, CancellationToken token)
+    {
+        var templates = CharacterTemplates.Load(archive);
+        var items = NativeItemCatalog.For(archive);
+        var catalog = NativeCeraCatalog.For(archive);
+        for (int variant = 0; variant < 22; variant++)
+        {
+            int box = 690000799 + variant;
+            var template = templates[(byte)(variant / 2)];
+            var buyer = store.Login("boxed-contract-" + variant,20,1);
+            var name = System.Text.Encoding.ASCII.GetBytes("Boxed" + (char)('A' + variant));
+            if (store.Create(buyer,name,template) != 0) throw new InvalidDataException("Contract parcel role");
+            var role = store.Characters(buyer.Id).Single();
+            var added = store.PickupMonsterStackable(buyer.Id,role.Id,template,archive,
+                NativeItemFactory.Standalone.CreateDefault(items.Get(box),1,0));
+            if (added.Error != 0) throw new InvalidDataException("Contract parcel stock");
+            var parts = NativeCeraPackage.Select(archive,items.Get(box),new(0,0,0,[],[]))!;
+            var expected = parts.Where(part => catalog.Contracts.ContainsKey(part.Item))
+                .ToDictionary(part => catalog.Contracts[part.Item].Type,
+                    part => catalog.Contracts[part.Item].Days * part.Count * 86400);
+            var before = added.Loaded.State;
+            await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+            await client.Login(buyer.Login);
+            await client.Select();
+            using var request = new PacketWriter();
+            request.U16(checked((ushort)added.DestinationSlot)); request.Byte(0);
+            var frame = client.Encode(516,request.ToArray());
+            var start = client.Seen.Count;
+            if (variant == 0)
+            {
+                using var fault = db.CreateCommand();
+                fault.CommandText = "CREATE TRIGGER reject_contract_parcel BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'parcel fixture'); END";
+                fault.ExecuteNonQuery();
+                try
+                {
+                    await client.Write(frame);
+                    if ((await client.ReadUntil(1,516)).Body[0] != 0 ||
+                        client.Seen.Skip(start).Any(p=>p.Class==0 && p.Id==66) ||
+                        store.ActiveContracts(buyer.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Count != 0 ||
+                        !store.LoadCharacter(buyer.Id,role.Id,template,archive).State.Items.Any(i=>i.ItemId==box))
+                        throw new InvalidDataException("Contract parcel rollback");
+                }
+                finally { fault.CommandText = "DROP TRIGGER reject_contract_parcel"; fault.ExecuteNonQuery(); }
+            }
+            await client.Write(frame);
+            if ((await client.ReadUntil(1,516)).Body[0] != 1) throw new InvalidDataException($"Contract parcel {box} failed");
+            var notices = client.Seen.Skip(start).Where(p=>p.Class==0 && p.Id==66).ToArray();
+            if (notices.Length != 2 || expected.Count != 2) throw new InvalidDataException("Missing contract notice");
+            foreach (var packet in notices)
+            {
+                var reader = new PacketReader(packet.Body);
+                if (reader.U16()!=2 || !expected.Remove(reader.Byte(),out int seconds) || reader.I32()!=seconds)
+                    throw new InvalidDataException("Contract term differs from PVF");
+            }
+            var after = store.LoadCharacter(buyer.Id,role.Id,template,archive);
+            if (after.State.Items.Any(i=>i.ItemId==box) || after.Character.ContractSkillLevels==0 ||
+                after.Character.ContractEquipmentLevels is not { Count: > 0 } || after.State.PaidCoins != before.PaidCoins+10)
+                throw new InvalidDataException("Contract parcel contents or entitlement");
+            foreach (var part in parts.Where(p=>p.Item!=1 && !catalog.Contracts.ContainsKey(p.Item)))
+                if (after.State.Items.Where(i=>i.ItemId==part.Item).Sum(i=>i.Count) !=
+                    before.Items.Where(i=>i.ItemId==part.Item).Sum(i=>i.Count) + part.Count)
+                    throw new InvalidDataException($"Missing component {part.Item} of parcel {box}");
+            long asOf = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var saved = store.ActiveContracts(buyer.Id,asOf);
+            await client.Write(frame);
+            if ((await client.ReadUntil(1,516)).Body[0]!=0 || !store.ActiveContracts(buyer.Id,asOf).SequenceEqual(saved))
+                throw new InvalidDataException("Replayed contract parcel");
+        }
+        Console.WriteLine("PASS all 22 native inventory contract parcels: two entitlements, complete contents, timed notices, rollback and replay");
     }
 
     internal static void Packages(NativePvfArchive source,string directory)

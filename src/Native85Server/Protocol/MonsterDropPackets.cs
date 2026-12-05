@@ -57,9 +57,9 @@ internal static class MonsterDropPackets
     {
         var item = drop.Item;
         if (definition.Stackable || item.Stackable || item.ItemId != definition.Id
-            || definition.InventoryCategory != 1
+            || definition.InventoryCategory is not (1 or 6)
             || !item.HasGroundEquipmentLayout(definition)
-            || item.Identity == null || item.Attributes > 31 || item.Durability > definition.Durability
+            || (!definition.IsCreatureArtifact && item.Identity == null) || item.Attributes > 31 || item.Durability > definition.Durability
             || item.Count != 1 || item.StackLimit != 1 || item.Durability < 0
             || (item.Attributes & 0x1F) != 0 && !definition.CanNormalUpgrade
             || !drop.AmplifierResolved || drop.AmplifyType != item.DisplayAmplifyType || drop.AmplifyValue != item.DisplayAmplifyValue)

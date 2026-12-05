@@ -4,7 +4,7 @@ using Native85Server.Protocol;
 namespace Native85Server.Data;
 
 internal sealed record MachineServiceResult(byte Error, LoadedCharacter? Customer = null, LoadedCharacter? Merchant = null,
-    IReadOnlyList<ItemGrant>? Output = null);
+    IReadOnlyList<ItemGrant>? Output = null, ExpertProgress Progress=ExpertProgress.None);
 
 internal sealed partial class LocalStore
 {
@@ -29,7 +29,9 @@ internal sealed partial class LocalStore
             var definition = catalog.Get(item.ItemId);
             if (definition.InventoryCategory != 1 || definition.AttachType == "[trade delete]") return new(17);
             if (definition.ImpossibleDisjoint) return new(19);
-            var rewards = resources.Machines.Generate(resources,definition,item,seller.State.DisjointGrade,self);
+            int level = resources.ExpertJobs.Level(seller.Character.Level,seller.State.ExpertJobType,seller.State.ExpertJobExperience);
+            var modifiers = NativeExpertEquipment.Equipped(seller,catalog,level);
+            var rewards = resources.Machines.Generate(resources,definition,item,seller.State.DisjointGrade,self,modifiers.DisjointResultPercent);
             if (rewards == null) return new(item.Identified ? (byte)17 : (byte)211);
             var state = buyer.State with { Items = buyer.State.Items.Where(i=>i!=item).ToArray(),
                 Money = self ? buyer.State.Money : buyer.State.Money-fee };
@@ -37,14 +39,16 @@ internal sealed partial class LocalStore
             var machine = self ? inserted.State : seller.State with { Money = seller.State.Money+fee };
             var rules = resources.Machines;
             int Draw((int Lower,int Upper) range) => checked(range.Lower + NativeLibcRandom.Shared.GetRandInt(range.Upper-range.Lower+1));
-            machine = machine with { DisjointEndurance = Math.Max(0,machine.DisjointEndurance-Draw(rules.Wear)),
-                ExpertJobExperience = checked(machine.ExpertJobExperience + Draw(rules.Experience)) };
+            machine = machine with { DisjointEndurance = Math.Max(0,machine.DisjointEndurance-Draw(rules.Wear)) };
+            int gained=Draw(rules.Experience);
+            var progress=ExpertProgress.None;
+            if(gained>0) machine=resources.ExpertJobs.AwardExperience(seller.Character,machine,gained,out progress);
             var customerState = self ? machine : inserted.State;
             ValidateWorldState(customer,customerState);
             SaveWorldAndItems(db,tx,customer.Id,customerState);
             if (!self) { ValidateWorldState(merchant,machine); SaveWorldDocument(db,tx,merchant.Id,machine); }
             tx.Commit();
-            return new(0,buyer with { State=customerState },seller with { State=machine },inserted.Changed);
+            return new(0,buyer with { State=customerState },seller with { State=machine },inserted.Changed,progress);
         }
     }
 }

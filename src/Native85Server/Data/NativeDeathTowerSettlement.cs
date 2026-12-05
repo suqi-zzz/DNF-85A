@@ -89,7 +89,7 @@ internal sealed partial class LocalStore
         }
         var dungeon = settings.Dungeons.Get(finish.Dungeon);
         var reward = DeathTowerReward.Generate(settings,owner,dungeon,finish.Stage,bonus,MonsterRewards.AtLevel(role.Level),
-            ClearRewardEvents,channel,manage);
+            ClearRewardEvents,channel,manage,_clock.GetUtcNow().ToUnixTimeSeconds());
         _pvfHistory.Preserve(settings.Archive);
         var pending = new DeathTowerSettlement(finish.Run,settings.Archive.ContentHash,reward,w.ToArray());
         return owner with { State = owner.State with { PendingDeathTower = pending, LuckPoint = reward.LuckAfter } };
