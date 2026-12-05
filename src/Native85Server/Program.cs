@@ -11,6 +11,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && args[0] is "--launch-client" or "--check-runtime")
+            return await PortableInstallation.RunTool(args);
         if (args.Length == 0 || args[0] is "--help" or "-h")
         {
             Console.WriteLine("Native85Server：独立 Windows 85A 主工程，不引用 A21 实现或数据。");
@@ -40,7 +42,9 @@ internal static class Program
             Console.WriteLine("--selftest-account-cargo [原生PVF路径]：验证账号仓库。");
             Console.WriteLine("--selftest-cargo-transport [原生PVF路径]：验证装备跨界石的资格、事务、重放与跨角色取出。");
             Console.WriteLine("--selftest-inventory [原生PVF路径]：只验证隔离角色的库存/消耗品事务。");
-            Console.WriteLine("--serve [原生PVF路径]：启动本地服务端。要指定周期限购的当地重置小时，请使用 --serve <原生PVF路径> --checkout-reset-hour <0..23>。");
+            Console.WriteLine("--serve [原生PVF路径] [--data-dir 目录] [--checkout-reset-hour 0..23]：启动本地服务端。");
+            Console.WriteLine("--launch-client [DNF.exe 路径] [本地账号]：从同级 Run 或指定目录启动配套客户端。");
+            Console.WriteLine("--check-runtime：检查本机加密组件和 SQLite，无需 PVF。");
             Console.WriteLine("--recover-tutorial-reward 原生PVF路径 账号ID 角色ID 标志：补发已确认漏发的原生教程奖励。");
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
@@ -69,7 +73,10 @@ internal static class Program
                 }));
                 return recovery.Failures.Count == 0 ? 0 : 1;
             }
-            string path = args.Length > 1 ? Path.GetFullPath(args[1]) : DefaultArchive();
+            int optionStart = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal) ? 2 : 1;
+            string path = args[0] == "--serve" && optionStart == 1
+                ? PortableInstallation.FindArchive() ?? throw new FileNotFoundException("未找到 Script.pvf。请检查同级 Run 或 Server/Data/Pvf。")
+                : args.Length > 1 ? Path.GetFullPath(args[1]) : DefaultArchive();
             using var archive = new NativePvfArchive(path);
             var channels = ChannelCatalog.Load(archive);
             Console.WriteLine($"原生 PVF：{path}");
@@ -885,17 +892,26 @@ internal static class Program
             if (args[0] == "--serve")
             {
                 int? checkoutResetHour = null;
-                if (args.Length > 2)
+                string? dataDirectory = null;
+                for (int i = optionStart; i < args.Length; i += 2)
                 {
-                    if (args.Length != 4 || args[2] != "--checkout-reset-hour"
-                        || !int.TryParse(args[3], System.Globalization.NumberStyles.None,
-                            System.Globalization.CultureInfo.InvariantCulture, out int hour)
-                        || hour is < 0 or > 23)
-                        throw new InvalidDataException("周期限购重置小时必须为 0 到 23 的整数。");
-                    checkoutResetHour = hour;
+                    if (i + 1 >= args.Length) throw new ArgumentException($"缺少 {args[i]} 的参数。");
+                    if (args[i] == "--data-dir" && dataDirectory == null)
+                        dataDirectory = Path.GetFullPath(args[i + 1]);
+                    else if (args[i] == "--checkout-reset-hour" && checkoutResetHour == null)
+                    {
+                        if (!int.TryParse(args[i + 1], System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out int hour) || hour is < 0 or > 23)
+                            throw new InvalidDataException("周期限购重置小时必须为 0 到 23 的整数。");
+                        checkoutResetHour = hour;
+                    }
+                    else throw new ArgumentException($"启动参数无效或重复：{args[i]}");
                 }
-                string data = Directory.GetParent(Path.GetDirectoryName(path)!)!.FullName;
-                string logs = Path.Combine(Directory.GetParent(data)!.FullName, "logs"); Directory.CreateDirectory(logs);
+                PortableInstallation.CheckCipher();
+                string data = dataDirectory ?? (optionStart == 1 ? PortableInstallation.ServerData
+                    : Directory.GetParent(Path.GetDirectoryName(path)!)?.FullName ?? Path.GetDirectoryName(path)!);
+                Directory.CreateDirectory(data);
+                string logs = Path.Combine(Directory.GetParent(data)?.FullName ?? data, "logs"); Directory.CreateDirectory(logs);
                 await using var log = new StreamWriter(Path.Combine(logs, "server.log"), false, new UTF8Encoding(false)) { AutoFlush = true };
                 var stunEndpoints = NativeChannelSchedule.Load(data).StunEndpoints;
                 await using var stun = stunEndpoints.Count == 0 ? null : new NativeStunService(stunEndpoints);
@@ -903,13 +919,15 @@ internal static class Program
                 archive.Dispose(); // runtime owns immutable generations; release the original path for PVF editors
                 using var cancellation = new CancellationTokenSource();
                 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
-                Console.WriteLine("启动独立 85A 频道/角色大厅；游戏窗口内请手动操作。");
+                Console.WriteLine($"存档目录：{data}");
+                Console.WriteLine($"服务端日志：{Path.Combine(logs, "server.log")}。按 Ctrl+C 停止。");
                 try { await host.Run(cancellation.Token); }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             }
             return 0;
         }
-        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or SqliteException)
+        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or SqliteException
+            or System.Net.Sockets.SocketException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {
             Console.Error.WriteLine(args[0] == "--selftest" ? e.ToString() : e.Message);
             return 1;
@@ -918,12 +936,13 @@ internal static class Program
 
     private static string DefaultArchive()
     {
+        if (PortableInstallation.FindArchive() is { } portable) return portable;
         for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
         {
             string path = Path.Combine(directory.FullName, "runtime85", "Data", "Pvf", "Script.pvf");
             if (File.Exists(path)) return path;
         }
-        throw new FileNotFoundException("未找到原生 85A PVF，请提供路径；不会使用旧 runtime 的资源。");
+        throw new FileNotFoundException("未找到 Script.pvf。请将完整客户端放在 Server 同级的 Run，或提供原生 85A PVF 路径。");
     }
 
     private static void SelfTest(NativePvfArchive archive, IReadOnlyList<ChannelDefinition> channels)

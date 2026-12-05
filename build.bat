@@ -1,24 +1,24 @@
 @echo off
-setlocal
-
-set "DOTNET=dotnet"
-if exist "%ProgramFiles%\dotnet\dotnet.exe" set "DOTNET=%ProgramFiles%\dotnet\dotnet.exe"
-
-"%DOTNET%" build src\Native85Server\Native85Server.csproj -c Release
+setlocal DisableDelayedExpansion
+pushd "%~dp0"
+if errorlevel 1 exit /b 1
+where dotnet.exe >nul 2>&1
+if errorlevel 1 goto no_dotnet
+dotnet publish "src\Native85Server\Native85Server.csproj" -c Release -r win-x64 --self-contained true -o "artifacts\package\Server"
 if errorlevel 1 goto failed
-
+if not exist "artifacts\package\Server\start-server.cmd" goto failed
+if not exist "artifacts\package\Server\start-client.cmd" goto failed
+artifacts\package\Server\Native85Server.exe --check-runtime
+if errorlevel 1 goto failed
 echo.
-echo Build succeeded.
-echo Output: src\Native85Server\bin\Release\net10.0\
-echo Native85Server is the independent Windows mainline.
-echo.
-echo A21 experiment projects are archived and are not built here.
-pause
+echo Package ready: "%CD%\artifacts\package\Server"
+if /i not "%~1"=="--ci" pause
+popd
 exit /b 0
-
+:no_dotnet
+echo Install the .NET 10 SDK and reopen your terminal.
 :failed
-echo.
-echo Build failed. Please install the .NET SDK, then run build.bat again.
-echo Download: https://aka.ms/dotnet-download
-pause
+echo Build failed. Check the error above and the build requirements in README.md.
+if /i not "%~1"=="--ci" pause
+popd
 exit /b 1

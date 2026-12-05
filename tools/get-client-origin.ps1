@@ -1,8 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$ImagePath,
     [Parameter(Mandatory)][string]$ServerPvf,
-    [string]$ProjectImage = 'D:\网单\DNF\85A\DNF\Run\DNF.exe',
-    [string]$ArchivePath = 'D:\网单\DNF\85A\DNF.zip',
+    [string]$ProjectImage,
+    [string]$ArchivePath,
     [int]$ClientProcessId
 )
 $ErrorActionPreference = 'Stop'
@@ -27,7 +27,8 @@ if ($PSBoundParameters.ContainsKey('ClientProcessId')) {
 }
 $archiveHashes = $null
 $matchedExecutable = $null
-if (Test-Path -LiteralPath $ArchivePath -PathType Leaf) {
+if ($ArchivePath -and (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archiveHashes = [ordered]@{}
     $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
@@ -56,7 +57,7 @@ if (Test-Path -LiteralPath $ArchivePath -PathType Leaf) {
     serverPvf = $serverFile.FullName
     serverPvfSha256 = $serverHash
     clientAndServerPvfMatch = $serverHash -eq $files['Script.pvf']
-    projectImagePathMatches = $image -eq [IO.Path]::GetFullPath($ProjectImage)
+    projectImagePathMatches = if ($ProjectImage) { $image -eq [IO.Path]::GetFullPath($ProjectImage) }
     archive = $ArchivePath
     archiveHashes = $archiveHashes
     gameExeAndPvfMatchArchive = if ($archiveHashes) {

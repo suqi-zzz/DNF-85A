@@ -5,19 +5,27 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PlatformTarget>x64</PlatformTarget>
+    <NativeCipherDirectory>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'native85'))</NativeCipherDirectory>
+    <NativeCipherSource>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', '..', 'native', 'crypto85'))</NativeCipherSource>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
-    <None Include="..\..\native\crypto85\native85_cipher.dll" Link="native85_cipher.dll" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="..\..\artifacts\dproto85\session.exe;..\..\artifacts\dproto85\libantisvrimport.dll"
-          Condition="Exists('..\..\artifacts\dproto85\session.exe')" Link="Data\dproto85\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="..\..\artifacts\dproto85\tss\dp_comm_config;..\..\artifacts\dproto85\tss\dp_comm_config_head;..\..\artifacts\dproto85\tss\dp_code_config"
-          Condition="Exists('..\..\artifacts\dproto85\session.exe')" Link="Data\dproto85\tss\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="cfg\siroco*.cfg" CopyToOutputDirectory="PreserveNewest" />
+    <NativeCipherInput Include="$(NativeCipherSource)**\*.cpp;$(NativeCipherSource)**\*.h;$(NativeCipherSource)**\*.inc;$(NativeCipherSource)build.ps1" />
+    <None Include="$(NativeCipherDirectory)native85_cipher.dll" Link="native85_cipher.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\start-server.cmd;..\..\start-client.cmd" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="cfg\*.cfg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="cfg\member_*.tbl" CopyToOutputDirectory="PreserveNewest" />
     <None Update="cfg\guild_attendance.tbl" CopyToOutputDirectory="PreserveNewest" />
     <None Update="cfg\auction-taiwan.xml" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="cfg\auction-category-ranges.json" LogicalName="auction-category-ranges.json" />
   </ItemGroup>
+  <Target Name="BuildNativeCipher" BeforeTargets="PrepareForBuild" Inputs="@(NativeCipherInput)" Outputs="$(NativeCipherDirectory)native85_cipher.dll">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(NativeCipherSource)build.ps1&quot; -Compiler &quot;$(NativeCompiler)&quot; -OutputDirectory &quot;$(NativeCipherDirectory).&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(NativeCipherDirectory)native85_cipher.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

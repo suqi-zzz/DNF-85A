@@ -1,0 +1,36 @@
+name: Build Windows server
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Locate the native compiler
+        shell: msys2 {0}
+        run: printf 'NativeCompiler=%s\n' "$(cygpath -w "$(command -v g++)")" >> "$GITHUB_ENV"
+      - name: Publish and test the package
+        shell: cmd
+        run: call build.bat --ci
+      - name: Upload Server directory
+        uses: actions/upload-artifact@v4
+        with:
+          name: DNF-85A-Server-win-x64
+          path: artifacts/package/
+          if-no-files-found: error

@@ -5,8 +5,8 @@ $runtime=Join-Path $root 'runtime85'
 $sessionDirectory=Join-Path $root '_tmp'
 if ($env:DNF85_TEST_RUNTIME) {
     $runtime=(Resolve-Path -LiteralPath $env:DNF85_TEST_RUNTIME).Path
-    $relative=[IO.Path]::GetRelativePath($sessionDirectory,$runtime)
-    if ([IO.Path]::IsPathRooted($relative) -or $relative -in @('.','..') -or $relative.StartsWith('..\')) {
+    $testRoot = $sessionDirectory.TrimEnd('\') + '\'
+    if (!$runtime.StartsWith($testRoot, [StringComparison]::OrdinalIgnoreCase)) {
         throw '隔离运行目录须位于工作区 _tmp 内。'
     }
     $sessionDirectory=$runtime
@@ -15,7 +15,8 @@ if ($env:DNF85_TEST_RUNTIME) {
 }
 $stateFile=Join-Path $sessionDirectory 'native-session.json'
 $state=if(Test-Path -LiteralPath $stateFile){Get-Content -Raw -LiteralPath $stateFile|ConvertFrom-Json}else{[pscustomobject]@{serverPid=0;clientPid=0;testControl='user-manual'}}
-$gamePath='D:\网单\DNF\85A\DNF\Run\DNF.exe'
+$gamePath = Join-Path (Split-Path -Parent $runtime) 'Run\DNF.exe'
+if ($env:DNF85_CLIENT_PATH) { $gamePath = [IO.Path]::GetFullPath($env:DNF85_CLIENT_PATH) }
 $installedGame=$gamePath
 if ($ClientPath) {
     $image=Get-Item -LiteralPath $ClientPath
@@ -24,6 +25,9 @@ if ($ClientPath) {
     $gamePath=$image.FullName
     $Client=$true
     $NoClientCompat=$true
+}
+if ($Client -and !(Test-Path -LiteralPath $gamePath -PathType Leaf)) {
+    throw "未找到客户端：$gamePath。请指定 -ClientPath 或 DNF85_CLIENT_PATH。"
 }
 $runningGames=@(Get-CimInstance Win32_Process -Filter "Name='DNF.exe' OR Name='DNF1.exe'" | Where-Object {
     $_.ExecutablePath -in @($gamePath,$installedGame) -or ($_.ProcessId -eq $state.clientPid -and $_.ExecutablePath -eq $state.clientImage)
@@ -50,7 +54,7 @@ if($Deploy){
     # Copy files by their build-relative path. Copying an existing directory
     # to its own destination otherwise produces runtimes/runtimes on redeploy.
     foreach($item in Get-ChildItem -LiteralPath $output -File -Recurse){
-        $relative=[IO.Path]::GetRelativePath($output,$item.FullName)
+        $relative=$item.FullName.Substring($output.Length + 1)
         $destination=Join-Path $runtime $relative
         New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
         Copy-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
