@@ -4,6 +4,9 @@ pushd "%~dp0"
 if errorlevel 1 exit /b 1
 where dotnet.exe >nul 2>&1
 if errorlevel 1 goto no_dotnet
+if not defined DprotoDirectory set "DprotoDirectory=%CD%\artifacts\dproto85"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\restore-dproto85.ps1" "%DprotoDirectory%"
+if errorlevel 1 goto failed
 dotnet publish "src\Native85Server\Native85Server.csproj" -c Release -r win-x64 --self-contained true -o "artifacts\package\Server"
 if errorlevel 1 goto failed
 if not exist "artifacts\package\Server\start-server.cmd" goto failed

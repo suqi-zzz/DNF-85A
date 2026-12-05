@@ -2,7 +2,7 @@
 
 这是一个独立的 Windows 本地服务端，面向《地下城与勇士》台服 85A 配套客户端。它用 C# 和 .NET 10 实现频道、角色、城镇、任务、背包、战斗和结算，用 SQLite 保存本地进度，并从 85A 的 `Script.pvf` 读取游戏配置。部分多人玩法和历史活动仍在验证中。服务端监听本机回环地址，适合单机游玩和离线验证。
 
-项目提供服务端源码和构建包。请自行准备台服 85A 客户端、同版本 `Script.pvf`，以及该客户端版本所需的本地连接组件。
+项目提供服务端源码和构建包。请自行准备台服 85A 客户端、同版本 `Script.pvf`，以及该客户端版本所需的本地连接组件。普通台服客户端的角色列表和任务消息还需要服务端会话 SDK。v1.0.0 的 ZIP 漏装了这组文件，若使用此版，请先将配套服务端的完整 `Data\dproto85` 复制到 `Server\Data\dproto85`，再启动服务端。就绪日志应显示 `sdk-configured=True`。
 
 ## 下载和启动
 
@@ -34,6 +34,8 @@ Windows x64 构建包包含运行所需的 .NET 和 SQLite 组件。用包启动
 - 没有本地构建环境时，登录 GitHub，在工作流页面选择 **Run workflow**。任务成功后下载构建产物。首版为 `v1.0.0`，后续版本使用 `v1.0.<运行号>`。`main` 的服务端源码、原生加密适配器或随包启动脚本相对上一个发布版有变化时，构建成功后自动发布。PR 和手动构建提供临时构建产物。[Windows 工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
 
 开发时可以在 Visual Studio 打开 `DNF 85A.slnx`，或在根目录运行 `dotnet build -c Release`。只检查已发布目录能否加载依赖，可运行 `Native85Server.exe --check-runtime`。本机加密适配器位于 `native/crypto85`，服务端主工程位于 `src/Native85Server`。
+
+从 v1.0.1 开始，发布包包含上述会话 SDK。`build.bat` 校验本地缓存，首次构建会从固定的 v1.0.1 发布资产获取这五个文件。离线构建可将完整的 `dproto85` 放入 `artifacts/dproto85`，或用环境变量 `DprotoDirectory` 指定已有目录。
 
 ## 常见问题
 

@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/build-windows.yml'
       - 'build.bat'
+      - 'tools/restore-dproto85.ps1'
       - 'start-server.cmd'
       - 'start-client.cmd'
       - 'native/crypto85/**'
@@ -110,7 +111,7 @@ jobs:
             exit 0
           fi
 
-          server_paths=(src/Native85Server native/crypto85 start-server.cmd start-client.cmd)
+          server_paths=(src/Native85Server native/crypto85 tools/restore-dproto85.ps1 build.bat start-server.cmd start-client.cmd)
           notes=release/Server/CHANGELOG.txt
           if [[ -n "$previous" ]]; then
             base=$(git rev-parse "refs/tags/$previous^{commit}")
@@ -132,6 +133,12 @@ jobs:
           printf '\n版本 `%s` · 源码提交 `%s`\n' "$tag" "$GITHUB_SHA" >> "$notes"
 
           test "$(tr -d '\r\n' < release/Server/VERSION.txt)" = "$tag"
+          for file in session.exe libantisvrimport.dll tss/dp_comm_config tss/dp_comm_config_head tss/dp_code_config; do
+            if [[ ! -s "release/Server/Data/dproto85/$file" ]]; then
+              echo "::error::Missing Server/Data/dproto85/$file required by the 85A client."
+              exit 1
+            fi
+          done
           (cd release && zip -qr "$asset" Server)
           if [[ -z "$existing" ]]; then
             gh release create "$tag" --draft --title "DNF 85A 服务端 $tag" --notes-file "$notes" --target "$GITHUB_SHA"
