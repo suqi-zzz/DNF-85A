@@ -31,7 +31,7 @@ Windows x64 构建包包含运行所需的 .NET 和 SQLite 组件。用包启动
 
 - 构建电脑需要 Windows x64、**.NET 10 SDK** 和 **x64 MinGW-w64 GCC**（例如 MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-gcc`）。请把 `dotnet.exe` 和 `g++.exe` 所在目录加入 `PATH`，再打开终端。也可把环境变量 `NativeCompiler` 指向本机的 x64 `g++.exe`。[.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) · [MSYS2](https://www.msys2.org/)
 - 下载源码 ZIP 或克隆本仓库后，双击根目录的 `build.bat`。脚本自动还原 NuGet 包、从源码编译本机加密 DLL、发布自包含程序，并检查 DLL、SQLite 和配置能否加载。把输出 **`artifacts\package\Server`** 整个文件夹复制到 `Run` 旁边；本地构建会标记为 `local`。
-- 没有本地构建环境时，登录 GitHub，在工作流页面选择 **Run workflow**。任务成功后下载构建产物。版本格式为 `v1.0.<运行号>`；服务端源码、原生加密适配器或构建流程更新到 `main` 后会自动创建带变更说明的 Release。PR 和手动构建只上传临时产物。[Windows 工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
+- 没有本地构建环境时，登录 GitHub，在工作流页面选择 **Run workflow**。任务成功后下载构建产物。首版为 `v1.0.0`，后续版本使用 `v1.0.<运行号>`。`main` 的服务端源码、原生加密适配器或随包启动脚本相对上一个发布版有变化时，构建成功后自动发布。PR 和手动构建提供临时构建产物。[Windows 工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
 
 开发时可以在 Visual Studio 打开 `DNF 85A.slnx`，或在根目录运行 `dotnet build -c Release`。只检查已发布目录能否加载依赖，可运行 `Native85Server.exe --check-runtime`。本机加密适配器位于 `native/crypto85`，服务端主工程位于 `src/Native85Server`。
 

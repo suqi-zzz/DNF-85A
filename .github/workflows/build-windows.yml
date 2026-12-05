@@ -102,28 +102,29 @@ jobs:
 
           # Drafts and prereleases do not define the previous public package.
           previous=$(jq -r '[.[][] | select(.draft == false and .prerelease == false) | .tag_name
-            | select(test("^v1\\.0\\.[0-9]+$|^windows-portable-2026-12-05$"))]
-            | sort_by(if startswith("v1.0.") then split(".")[2] | tonumber else -1 end)
+            | select(test("^v1\\.0\\.[0-9]+$"))]
+            | sort_by(split(".")[2] | tonumber)
             | last // empty' <<< "$releases")
           if [[ "$previous" == v1.0.* && "${previous##*.}" -ge "$GITHUB_RUN_NUMBER" ]]; then
             echo "Release $previous already supersedes $tag."
             exit 0
           fi
 
+          server_paths=(src/Native85Server native/crypto85 start-server.cmd start-client.cmd)
           notes=release/Server/CHANGELOG.txt
-          printf '## 修复与变更\n\n' > "$notes"
           if [[ -n "$previous" ]]; then
             base=$(git rev-parse "refs/tags/$previous^{commit}")
             if ! git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
               echo "Published release $previous ($base) is not an ancestor of $GITHUB_SHA." >&2
               exit 1
             fi
-            if [[ "$base" == "$GITHUB_SHA" ]]; then
-              echo "Release $previous already contains $GITHUB_SHA."
+            if git diff --quiet "$base" "$GITHUB_SHA" -- "${server_paths[@]}"; then
+              echo "Server files are identical to $previous. Skipping release $tag."
               exit 0
             fi
+            printf '## 修复与变更\n\n' > "$notes"
             printf '与 `%s` 相比\n\n' "$previous" >> "$notes"
-            git log --format='- %s (`%h`)' "$base..$GITHUB_SHA" >> "$notes"
+            git log --full-history --format='- %s (`%h`)' "$base..$GITHUB_SHA" -- "${server_paths[@]}" >> "$notes"
             printf '\n[查看完整差异](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_SHA" >> "$notes"
           else
             printf '首次发布 Windows x64 服务端包。\n' >> "$notes"
