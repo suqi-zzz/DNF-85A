@@ -126,7 +126,7 @@ jobs:
             fi
             printf '## 修复与变更\n\n' > "$notes"
             printf '与 `%s` 相比\n\n' "$previous" >> "$notes"
-            git log --full-history --format='- %s (`%h`)' "$base..$GITHUB_SHA" -- "${server_paths[@]}" >> "$notes"
+            git log --full-history --format='- %s (`%h`)%+b' "$base..$GITHUB_SHA" -- "${server_paths[@]}" >> "$notes"
             printf '\n[查看完整差异](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_SHA" >> "$notes"
           else
             printf '首次发布 Windows x64 服务端包。\n' >> "$notes"
