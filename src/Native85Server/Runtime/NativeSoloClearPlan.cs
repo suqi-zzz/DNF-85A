@@ -13,7 +13,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
     internal NativeDungeonMemberPreparation GenerateMember(TutorialRun run, NativeDungeonResult result, LoadedCharacter owner,
         ChannelDefinition channel, NativePvfResources resources, NativeMonsterRewardTable monsterRewards,
         NativeClearRewardEvents events, CharacterManageInfo manage, ushort worldUid,
-        IReadOnlyList<int?>? partyLuck = null, int? shareGold = null, float globalExperience=0)
+        IReadOnlyList<int?>? partyLuck = null, int? shareGold = null, float globalExperience=0,bool pcRoom=false)
     {
         var dungeon = resources.Dungeons.Get(result.DungeonId);
         int level = run.Scene.BasisLevel;
@@ -25,7 +25,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var generator = resources.CreateClearRewardGenerator(NativeItemGeneratorRandomOwners.For(resources.Archive).ClearCards);
         int cells = run.Scene.GridTypes.Values.Count(grid => grid != 0);
         float scale = resources.ClearRewards.ItemProbabilityScale(run.MapMoves, cells);
-        var context = new NativeClearItemContext(level, result.Difficulty, "default", 100, scale, 0,
+        var context = new NativeClearItemContext(level, result.Difficulty, pcRoom?"pcroom default":"default", 100, scale, 0,
             new NativeLuckContext(partyLuck ?? [owner.State.LuckPoint], 0, 0));
 
         WorldItem? CreateItem(NativeItemGenerationRequest? generated)
@@ -36,12 +36,14 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         }
 
         var normal = new NativeCardReward(gold, CreateItem(generator.GenerateItem(dungeon, context)));
-        var paid = new NativeCardReward(0, CreateItem(generator.GenerateGoldCard(dungeon, context,
+        var paid = new NativeCardReward(0, dungeon.GoldCardDisabled ? null : CreateItem(generator.GenerateGoldCard(dungeon, context,
             events.FreeGoldCard, events.BlankGoldCardItem, factory.Random)));
         var experience = ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience);
         var member = new NativeDungeonMemberPreparation(owner.Character.AccountId, owner.Character.Id,
-            experience, normal, null, paid, 0, events.FreeGoldCard ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
+            experience, normal, pcRoom ? new NativeCardReward(0,CreateItem(generator.PcRoomBonus(dungeon,context,events.PcRoomBlank,factory.Random))) : null,
+            paid, 0, events.FreeGoldCard ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
         {
+            GoldCardDisabled=dungeon.GoldCardDisabled,
             QuestClear = NativeQuestClearRewards.Generate(owner, dungeon.Id, result.Difficulty, resources.Archive, factory),
             UnlockedDifficulty = resources.Ranks.UnlockedDifficulty(result,
                 run.Revivals == 0 && Report.Members.Any(row => row.Shots == worldUid && row.Value <= 10))

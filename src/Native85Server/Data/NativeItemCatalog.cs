@@ -224,6 +224,7 @@ internal sealed class NativeItemCatalog
         _stackable = NativeCharacterInitialData.Index(archive, "stackable/stackable.lst");
     }
     internal static NativeItemCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
+    internal IReadOnlyDictionary<int,string> EquipmentIndex => _equipment;
     internal bool Contains(int id) => _equipment.ContainsKey(id) || _stackable.ContainsKey(id);
     internal NativeItemDefinition Get(int id)
     {

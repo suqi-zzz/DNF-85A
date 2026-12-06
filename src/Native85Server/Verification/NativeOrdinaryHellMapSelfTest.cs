@@ -422,6 +422,15 @@ internal static class NativeOrdinaryHellMapSelfTest
                 if(seal.Length==0 || seal.Any(m=>m.HellDifficulty!=scene.HellDifficulty))
                     throw new InvalidDataException("封印房怪物未按难度生成。");
                 VerifySealExit(scene);
+                var gmRun=new TutorialRun(scene,1000);
+                if(gmRun.GmSelectHellGroup(resources,-1) || !gmRun.GmSelectHellGroup(resources,seal[0].HellGroupIndex))
+                    throw new InvalidDataException("GM 深渊命令未按当前 PVF 组合表选择。");
+                var configured=gmRun.Scene.Monsters[layout.SealMap].Where(m=>m.HellGroupOrder!=0).ToArray();
+                if(configured.Length==0 || configured.Any(m=>m.HellGroupIndex!=seal[0].HellGroupIndex))
+                    throw new InvalidDataException("GM 指定组合后封印房的实际怪物组不符。");
+                VerifySealExit(gmRun.Scene);
+                var visited=new TutorialRun(gmRun.Scene with {StartX=layout.SealX,StartY=layout.SealY},1000,startMapForTest:layout.SealMap);
+                if(visited.GmSelectHellGroup(resources,seal[0].HellGroupIndex)) throw new InvalidDataException("已生成封印房仍允许替换。");
                 await VerifySealDrops(archive, directory, scene);
                 Console.WriteLine($"PASS active Hell Party: actual CMD16, consumed pass, seal coordinates {layout.SealX},{layout.SealY}, map {layout.SealMap}, {seal.Length} group members");
                 continue;

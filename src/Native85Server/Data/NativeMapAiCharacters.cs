@@ -17,6 +17,7 @@ internal sealed class NativeMapAiCharacters
     internal static NativeMapAiCharacters For(NativePvfArchive archive) =>
         Catalogs.GetValue(archive, value => new(value));
     internal byte Level(int id) => _levels.GetOrAdd(id, ReadLevel);
+    internal bool Contains(int id)=>_index.ContainsKey(id);
     private byte ReadLevel(int id)
     {
         if (!_index.TryGetValue(id,out var script)) throw new InvalidDataException($"地图 APC 缺少索引 {id}。");

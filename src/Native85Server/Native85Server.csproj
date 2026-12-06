@@ -23,6 +23,7 @@
     <None Include="$(NativeCipherDirectory)native85_cipher.dll" Link="native85_cipher.dll"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\start-server.cmd;..\..\start-client.cmd" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <None Include="..\..\docs\85A-GM指令.md" Link="85A-GM指令.md" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <None Include="$(DprotoDirectory)/session.exe;$(DprotoDirectory)/libantisvrimport.dll"
           Condition="Exists('$(DprotoDirectory)')" Link="Data/dproto85/%(Filename)%(Extension)" ExcludeFromSingleFile="true"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

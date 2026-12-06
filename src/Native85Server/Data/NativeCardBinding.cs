@@ -32,6 +32,7 @@ internal sealed class NativeCardBindRules
             }
         }
     }
+    internal IEnumerable<int> RateIndices => _rates.Keys.Order();
     internal int Draw(int index, int rarity)
     {
         if (!_rates.TryGetValue(index, out var rate) || rarity is < 0 or > 3) return 0;

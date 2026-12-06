@@ -102,16 +102,30 @@ internal sealed partial class NativeWorldSessions
                 owner.PublishChannel((serverGroup,channelId),NotificationType.ENUM_NOTIPACKET_USER_STATE,
                     [1,(byte)worldUid,(byte)(worldUid>>8),3]);
                 if (room.Started == null && previous.Length == 2)
-                {
-                    room.Started=now;
-                    foreach (var member in room.Seats.OfType<WarSeat>())
-                        Notify(member.Member,NotificationType.ENUM_NOTIPACKET_START_WARROOM,[]);
-                    room.State=1;
-                    room.Due=checked(owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds()+rules.ReadyMilliseconds);
-                    PublishWarState(room);
-                }
+                    StartWarCountdown(room);
                 return 0;
             }
+        }
+
+        internal bool GmStartWarRoom()
+        {
+            lock(owner._worldGate)
+            {
+                if(_warRoom is not {State:0,Started:null} room) return false;
+                StartWarCountdown(room);
+                return true;
+            }
+        }
+
+        private void StartWarCountdown(WarRoom room)
+        {
+            var now=owner.DungeonTime.GetUtcNow();
+            room.Started=now.ToUnixTimeSeconds();
+            foreach(var member in room.Seats.OfType<WarSeat>())
+                Notify(member.Member,NotificationType.ENUM_NOTIPACKET_START_WARROOM,[]);
+            room.State=1;
+            room.Due=checked(now.ToUnixTimeMilliseconds()+room.Lease.Resources.WarRooms.ReadyMilliseconds);
+            PublishWarState(room);
         }
 
         private void PublishWarState(WarRoom room)

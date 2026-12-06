@@ -27,6 +27,10 @@ internal static class NativeVendingSelfTest
         var experience=NativeGlobalEffectRule.Read(archive,effectItem).Single();
         effects.Reserve([experience,new(1,1.5f,60),new(4,2f,60),new(3,1.0625f,60)],role.Name,now-6);
         var plan=new NativeSoloClearPlan(report,0);
+        var gmPc=store.GmPcRoomDay(role,settings);
+        var pcReward=plan.GenerateMember(run,result,gmPc,channel,settings,store.MonsterRewards,store.ClearRewardEvents,
+            store.CharacterManage(account.Id,settings.CharacterManage),1,pcRoom:gmPc.Character.PcRoomUntil>now);
+        Check(pcReward.Special is {Gold:0});
         NativeClearExperienceResult Award(float rate) => plan.GenerateMember(run,result,owner,channel,settings,
             store.MonsterRewards,store.ClearRewardEvents,store.CharacterManage(account.Id,settings.CharacterManage),1,
             globalExperience:rate).Experience;

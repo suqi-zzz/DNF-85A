@@ -86,6 +86,25 @@ internal sealed partial class LocalStore
         }
     }
 
+    internal IReadOnlyList<(int Grade,int Part,int Item)> PreviewAvatarCompounds(byte job, NativePvfResources settings)
+    {
+        var result=new List<(int,int,int)>();
+        var catalog=NativeItemCatalog.For(settings.Archive);
+        lock(_gate)
+        {
+            foreach(var grade in settings.AvatarCompounds.PreviewGrades(job))
+                for(int slot=0;slot<grade.Parts.Length;slot++)
+                {
+                    var part=grade.Parts[slot];
+                    if(part.Normal.Length==0 || part.Rare.Length==0 || !grade.Materials.ContainsKey(0)) continue;
+                    int ability=0;
+                    int id=PickCompoundAvatar(new(0,0,0,0,0,0,0,1,0),grade.Grade,part,settings.AvatarCompounds,catalog,ref ability);
+                    result.Add((grade.Grade,slot,id));
+                }
+        }
+        return result;
+    }
+
     private int PickCompoundAvatar(AvatarCompoundRequest request,int sourceGrade,AvatarCompoundPart part,
         NativeAvatarCompoundCatalog tables,NativeItemCatalog items,ref int ability)
     {

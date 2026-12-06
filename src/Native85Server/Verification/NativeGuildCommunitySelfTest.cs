@@ -286,6 +286,11 @@ internal static class NativeGuildCommunitySelfTest
                     throw new InvalidDataException("attendance member");
                 accounts.Add(extra);
             }
+            var featured=store.GuildFeaturedMember(created.Owner.State.GuildId,false);
+            var rotated=store.GuildFeaturedMember(created.Owner.State.GuildId,true);
+            if(featured[0]!=1 || featured.AsSpan().SequenceEqual(rotated) ||
+                !new LocalStore(database).GuildFeaturedMember(created.Owner.State.GuildId,false).AsSpan().SequenceEqual(rotated))
+                throw new InvalidDataException("今日公会成员没有重新选出并持久化。");
             async Task Query(int count,int phase,int target,int xp,int next,int nextXp)
             {
                 await author.Send(352,[7]); var r=new PacketReader((await author.ReadUntil(1,352)).Body);

@@ -175,6 +175,16 @@ internal static class NativeWarRoomSelfTest
             finally { foreach(var peer in players) await peer.DisposeAsync(); }
             return;
         }
+        var solo=store.Characters(account.Id).Single();
+        store.SetTutorialFlag(account.Id,solo.Id,31);
+        using(var db=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open(); using var seed=db.CreateCommand();
+            seed.CommandText="UPDATE characters SET level=25 WHERE id=$role; UPDATE character_world_state SET document=json_set(document,'$.Village',2) WHERE character_id=$role; INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            seed.Parameters.AddWithValue("$role",solo.Id); seed.Parameters.AddWithValue("$account",account.Id); seed.ExecuteNonQuery();
+        }
+        store.PickupMonsterGold(account.Id,solo.Id,resources.Templates[1],resources.Archive,15000);
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
         await client.Login(account.Login);
         await client.Select();
@@ -182,6 +192,66 @@ internal static class NativeWarRoomSelfTest
         CheckRooms(frame.Body,1);
         CheckRooms(resources.WarRooms.List(channel.Port,0),3);
         Console.WriteLine("PASS war-room schedule: modified channel weight, peak slots, current open count, midnight wrap and six empty seats");
+        async Task Gm(string text)
+        {
+            using var w=new PacketWriter();w.Ascii("//"+text);
+            await client.Send(176,w.ToArray());
+        }
+        await Gm(resources.GameMasterCommands.StartMode!);
+        await Gm("townatk 60");
+        await client.ReadUntil(0,241);
+        await Gm("move 1 500 300");
+        var mobs=new PacketReader((await client.ReadUntil(0,238)).Body);
+        if(mobs.Byte()==0) throw new InvalidDataException("城镇入侵没有生成怪物。");
+        ushort invasionUid=mobs.U16(); mobs.U16();mobs.Byte();
+        var x=mobs.U16();var y=mobs.U16();
+        await Gm($"move 1 {x} {y}"); await client.Send(439,[]); await client.ReadUntil(1,439);
+        using var target=new PacketWriter();target.U16(invasionUid);
+        await client.Send(263,target.ToArray());
+        if((await client.ReadUntil(1,263)).Body[0]!=1) throw new InvalidDataException("入侵怪物未开启实例。");
+        await client.Send(37,new byte[8]);await client.ReadUntil(0,(ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
+        await Gm("kill"); await client.Send(439,[]);await client.ReadUntil(1,439);
+        await client.Send(264,[]);
+        if((await client.ReadUntil(0,249)).Body[0]!=1 || (await client.ReadUntil(1,264)).Body[0]!=1)
+            throw new InvalidDataException("入侵怪物未按实际清房结算。");
+        await Gm("townatk success"); await client.ReadUntil(0,242);
+        var outcome=await client.ReadUntil(0,553);
+        if(outcome.Body[0]!=0) throw new InvalidDataException("防守成功标记错误。");
+        await Gm("townatk 60");await client.ReadUntil(0,241);
+        await Gm("townatk fail");await client.ReadUntil(0,242);
+        if((await client.ReadUntil(0,553)).Body[0]!=1) throw new InvalidDataException("防守失败标记错误。");
+        await Gm("townatk end");
+        var reset=await client.ReadUntil(0,553);
+        if(reset.Body[0]!=1 || reset.Body[1]!=2) throw new InvalidDataException("城镇入侵结局未清除。");
+        Console.WriteLine("PASS village invasion start, real actor, fight, clear, return, success/failure and reset");
+        await Gm("sdale 10");
+        await Gm("move 7 700 300");
+        await client.Send(439,[]);await client.ReadUntil(1,439);
+        await client.Send(15,[]);await client.ReadUntil(0,27);
+        await client.Send(16,[100,0,0,0,0]);
+        var daleRoom=await client.ReadUntil(0,29);
+        if(BitConverter.ToUInt16(daleRoom.Body,14)!=12000) throw new InvalidDataException("南部溪谷普通入场未加载原生起始地图。");
+        await client.Send(37,new byte[8]);await client.ReadUntil(0,(ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
+        await client.Send(42,[]);await client.ReadUntil(0,24);
+        Console.WriteLine("PASS GM sdale via town area 7, CMD15/16 to real map 12000, load and town return");
+        await client.Send(90,[0,0]);
+        if((await client.ReadUntil(1,90)).Body[0]!=1) throw new InvalidDataException("单人战场入座失败。");
+        var before=store.LoadCharacter(account.Id,solo.Id,resources.Templates[1],resources.Archive).State;
+        using var mode=new PacketWriter(); mode.Ascii("//"+resources.GameMasterCommands.StartMode);
+        await client.Send(176,mode.ToArray());
+        using var start=new PacketWriter(); start.Ascii("//startwarroom");
+        var command=client.Encode(176,start.ToArray());
+        await client.Write(command); await client.Write(command);
+        await client.ReadUntil(0,90);
+        clock.Now=clock.Now.AddMilliseconds(resources.WarRooms.ReadyMilliseconds);
+        await client.Send(439,[]); await client.ReadUntil(1,439);
+        clock.Now=clock.Now.AddSeconds(11);
+        await client.Send(439,[]);
+        var soloWave=new PacketReader((await client.ReadUntil(0,91)).Body);
+        var after=store.LoadCharacter(account.Id,solo.Id,resources.Templates[1],resources.Archive).State;
+        if(soloWave.Byte()!=30 || soloWave.U16()==0 || before.Money-after.Money!=resources.WarRooms.EntryFee(2) || after.Fatigue-before.Fatigue!=4)
+            throw new InvalidDataException("单人 GM 战场未按一人开场、扣费及刷怪。");
+        Console.WriteLine("PASS solo GM war-room countdown, first wave, persisted entry fee and fatigue after command replay");
     }
 
     private static void CheckRooms(byte[] body, int open)

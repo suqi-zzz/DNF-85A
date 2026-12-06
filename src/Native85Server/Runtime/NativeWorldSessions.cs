@@ -111,6 +111,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                     owner._inWorld[updated.SelectionId] = view with { Member = updated,
                         ApcPotionUntil=binding.InDungeon && !inDungeon ? 0 : view.ApcPotionUntil };
                     owner.PublishExistingStores(updated);
+                    VillageList(updated);
                 }
             }
         }
@@ -135,9 +136,11 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                     v.Member.ChannelId == channelId).OrderBy(v => v.Member.WorldUid).ToArray();
                 var existing = peers.Where(v => (v.Visibility & NativeGameOptionPackets.CharacterBaseVisible) != 0)
                     .Select(v => WorldPackets.Minimum(v.Character, v.Member.WorldUid, channel, v.Account, v.Visibility,
-                        display with {Disguise=v.Disguise})).ToArray();
+                        owner.WarDisplay(v.Member,display with {Disguise=v.Disguise}))).ToArray();
                 var view = new WorldView(binding, character, account, visibility) { IntegratedPvp=channel.IntegratedPvp };
                 owner._inWorld.Add(binding.SelectionId, view);
+                if(owner._pcRoomRealms.Contains(serverGroup)) owner._pcRoomSessions.Add(binding.SelectionId);
+                VillageList(binding);
                 owner.PublishExistingStores(binding);
                 owner.PublishUpgradeRoomList(binding);
                 owner.PublishRecruitmentList(binding);
@@ -145,7 +148,7 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                 owner.PublishPvpBuddyPresence(view,true);
                 if ((visibility & NativeGameOptionPackets.CharacterBaseVisible) != 0)
                 {
-                    var body = WorldPackets.Minimum(character, worldUid, channel, account, visibility, display);
+                    var body = WorldPackets.Minimum(character, worldUid, channel, account, visibility, owner.WarDisplay(binding,display));
                     foreach (var peer in peers)
                         peer.Member.Queue.TryWrite(new NativeUserInfoResponse(peer.Member.SelectionId, body));
                 }
@@ -243,6 +246,9 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
                 owner.LeaveEnchant(_binding,true);
                 owner.ReleaseGuildInvitations(_binding.SelectionId);
                 owner.ForgetMentorRequests(_binding.SelectionId);
+                if(CurrentInvasionFight is { } fight) FinishVillageFight(fight,false);
+                owner._pcRoomSessions.Remove(_binding.SelectionId);
+                if(owner._powerWars.TryGetValue(serverGroup,out var war)) war.Players.Remove(_binding.SelectionId);
                 leftWorld=owner._inWorld.Remove(_binding.SelectionId, out var departing);
                 if (departing!=null)
                 {

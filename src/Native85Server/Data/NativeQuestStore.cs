@@ -55,7 +55,7 @@ internal sealed partial class LocalStore
     }
 
     internal QuestFinishResult FinishQuest(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeQuestCatalog catalog, NativeQuestRewardRules rules, QuestActionRequest request)
+        NativePvfArchive archive, NativeQuestCatalog catalog, NativeQuestRewardRules rules, QuestActionRequest request, bool gmTurnIn = false)
     {
         lock (_gate)
         {
@@ -85,7 +85,7 @@ internal sealed partial class LocalStore
             }
             var beforeReward = loaded.State;
             IReadOnlyList<NativeItemRemoval> consumed = [];
-            if (definition.TriggerType is "[seeking]" or "[seek n meet npc]")
+            if (!gmTurnIn && definition.TriggerType is ("[seeking]" or "[seek n meet npc]"))
             {
                 int length = definition.TriggerType == "[seek n meet npc]"
                     ? definition.Conditions.Length / 2 * 2 : definition.Conditions.Length;
@@ -194,7 +194,7 @@ internal sealed partial class LocalStore
         IReadOnlyList<(int ItemId, int Count)> items, int multiplier)
         => items.Select(item => (item.ItemId, ScaleQuestQuantity(item.Count, multiplier))).ToArray();
     internal QuestActionResult UpdateQuestTrigger(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeQuestCatalog catalog, QuestActionRequest request)
+        NativePvfArchive archive, NativeQuestCatalog catalog, QuestActionRequest request, bool gmReady = false)
     {
         lock (_gate)
         {
@@ -207,21 +207,25 @@ internal sealed partial class LocalStore
             // map/authentication or event context and are not made true here.
             if (request.Command != 33 || quest == null || definition == null || quest.AcceptedTrigger?.Matches(definition) == false)
                 return new(loaded, 22, 0);
-            if (definition.ChecksOwnedItemIndex)
+            int packed = 0;
+            if (!gmReady)
             {
-                if (request.TriggerFlags != 1 && !OwnsQuestItemCandidate(loaded.State, definition.Conditions, NativeItemCatalog.For(archive)))
+                if (definition.ChecksOwnedItemIndex)
+                {
+                    if (request.TriggerFlags != 1 && !OwnsQuestItemCandidate(loaded.State, definition.Conditions, NativeItemCatalog.For(archive)))
+                        return new(loaded, 22, 0);
+                }
+                else if (definition.TriggerType=="[pvp rank]")
+                {
+                    if(request.TriggerFlags!=1 && (definition.Conditions.Length==0 || loaded.Character.PvpRecord.Grade<definition.Conditions[0]))
+                        return new(loaded,22,0);
+                }
+                else if (!definition.ReportsPvpAction && definition.TriggerType is not
+                    ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]"
+                        or "[disjoint item]" or "[custom quest]" or "[seek n meet npc]"))
                     return new(loaded, 22, 0);
+                packed = ApplyQuestTrigger(quest.Trigger, request.TriggerFlags, request.Add);
             }
-            else if (definition.TriggerType=="[pvp rank]")
-            {
-                if(request.TriggerFlags!=1 && (definition.Conditions.Length==0 || loaded.Character.PvpRecord.Grade<definition.Conditions[0]))
-                    return new(loaded,22,0);
-            }
-            else if (!definition.ReportsPvpAction && definition.TriggerType is not
-                ("[seeking]" or "[condition under clear]" or "[hunt monster]" or "[meet npc]" or "[hunt enemy]" or "[amplify item]"
-                    or "[disjoint item]" or "[custom quest]" or "[seek n meet npc]"))
-                return new(loaded, 22, 0);
-            int packed = ApplyQuestTrigger(quest.Trigger, request.TriggerFlags, request.Add);
             var updated = loaded.State with { ActiveQuests = loaded.State.ActiveQuests.Select(entry =>
                 entry == quest ? entry with { Trigger = packed } : entry).ToArray() };
             ValidateWorldState(loaded.Character, updated);

@@ -24,6 +24,7 @@ internal sealed class NativeAvatarCompoundCatalog
         _jobs.TryGetValue(job,out var grades) ? grades.Values.FirstOrDefault(g =>
             g.Materials.TryGetValue(kind,out var rows) && rows.Any(r => r.Item == recipe)) : null;
 
+    internal IEnumerable<AvatarCompoundGrade> PreviewGrades(byte job) => _jobs[job].Values;
     internal int UpperBonus { get; }
     internal int LowerReduction { get; }
     internal int MasterBonus { get; }

@@ -701,12 +701,18 @@ internal static class NativeTownEconomySelfTest
             {
                 var result = store.BuyNpcItem(account.Id, role.Id, template, archive,
                     new((uint)definition.Id, definition.Stackable ? 1u : equipmentSeed, 37), equipmentSeed);
-                Check(result.Error == 19 && result.Purchased == null
+                Check(result.Error == (definition.GuildPowerPrice>0 ? 19 : 10) && result.Purchased == null
                     && JsonSerializer.Serialize(Reload(store, account.Id, role.Id, template, archive).State) == JsonSerializer.Serialize(before),
                     $"job{job}: independent power-point price for item{definition.Id} rejects before any delivery or ordinary balance debit");
             }
+            SetState(path,role.Id,before with {UserWarPoints=3000});
+            var paid=store.BuyNpcItem(account.Id,role.Id,template,archive,new((uint)userTitle.Id,equipmentSeed,37),equipmentSeed);
+            var saved=Reload(store,account.Id,role.Id,template,archive).State;
+            Check(paid.Error==0 && saved.UserWarPoints==0 && paid.Purchased?.ItemId==userTitle.Id &&
+                saved.Items.Any(item=>item.ItemId==userTitle.Id && item.Slot==paid.Purchased.Slot),
+                $"job{job}: spending 3000 personal points delivers the Birken title and persists the debit");
         }
-        Console.WriteLine("PASS all12 jobs: real guild/user power-point offers fail closed before debit or grant");
+        Console.WriteLine("PASS all12 jobs: Birken personal point payment, insufficient funds and guild price isolation");
     }
 
     private static void VerifyDailyShop(NativePvfArchive archive, string directory, CharacterTemplate template,

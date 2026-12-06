@@ -7,6 +7,17 @@ internal sealed record NativePacket(byte Class, ushort Id, byte[] Body);
 
 internal static class WorldPackets
 {
+    internal static byte[] ItemMakingPoints(WorldState state)
+    {
+        using var w=new PacketWriter();
+        w.Byte((byte)state.ItemMakingPoints.Length);
+        for(byte category=0; category<state.ItemMakingPoints.Length; category++)
+        {
+            w.Byte(category);
+            w.U16(state.ItemMakingPoints[category]);
+        }
+        return w.ToArray();
+    }
     internal static IEnumerable<NativePacket> LetheTreeChanges(WorldState before, WorldState after)
     {
         int count = after.SkillTreeIndex == -1 ? 1 : 2;
@@ -111,13 +122,13 @@ internal static class WorldPackets
         w.Byte(0);w.I32(s.GuildId);w.Byte(0); // account flag, guild, private-store permission
         var pet = s.EquippedCreature;
         w.I32(pet?.ItemId ?? 0); w.Dstr(pet?.Creature?.NameBytes ?? []); w.Byte((byte)(pet?.Creature?.Stomach > 0 ? 1 : 0));
-        w.Byte(0);w.I32(0);w.I32(c.BlacklistPoints); // premium12, PC-room, blacklist count
+        w.Byte(display.PcRoom?(byte)1:(byte)0);w.I32(display.PcRoom?1:0);w.I32(c.BlacklistPoints);
         w.Byte(s.GuildLevel);w.Dstr(s.GuildName);
-        w.I32(0);w.Byte(account.Age>14?(byte)1:(byte)0);w.Byte(0);w.Byte(0);
+        w.I32(0);w.Byte(account.Age>14?(byte)1:(byte)0);w.Byte(display.PowerSide);w.Byte(display.JoinedPowerWar?(byte)1:(byte)0);
         w.Byte((byte)s.ExpertJobType);w.I32(s.ExpertJobExperience);
         w.Byte(display.Disguise?.Kind ?? 0);w.U16(display.Disguise?.Index ?? 0);w.Byte(visibleValues);
         w.I32(0);w.I32(0);w.I32(s.HelpControlRatio);w.Byte(s.Stamina);w.U16(s.UsedFatigue);w.Byte(checked((byte)channel.ServerGroup));
-        w.U16(0);w.Byte(0);w.U16(0);w.Byte(unchecked((byte)s.SkillTreeIndex));w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0);
+        w.U16(s.UserWarPoints);w.Byte(0);w.U16(0);w.Byte(unchecked((byte)s.SkillTreeIndex));w.Byte(0);w.Byte(0);w.Byte(0);w.Byte(0);
         return w.ToArray();
     }
 
@@ -201,7 +212,7 @@ internal static class WorldPackets
             w.U16(item.DisplayAmplifyValue);
             if (item.Avatar is { } avatar) WriteAvatarData(w,avatar);
             if (item.Creature != null) w.I32(item.Creature.RemainingSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-            w.Byte(0); // third-Chronicle option count
+            WriteChronicle(w,item);
             ItemTail(w, item);
         }
     }
@@ -371,6 +382,7 @@ internal static class WorldPackets
         var monsters = scene.RoomMonsters(mapX, mapY, mapId);
         var events = scene.EventActors(mapX, mapY, mapId, monsters.Length);
         var templates = monsters.Concat(events).ToHashSet();
+        if(room.GmSummon!=null) templates.Add(room.GmSummon);
         bool IsConfigured(TutorialMonster live)
         {
             if (templates.Contains(live)) return true;
@@ -378,7 +390,7 @@ internal static class WorldPackets
             var ordinary = live with { Kind = 0 };
             return ordinary.SpawnOrder < 10000 && ordinary.ChampionCandidate && templates.Contains(ordinary);
         }
-        if (room.Monsters.Count > monsters.Length + events.Length || room.Monsters.Values.Any(live => !IsConfigured(live)))
+        if (room.Monsters.Count > monsters.Length + events.Length+(room.GmSummon==null?0:1) || room.Monsters.Values.Any(live => !IsConfigured(live)))
             throw new InvalidDataException($"Tutorial room {mapId} runtime monsters do not match their PVF table.");
 
         // CBattle_Field::MakePacket(NOTI29) serializes the exact PVF map and
@@ -612,7 +624,7 @@ internal static class WorldPackets
     {
         w.U16(checked((ushort)item.Slot)); w.I32(item.ItemId); w.I32(item.WireAddInfo);
         w.Byte(item.Attributes); w.U16(checked((ushort)item.Durability)); w.Byte(item.SealState); w.I32(item.Enchantment);
-        w.Byte(item.DisplayAmplifyType); w.U16(item.DisplayAmplifyValue); w.Byte(0); ItemTail(w, item);
+        w.Byte(item.DisplayAmplifyType); w.U16(item.DisplayAmplifyValue); WriteChronicle(w,item); ItemTail(w, item);
     }
     private static void Currency(PacketWriter w,ushort slot,int value)
     {
@@ -624,6 +636,18 @@ internal static class WorldPackets
         if (item?.RandomOptions is { } options) options.Write(w);
         else w.Byte(0);
         w.Byte(0);w.Byte(0);w.U16(item?.GrowthProgress ?? 0);w.Byte(item?.GrowthFatigue ?? 0);
+    }
+    internal static void WriteChronicle(PacketWriter w,WorldItem? item)
+    {
+        if(item is not {ChronicleSkills:>0}) {w.Byte(0);return;}
+        int count=item.ChronicleSkills>255 ? 2 : 1;
+        w.Byte((byte)count);
+        for(int i=0;i<count;i++)
+        {
+            int flags=(item.ChronicleSkills>>(i*8))&255;
+            w.I32(1254+((flags>>1)&3));w.Byte(item.ChronicleJob);w.Byte(item.ChronicleGrow);
+            w.Byte(item.ChroniclePart);w.Byte((byte)(flags>>3));
+        }
     }
     internal static byte[] Skills(LoadedCharacter loaded, NativeSkillCatalog catalog)
     {

@@ -81,6 +81,8 @@ internal sealed class NativeWorldMapCatalog
                     }
                 }
             }
+            if(id==14 && dungeonIndex.TryGetValue(100,out var dale) && dale.Equals("southerndale/grimseeker.dgn",StringComparison.OrdinalIgnoreCase)
+                && !dungeons.Any(d=>d.DungeonId==100)) dungeons.Add(new(100,-1,false));
             maps.Add(id, new(id, resource, dungeons.ToArray(), hell, quests.ToArray(), freePass.ToArray(),
                 itemConditions.ToArray(), festival, exercise)
             { ExistingDungeonIds = dungeons.Where(row => dungeonIndex.ContainsKey(row.DungeonId)).Select(row => row.DungeonId).ToHashSet() });

@@ -15,6 +15,29 @@ internal static class NativeEquipmentSetSelfTest
         var template = CharacterTemplates.Load(archive)[0];
         if (store.Create(account, "Wardrobe"u8.ToArray(), template) != 0) throw new InvalidDataException("换装角色夹具。");
         var role = store.Characters(account.Id).Single();
+        using(var resources=new NativePvfResources(archive.Path,1))
+        {
+            var armor=store.GmGiveSet(role,resources,100411);
+            var armorIds=NativeEquipmentPartSets.For(resources.Archive).Resolve(100411,role.Job)!;
+            var restoredArmor=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+            if(armor.Parts!=5 || !armorIds.All(part=>restoredArmor.Items.Count(i=>i.Location=="main" && i.ItemId==part.Id)==1))
+                throw new InvalidDataException("216 套普通装备未完整入包。");
+            var gunner=store.Login("set-gunner",20,1);
+            if(store.Create(gunner,"GunnerSet"u8.ToArray(),resources.Templates[2])!=0) throw new InvalidDataException("装扮套装夹具失败。");
+            var avatarRole=store.Characters(gunner.Id).Single();
+            int occupied=0;
+            while(occupied+8<=105)
+            {
+                var granted=store.GmGiveSet(avatarRole,resources,48823);
+                occupied+=8;
+                if(granted.Parts!=8 || granted.Owner.State.Items.Count(i=>i.Location=="avatar" && i.Avatar!=null)!=occupied)
+                    throw new InvalidDataException("48823 上衣及七个装扮部件未完整入包。");
+            }
+            if(store.GmGiveSet(avatarRole,resources,48823).Parts!=0 ||
+                store.LoadCharacter(gunner.Id,avatarRole.Id,resources.Templates[2],archive).State.Items.Count(i=>i.Location=="avatar")!=occupied)
+                throw new InvalidDataException("装扮栏余位不足时仍发放了部分套装。");
+            Console.WriteLine("PASS GM itemset: real five-piece armour, eight-piece avatar with selected top, full bag atomic refusal and reload");
+        }
         var initial = store.LoadCharacter(account.Id, role.Id, template, archive);
         var weapon = initial.State.Items.Single(i => i.Location == "equipment" && i.Slot == 11);
         var original = weapon with { UnlockAtUtc = 0 };

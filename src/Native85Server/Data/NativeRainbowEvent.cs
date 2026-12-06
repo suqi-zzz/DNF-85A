@@ -94,21 +94,9 @@ internal sealed partial class LocalStore
             int[] slots;
             if (creature)
             {
-                int slot = Enumerable.Range(0, 140).FirstOrDefault(i => !owner.State.Items.Any(item => item.Location == "creature" && item.Slot == i), -1);
+                int slot;
+                (updated, slot) = InsertRewardCreature(db, tx, owner.State, def, characterId, resources);
                 if (slot < 0) return (owner, 1, [], false);
-                bool egg = def.CreatureSubtype != 0;
-                if (!egg) _ = NativeCreatureCatalog.For(resources.Archive).Get(def.CreatureSpecies);
-                using var allocate = db.CreateCommand(); allocate.Transaction = tx;
-                allocate.CommandText = "INSERT INTO creature_item_ids(charac_no) VALUES ($id) RETURNING ui_id";
-                allocate.Parameters.AddWithValue("$id", characterId);
-                int uid = checked((int)(long)allocate.ExecuteScalar()!);
-                long expiry = def.PeriodDays != 0 ? _clock.GetUtcNow().ToUnixTimeSeconds() + def.PeriodDays * 86400L : def.ExpirationDate;
-                var item = new WorldItem("creature", slot, def.Id, 1, def.Durability, false, 1)
-                {
-                    AdditionalInfo = uid, SealState = def.AttachType == "[sealing]" ? (byte)1 : (byte)0,
-                    Creature = new(egg, 100, 0, expiry)
-                };
-                updated = owner.State with { Items = [..owner.State.Items, item] };
                 slots = [slot];
             }
             else if (def.IsSupportedCreatureSupply)
@@ -135,5 +123,25 @@ internal sealed partial class LocalStore
             tx.Commit();
             return (owner with { State = updated }, 0, slots, creature || def.IsSupportedCreatureSupply);
         }
+    }
+
+    private (WorldState State, int Slot) InsertRewardCreature(SqliteConnection db, SqliteTransaction tx,
+        WorldState state, NativeItemDefinition def, int characterId, NativePvfResources resources)
+    {
+        int slot = Enumerable.Range(0, 140).FirstOrDefault(i => !state.Items.Any(item => item.Location == "creature" && item.Slot == i), -1);
+        if (slot < 0) return (state, -1);
+        bool egg = def.CreatureSubtype != 0;
+        if (!egg) _ = NativeCreatureCatalog.For(resources.Archive).Get(def.CreatureSpecies);
+        using var allocate = db.CreateCommand(); allocate.Transaction = tx;
+        allocate.CommandText = "INSERT INTO creature_item_ids(charac_no) VALUES ($id) RETURNING ui_id";
+        allocate.Parameters.AddWithValue("$id", characterId);
+        int uid = checked((int)(long)allocate.ExecuteScalar()!);
+        long expiry = def.PeriodDays != 0 ? _clock.GetUtcNow().ToUnixTimeSeconds() + def.PeriodDays * 86400L : def.ExpirationDate;
+        var item = new WorldItem("creature", slot, def.Id, 1, def.Durability, false, 1)
+        {
+            AdditionalInfo = uid, SealState = def.AttachType == "[sealing]" ? (byte)1 : (byte)0,
+            Creature = new(egg, 100, 0, expiry)
+        };
+        return (state with { Items = [..state.Items, item] }, slot);
     }
 }

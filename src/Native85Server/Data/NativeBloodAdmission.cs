@@ -56,6 +56,8 @@ internal sealed class NativeBloodAdmission
 
 internal sealed partial class LocalStore
 {
+    private int _gmAltar = -1;
+    internal bool GmUltimateAltarOpen { set => System.Threading.Volatile.Write(ref _gmAltar, value ? 1 : 0); }
     internal (LoadedCharacter Owner,byte Error,int Fee) BloodEntry(LocalCharacter role, NativePvfResources resources,
         NativeDungeonDefinition dungeon, byte difficulty, bool commit, bool gameMaster)
     {
@@ -72,7 +74,8 @@ internal sealed partial class LocalStore
         bool blood=dungeon.BloodDungeonType==1;
         int entries=state.UsedDungeonEntries.GetValueOrDefault(dungeon.Id);
         int fee=blood ? rules.Fee(role.Level,entries) : 0;
-        if (!blood && !gameMaster && !rules.IsOpen(dungeon.Id,now)) return (owner,244,0);
+        int gmAltar = System.Threading.Volatile.Read(ref _gmAltar);
+        if (!blood && (gmAltar == 0 || gmAltar < 0 && !gameMaster && !rules.IsOpen(dungeon.Id,now))) return (owner,244,0);
         if (!blood && LoadEventParameter(db,tx,30,now.ToUnixTimeSeconds()).HasValue) return (owner,246,0);
         if (state.Money<fee) return (owner,10,0);
         if (role.Level<dungeon.MinimumRequiredLevel) return (owner,blood ? (byte)95 : (byte)248,0);

@@ -3,6 +3,9 @@ namespace Native85Server.Data;
 internal readonly record struct CharacterDisplayRules(bool SuppressUpgrades, int? RevisedExperience)
 {
     internal TownDisguise? Disguise { get; init; }
+    internal byte PowerSide { get; init; }
+    internal bool JoinedPowerWar { get; init; }
+    internal bool PcRoom {get;init;}
     // 85A config.h, kCharacterLevelRevision. Experience at this level comes from the current archive.
     internal const byte RevisedLevel = 70;
 }

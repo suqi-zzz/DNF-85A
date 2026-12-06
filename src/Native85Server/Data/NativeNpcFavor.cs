@@ -2,7 +2,12 @@ namespace Native85Server.Data;
 
 internal sealed record NpcGiftWeight(int Item, int Count, int Weight);
 internal sealed record NpcGiftPreference(int Minimum, int Points);
-internal sealed record NpcRelationship(int Favor, int Gifts, long ResetDay);
+internal sealed record NpcRelationship(int Favor, int Gifts, long ResetDay)
+{
+    public long? TrustUntilUtc { get; init; }
+    internal NpcRelationship At(long now, NativeNpcFavor rules) => TrustUntilUtc <= now
+        ? this with { Favor = Math.Min(Favor, rules.ThirdTierLimit), TrustUntilUtc = null } : this;
+}
 
 internal sealed class NativeNpcGiftTable
 {

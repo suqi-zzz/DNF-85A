@@ -26,6 +26,12 @@ internal sealed partial class NativeWorldSessions
                 foreach (var peer in owner._inWorld.Values.Where(p=>p.Member.ServerGroup==serverGroup && p.Character.State.GuildId==guild))
                     peer.Member.Queue.TryWrite(new GuildInfoChanged(peer.Member.SelectionId,guild));
         }
+        internal void PublishFeaturedMember(int guild,byte[] body)
+        {
+            lock(owner._worldGate)
+                foreach(var peer in owner._inWorld.Values.Where(p=>p.Member.ServerGroup==serverGroup && p.Character.State.GuildId==guild))
+                    Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_TODAY_GUILD_MEMBER,body);
+        }
         internal void PublishGuildMessage(int guild,byte[] body)
         {
             lock(owner._worldGate)

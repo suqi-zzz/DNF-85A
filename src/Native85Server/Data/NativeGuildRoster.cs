@@ -4,6 +4,41 @@ namespace Native85Server.Data;
 
 internal sealed partial class LocalStore
 {
+    internal byte[] GuildFeaturedMember(int guild,bool redraw)
+    {
+        using var db=Open();using var tx=db.BeginTransaction(deferred:false);
+        using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        long today=_eventSchedule.DayStart(_clock.GetUtcNow());
+        cmd.Parameters.AddWithValue("$guild",guild);cmd.Parameters.AddWithValue("$day",today);
+        cmd.CommandText="""
+            SELECT c.id,c.name,c.job,c.grow_type,c.level,a.sex,m.grade,
+                COALESCE(json_extract(w.document,'$.GuildFeaturedDay')=$day AND json_extract(w.document,'$.FeaturedGuild')=$guild,0)
+            FROM native_guild_roles m JOIN characters c ON c.id=m.character_id JOIN accounts a ON a.id=c.account_id
+            JOIN character_world_state w ON w.character_id=c.id WHERE m.guild_id=$guild AND c.slot>=0 ORDER BY c.id
+            """;
+        var members=new List<(int Id,byte[] Name,byte Job,byte Growth,byte Level,byte Sex,byte Grade,bool Selected)>();
+        using(var r=cmd.ExecuteReader())
+            while(r.Read()) members.Add((r.GetInt32(0),(byte[])r[1],r.GetByte(2),r.GetByte(3),r.GetByte(4),r.GetByte(5),r.GetByte(6),r.GetBoolean(7)));
+        if(members.Count==0) return [0];
+        int current=members.FindIndex(m=>m.Selected);
+        int index=current;
+        if(current<0 || redraw)
+        {
+            index=current<0 ? Random.Shared.Next(members.Count) : (current+1)%members.Count;
+            cmd.CommandText="""
+                UPDATE character_world_state SET document=json_remove(document,'$.GuildFeaturedDay','$.FeaturedGuild')
+                    WHERE character_id IN (SELECT character_id FROM native_guild_roles WHERE guild_id=$guild)
+                    AND json_extract(document,'$.FeaturedGuild')=$guild;
+                UPDATE character_world_state SET document=json_set(document,'$.GuildFeaturedDay',$day,'$.FeaturedGuild',$guild)
+                    WHERE character_id=$chosen
+                """;
+            cmd.Parameters.AddWithValue("$chosen",members[index].Id);cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+        var selected=members[index];using var w=new PacketWriter();w.Byte(1);w.Dstr(selected.Name);
+        w.Byte(selected.Job);w.Byte(selected.Growth);w.Byte(selected.Level);w.Byte(selected.Sex);w.Byte(selected.Grade);
+        return w.ToArray();
+    }
     internal byte[]? GuildInfo(int characterId)
     {
         using var db = Open();

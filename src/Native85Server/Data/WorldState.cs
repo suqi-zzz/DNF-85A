@@ -38,6 +38,14 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
     public int Enchantment { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public NativeEquipmentOptions? RandomOptions { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public ushort ChronicleSkills { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte ChronicleJob {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte ChronicleGrow {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte ChroniclePart {get;init;}
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public ushort GrowthProgress { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -133,6 +141,11 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public WorldQuest[] ActiveQuests { get; init; } = [];
     public int Sfp { get; init; }
     public int QuestPoints { get; init; }
+    public ushort UserWarPoints { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public long GuildFeaturedDay {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int FeaturedGuild {get;init;}
     public Dictionary<string,ushort> QuestShopPurchases { get; init; } = [];
     public ushort QuestShopResets { get; init; }
     public int QuestPieces { get; init; }
@@ -180,6 +193,7 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
         };
     }
     public int ExpertJobType { get; init; }
+    public ushort[] ItemMakingPoints { get; init; } = new ushort[11];
     public int ExpertJobExperience { get; init; }
     public bool AcceleratedFatigue { get; init; }
     public ushort AccelerationRunUsed { get; init; }
@@ -314,6 +328,13 @@ internal sealed partial class LocalStore
                     state = RestoreDungeonPermissions(db, transaction, character, state);
                 state = NormalizeStartingInventory(db, transaction, character, state, archive);
                 long avatarNow = _clock.GetUtcNow().ToUnixTimeSeconds();
+                if (state.NpcRelationships.Values.Any(relation => relation.TrustUntilUtc <= avatarNow))
+                {
+                    var favor = new NativeNpcFavor(archive);
+                    state = state with { NpcRelationships = state.NpcRelationships.ToDictionary(
+                        entry => entry.Key, entry => entry.Value.At(avatarNow, favor)) };
+                    SaveWorldDocument(db, transaction, characterId, state);
+                }
                 if (state.Items.Any(i => i.Avatar is { ExpiresUtc: > 0 } avatar && avatar.ExpiresUtc < avatarNow))
                 {
                     state = state with { Items = state.Items.Where(i => i.Avatar is not { ExpiresUtc: > 0 } avatar ||
@@ -449,7 +470,9 @@ internal sealed partial class LocalStore
             || state.EscaladeTutorialFlags is not { Length: 16 } || state.CreatedUtc <= 0
             || state.Experience < 0 || state.Money < 0 || state.Coins < 0 || state.WinPoints < 0
             || state.PvpMissions is { } pvp && (pvp.Within is < 0 or > ushort.MaxValue || pvp.Cleared == null
-                || pvp.Cleared.Any(i => i is <= 0 or > 255))
+                || pvp.Cleared.Any(i => i is <= 0 or > 255) || pvp.Active == null
+                || pvp.Active.Any(p => p.Key is < 1 or > 35 || p.Value is not { Id: > 0 and < 256 }))
+            || state.UserWarPoints>9999 || state.ItemMakingPoints is not {Length:11} || state.ItemMakingPoints.Any(p=>p>1000)
             || state.RedeemItems is not { Length: <= 21 }
             || state.RedeemItems.Any(r => r == null || r.SaleId == Guid.Empty || r.Price < 0 || r.Item == null
                 || r.Item.ItemId <= 0 || r.Item.Count <= 0 || r.Item.Count > r.Item.StackLimit || !r.Item.Stackable && r.Item.Count != 1

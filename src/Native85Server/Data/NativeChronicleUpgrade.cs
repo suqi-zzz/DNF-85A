@@ -37,10 +37,85 @@ internal sealed class NativeEquipmentGradeSamples
         int index=NativeLibcRandom.Shared.GetRandInt(100);
         return grade<_samples.Length && (uint)index<100 ? _samples[grade][index] : 0;
     }
+    internal int[] GradesForSeed(int seed) => Enumerable.Range(0,_samples.Length).Where(i=>_samples[i].Contains(seed)).ToArray();
 }
 
 internal sealed partial class LocalStore
 {
+    internal (LoadedCharacter Owner,byte Error,byte[] Body) EnchantChronicle(LocalCharacter role,ChronicleRequest request,
+        NativePvfResources settings,bool? forced)
+    {
+        using var db=Open();using var tx=db.BeginTransaction(deferred:false);
+        var owner=LoadCharacter(db,tx,role.AccountId,role.Id,settings.Templates[role.Job],settings.Archive);
+        var state=owner.State;
+        (LoadedCharacter,byte,byte[]) Reject(byte error)=>(owner,error,[0,error]);
+        var target=state.Items.SingleOrDefault(i=>i.Location=="main" && i.Slot==request.TargetSlot);
+        var reagent=state.Items.SingleOrDefault(i=>i.Location=="main" && i.Slot==request.TicketSlot);
+        if(target?.UnlockAtUtc!=null || reagent?.UnlockAtUtc!=null) return Reject(213);
+        if(target==null || reagent==null || target.ItemId!=request.Target || reagent.ItemId!=request.Ticket ||
+            target.Stackable || !reagent.Stackable || target.Slot<9 || request.Grade>31) return Reject(19);
+        var catalog=NativeItemCatalog.For(settings.Archive);
+        var equipment=catalog.Get(target.ItemId); var material=catalog.Get(reagent.ItemId);
+        if(!target.Identified) return Reject(174);
+        if(equipment.EquipmentSlot is <11 or >22 or 12 || target.Durability!=equipment.Durability) return Reject(7);
+        var rules=NativeEquipmentUpgradeRules.For(settings.Archive,target.AmplifyType!=0);
+        if(FreeUpgradeSlots(state)<rules.RequiredDestroyResultSlots(equipment.Rarity)+(target.AmplifyType!=0?1:0)) return Reject(21);
+        var gear=settings.Archive.Tokens(equipment.Resource);
+        int at=NativePvfSections.FindUnique(gear,equipment.Resource,"[character item check]",false);
+        if(at<0) return Reject(19);
+        bool jobAllowed=false;
+        for(at++;at<gear.Count && gear[at].Type!=5;at+=3)
+        {
+            if(at+2>=gear.Count || gear[at+2].Type!=7) throw new InvalidDataException(equipment.Resource+" [character item check]");
+            if(gear[at].ScanInt(equipment.Resource)==role.Job && gear[at+1].ScanInt(equipment.Resource)==role.FirstGrowType) jobAllowed=true;
+        }
+        if(!jobAllowed) return Reject(1);
+        var t=settings.Archive.Tokens(material.Resource);
+        int section=NativePvfSections.FindUnique(t,material.Resource,"[3choro enchant]",false);
+        if(section<0) return Reject(19);
+        int groupAt=NativePvfSections.FindUnique(t,material.Resource,"[type]")+1;
+        if(groupAt>=t.Count || section+3>=t.Count || t[section+1].Text!="[probability]") throw new InvalidDataException(material.Resource);
+        int group=t[groupAt].ScanInt(material.Resource);
+        if(group is <0 or >3) throw new InvalidDataException(material.Resource+" [type]");
+        byte flag=checked((byte)(1|group<<1|request.Grade<<3));
+        if(target.ChronicleSkills>255 || target.ChronicleSkills==flag) return Reject(19);
+        bool matching=false,valid=false;
+        string part=equipment.EquipmentType.Trim('[',']');
+        for(int i=section+4;i<t.Count && t[i].Text!="[/3choro enchant]";i++)
+        {
+            if(t[i].Text=="[check]")
+            {
+                if(i+3>=t.Count) throw new InvalidDataException(material.Resource+" [check]");
+                matching=t[i+1].ScanInt(material.Resource)==role.Job && t[i+2].ScanInt(material.Resource)==role.FirstGrowType && t[i+3].Text==part;
+            }
+            else if(t[i].Text=="[skill]" && matching && i+1<t.Count && t[i+1].ScanInt(material.Resource)==request.Grade) {valid=true;break;}
+        }
+        if(!valid) return Reject(19);
+        int rate=t[section+(target.ChronicleSkills==0?2:3)].ScanInt(material.Resource);
+        bool success=forced??(Random.Shared.Next(101)<=rate);
+        var items=state.Items.Where(i=>i!=target && i!=reagent).ToList();
+        if(reagent.Count>1) items.Add(reagent with {Count=reagent.Count-1});
+        IReadOnlyList<ItemGrant> results=[];
+        if(success)
+        {
+            items.Add(target with {ChronicleSkills=target.ChronicleSkills==0?flag:(ushort)(target.ChronicleSkills|flag<<8),
+                ChronicleJob=role.Job,ChronicleGrow=(byte)role.FirstGrowType,ChroniclePart=(byte)equipment.EquipmentSlot});
+            state=state with {Items=items.ToArray()};
+        }
+        else
+        {
+            var rewards=rules.DisjointRewards(settings.Archive,equipment,equipment.Grade,target.Attributes&31,NativeLibcRandom.Shared.GetRandInt);
+            if(target.AmplifyType!=0) NativeEquipmentUpgradeRules.For(settings.Archive).AddFailureBonus(rewards,settings.Archive,equipment,equipment.Grade,target.Attributes&31);
+            if(!TryInsertPreparedItems(state with {Items=items.ToArray()},rewards,catalog,out var inserted)) return Reject(21);
+            state=inserted.State; results=inserted.Changed;
+        }
+        using var w=new PacketWriter();w.Byte(1);w.U16(request.TicketSlot);w.U16(unchecked((ushort)(reagent.Count-1)));
+        w.Byte(success?(byte)1:(byte)0);w.U16(request.TargetSlot);w.Byte(checked((byte)results.Count));
+        foreach(var result in results) {w.U16(checked((ushort)result.Slot));w.I32(result.ItemId);w.I32(result.Count);}
+        SaveWorldAndItems(db,tx,role.Id,state);tx.Commit();
+        return (owner with {State=state},0,w.ToArray());
+    }
+
     internal (LoadedCharacter? Owner, byte[] Reply) UpgradeChronicle(LocalCharacter role,ChronicleRequest request,
         NativePvfResources settings)
     {

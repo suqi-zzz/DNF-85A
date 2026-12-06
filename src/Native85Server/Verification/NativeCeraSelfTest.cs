@@ -388,6 +388,11 @@ internal static class NativeCeraSelfTest
         NativeCeraPurchaseResult BuyMileage(uint number) => store.BuyCeraItems(account.Id, role.Id, template, archive,
             new(0, 0, [], [new(0, 0, number, [], [])]), "mileage-" + number);
         var coin = BuyMileage(mileageGoods + 1);
+        var closedOrder=new NativeCeraBuyRequest(0,0,[],[new(0,0,mileageGoods+1,[],[])]);
+        var refusedMileage=store.BuyCeraItems(account.Id,role.Id,template,archive,closedOrder,"closed-mileage",mileageShopOpen:false);
+        Check(refusedMileage.Lines.Single().Error==21 && refusedMileage.Wallet==coin.Wallet &&
+            store.BuyCeraItems(account.Id,role.Id,template,archive,closedOrder,"mileage-"+(mileageGoods+1),mileageShopOpen:false).Replayed,
+            "closing mileage blocks new orders without debiting and preserves already committed receipts");
         var food = BuyMileage(mileageGoods + 2);
         var unavailableAvatar = BuyMileage(mileageGoods + 3);
         Check(coin.Lines.Single() is { Error: 0, Group: 11 } && coin.Loaded.State.PaidCoins == committed.PaidCoins + 3

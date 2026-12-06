@@ -56,6 +56,17 @@ internal static class NativeSoloDungeon
             if(dungeon.EventMonsterRandomMap || dungeon.DeclaredTags.Any(tag=>tag!="[time spiral]" && !OrdinarySections.Contains(tag)))
                 throw new InvalidDataException($"螺旋地下城 {dungeon.Id} 包含未支持的模式。");
         }
+        else if (dungeon.Id==100 && dungeon.CirculationClass==1)
+        {
+            const string file="etc/power.etc";
+            var power=archive.Tokens(file);
+            int at=NativePvfSections.FindUnique(power,file,"[required user powerwar point 4 dungeon]")+1;
+            int minimum=at<power.Count ? power[at].ScanInt(file) : -1;
+            if(minimum is <0 or >9999) throw new InvalidDataException(file+" 南部溪谷入场点数无效。");
+            if(owner.State.UserWarPoints<minimum) return 19;
+            if(dungeon.DeclaredTags.Any(tag=>!OrdinarySections.Contains(tag) && tag is not ("[dungeon type]" or "[powerwar dungeon]" or "[revision table]" or "[gold card use]")))
+                throw new InvalidDataException("南部溪谷包含未接入的副本配置。");
+        }
         else if (dungeon.EventMonsterRandomMap ||
             !dungeon.DeclaredTags.IsSubsetOf(dimension ? DimensionSections : OrdinarySections))
             throw new InvalidDataException($"普通地下城 {dungeon.Id} 使用尚未接通的模式或场景配置。");

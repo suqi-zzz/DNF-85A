@@ -18,6 +18,7 @@ internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days,
     internal int[] IndependentDropPercent { get; init; } = [];
     internal int OverSkill { get; init; }
     internal int AdvantageCoins {get;init;}
+    internal bool LevelGoldBonus {get;init;}
     internal int[] ApplyWeekdays {get;init;}=[];
     internal IReadOnlyDictionary<string,int> OverEquip { get; init; } = new Dictionary<string,int>();
 }
@@ -130,6 +131,7 @@ internal sealed class NativeCeraCatalog
         internal bool Local;
         internal bool Advantage;
         internal int Coins;
+        internal bool GoldBonus;
         internal int[] Weekdays=[];
         internal readonly List<(int Item, byte Days, bool Restricted)> Items = [];
     }
@@ -186,6 +188,11 @@ internal sealed class NativeCeraCatalog
                         throw new InvalidDataException($"{path} [attr] 需要 [bonus] 或 [term]。");
                     section.Advantage=attribute.Text=="[bonus]";
                     break;
+                case "[gold bonus]":
+                    section.GoldBonus = at < tokens.Count ? tokens[at++].Text switch {
+                        "[true]" => true, "[false]" => false, _ => throw new InvalidDataException(path + " [gold bonus]")
+                    } : throw new InvalidDataException(path + " [gold bonus] 缺值");
+                    break;
                 case "[coin]":
                     section.Coins=Number();
                     if(section.Coins<0)throw new InvalidDataException(path+" [coin] 负数");
@@ -235,7 +242,7 @@ internal sealed class NativeCeraCatalog
             foreach (var (item, days, restrict) in row.Items)
                 if (item != 0 && !result.TryAdd(item, new(type, row.Target, days, restrict, row.Expiry, row.Local)
                     { OverSkill=row.OverSkill, OverEquip=row.OverEquip, ExperiencePercent=row.ExperiencePercent,
-                        AdvantageCoins=row.Advantage ? row.Coins : 0,ApplyWeekdays=row.Weekdays,
+                        LevelGoldBonus=row.Advantage && row.GoldBonus, AdvantageCoins=row.Advantage ? row.Coins : 0,ApplyWeekdays=row.Weekdays,
                         QuestDropPercent=row.QuestDropPercent, IndependentDropPercent=row.IndependentDropPercent.ToArray() }))
                     throw new InvalidDataException($"{path} 重复注册会员物品 {item}。");
         }

@@ -109,7 +109,7 @@ internal static class InventoryPackets
         using var w = new PacketWriter(); w.Byte(space); w.U16(1); w.U16(checked((ushort)slot));
         w.I32(id); w.I32(add); w.Byte(item?.Attributes ?? 0); w.U16(checked((ushort)durability));
         w.Byte(item?.SealState ?? 0); w.I32(item?.Enchantment ?? 0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
-        w.Byte(0); // third-Chronicle count
+        WorldPackets.WriteChronicle(w,item);
         WorldPackets.ItemTail(w, item);
         return w.ToArray();
     }

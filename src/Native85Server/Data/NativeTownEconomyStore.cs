@@ -26,7 +26,7 @@ internal sealed partial class LocalStore
 
     internal NativeEquipmentUpgradeResult UpgradeEquipment(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, NativeUpgradeRequest request,
-        Func<uint, uint>? drawInclusive = null,float channelEffect=0)
+        Func<uint, uint>? drawInclusive = null,float channelEffect=0, bool? gmSuccess=null)
     {
         lock (_gate)
         {
@@ -145,7 +145,7 @@ internal sealed partial class LocalStore
                 if(failureThreshold>100000) failureThreshold=0;
             }
             var draw = drawInclusive ?? _nativeEquipmentUpgradeRandom.NextInclusive;
-            bool succeeded = fixedTicket || failureThreshold == 0 || draw(100_000) >= failureThreshold;
+            bool succeeded = fixedTicket || (gmSuccess ?? (failureThreshold == 0 || draw(100_000) >= failureThreshold));
             int remaining = material.Count - requiredMaterial;
             var changedItems = items.ToList();
             void Consume(WorldItem stack, int quantity)
@@ -161,7 +161,7 @@ internal sealed partial class LocalStore
             if (fixedTicket)
             {
                 byte rate = unchecked((byte)fixedPolicy!.Value.Item2);
-                if (draw(99) < (rate <= 100 ? rate : 0)) newLevel = fixedLevel;
+                if (gmSuccess ?? (draw(99) < (rate <= 100 ? rate : 0))) newLevel = fixedLevel;
                 else { newLevel = oldLevel; penalty = 1; }
             }
             if (!succeeded)
@@ -319,6 +319,7 @@ internal sealed partial class LocalStore
             int goldCost;
             int winPointCost;
             int ceraCost;
+            int userWarCost;
             var (materialId, unitMaterial) = (definition.NeedMaterialId, definition.NeedMaterialCount);
             // VM 0x859A828 queries the live override map for CMD462. Only the
             // ordinary shop uses the item-script fallback at 0x8372430.
@@ -335,15 +336,17 @@ internal sealed partial class LocalStore
                 goldCost = limited ? 0 : checked(definition.Price * count);
                 winPointCost = limited ? 0 : checked(definition.WinPointPrice * count);
                 ceraCost = limited ? 0 : checked(definition.CashPrice * count);
+                userWarCost = limited ? 0 : checked(definition.UserPowerPrice * count);
             }
             catch (OverflowException) { return Reject(10); }
             if (!limited && (definition.Price < 0 || definition.WinPointPrice < 0
                 || definition.CashPrice < 0 || definition.FinishPointPrice != 0
-                || definition.GuildPowerPrice != 0 || definition.UserPowerPrice != 0
+                || definition.GuildPowerPrice != 0 || definition.UserPowerPrice < 0
                 || materialId < 0 && unitMaterial != 0) || materialCount < 0)
                 return Reject(19); // these independent currency owners must exist before their priced items can be granted
             var wallet = ReadCeraWallet(db, transaction, accountId);
-            if (loaded.State.Money < goldCost || loaded.State.WinPoints < winPointCost || wallet.Cera < ceraCost)
+            if (loaded.State.Money < goldCost || loaded.State.WinPoints < winPointCost || wallet.Cera < ceraCost ||
+                loaded.State.UserWarPoints < userWarCost)
                 return Reject(10);
 
             WorldItem? material = null;
@@ -406,7 +409,8 @@ internal sealed partial class LocalStore
             {
                 Items = items.ToArray(),
                 Money = loaded.State.Money - goldCost,
-                WinPoints = loaded.State.WinPoints - winPointCost
+                WinPoints = loaded.State.WinPoints - winPointCost,
+                UserWarPoints = (ushort)(loaded.State.UserWarPoints - userWarCost)
             };
             ValidateWorldState(loaded.Character, updated);
             SaveWorldAndItems(db, transaction, characterId, updated);

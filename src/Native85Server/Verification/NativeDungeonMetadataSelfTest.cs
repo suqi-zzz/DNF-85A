@@ -293,6 +293,39 @@ internal static class NativeDungeonMetadataSelfTest
     internal static void Run(NativePvfArchive archive, string directory)
     {
         var catalog = NativeDungeonCatalog.For(archive);
+        var dale=catalog.Get(100);
+        using(var daleResources=new NativePvfResources(archive.Path,1))
+        {
+            var store=new LocalStore(Path.Combine(directory,"dale.db"));
+            var account=store.Login("southern-dale",20,1);
+            Check(store.Create(account,"DaleGate"u8.ToArray(),daleResources.Templates[0])==0);
+            var role=store.Characters(account.Id).Single();
+            var owner=store.LoadCharacter(account.Id,role.Id,daleResources.Templates[0],archive);
+            Check(daleResources.WorldMaps.Maps[14].HasDungeon(100));
+            owner=owner with {State=owner.State with {Village=2,Area=7,UserWarPoints=9}};
+            Check(NativeSoloDungeon.CheckEntry(archive,owner,dale,0)!=0 && dale.GoldCardDisabled);
+            owner=owner with {State=owner.State with {UserWarPoints=10}};
+            Check(NativeSoloDungeon.CheckEntry(archive,owner,dale,0)==0);
+            var run=new Runtime.TutorialRun(NativeSoloDungeon.Load(daleResources,owner,dale,0),100);
+            Check(run.Current.MapId>0 && run.Scene.DungeonId==100);
+            Console.WriteLine($"PASS Southern Dale map 14, real gate 2/7 respects 9/10 points, actual starting map {run.Current.MapId}, paid card disabled");
+            Check(daleResources.GameMasterCommands.TrySuper("super 60 鬼泣",0,archive,out int target,out int branch,out int stage) &&
+                target==60 && branch==2 && stage==0);
+            owner=store.GmSetLevel(role,target,daleResources,(branch,stage));
+            Check(owner.Character.FirstGrowType==2 && store.LoadCharacter(account.Id,role.Id,daleResources.Templates[0],archive).Character.Level==60);
+            var reagent=store.GmAddItem(owner.Character,daleResources,1254,false);
+            var item=store.GmAddItem(owner.Character,daleResources,105000,false);
+            var request=new ChronicleRequest((ushort)reagent.Slots.Single(),1254,(ushort)item.Slots.Single(),105000,0);
+            var success=store.EnchantChronicle(owner.Character,request,daleResources,true);
+            Check(success.Error==0 && success.Owner.State.Items.Single(i=>i.Location=="main" && i.Slot==request.TargetSlot).ChronicleSkills==1);
+            Check(store.EnchantChronicle(owner.Character,request,daleResources,true).Error==19);
+            item=store.GmAddItem(owner.Character,daleResources,105000,false);
+            var failure=store.EnchantChronicle(owner.Character,request with {TargetSlot=(ushort)item.Slots.Single()},daleResources,false);
+            Check(failure.Error==0 && !failure.Owner.State.Items.Any(i=>i.Location=="main" && i.Slot==item.Slots.Single() && i.ItemId==105000));
+            var pc=store.GmPcRoomDay(owner.Character,daleResources);
+            Check(pc.Character.PcRoomUntil>DateTimeOffset.UtcNow.ToUnixTimeSeconds() && store.ActiveContracts(account.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Any(p=>p.Type==12));
+            Console.WriteLine("PASS named GM profession + level, real third Chronicle success and destruction, duplicate rejection, one-day PC room entitlement");
+        }
         var deathTower = catalog.Get(11000);
         var illusionTower = catalog.Get(11001);
         var maps = NativeMapCatalog.For(archive);

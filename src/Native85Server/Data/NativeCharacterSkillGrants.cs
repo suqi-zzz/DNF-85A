@@ -275,6 +275,9 @@ internal sealed class NativeCharacterSkillGrants
             Skills = (state.SkillTreeIndex == 1 ? one : zero).Skills, InactiveSkillTree = state.SkillTreeIndex == 1 ? zero : one };
     }
 
+    internal bool HasGrowthStage(byte job, int first, int second) =>
+        GetGroups(job).ContainsKey((first + 1, second));
+
     internal WorldState ChangeGrowth(LocalCharacter character, CharacterTemplate template, WorldState state)
     {
         int stage = character.SecondGrowType;

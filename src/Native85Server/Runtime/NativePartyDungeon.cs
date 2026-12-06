@@ -240,6 +240,26 @@ internal sealed partial class NativeWorldSessions
         }
         private TutorialRun? PartyRun(Guid visit) =>
             CurrentParty?.Dungeon is { } dungeon && dungeon.Visit==visit && dungeon.Members.Contains(SelectionId) ? dungeon.Run : null;
+        internal void GmPartyDrop(Guid visit,int item,ushort actor)
+        {
+            lock(owner._worldGate)
+                if (CurrentParty is { Dungeon:{ } dungeon } party && PartyRun(visit) is { } run
+                    && run.GmDropGear(dungeon.Lease.Resources,item,actor) is { } notice)
+                    foreach (var peer in dungeon.Present(party)) Notify(peer.Member,(NotificationType)notice.Id,notice.Body);
+        }
+
+        internal void GmPartyMerchant(Guid visit,int npc)
+        {
+            lock(owner._worldGate)
+                if (CurrentParty is { Dungeon:{ } dungeon } party && PartyRun(visit) is { Merchant:{ } merchant } run
+                    && merchant.GmChangeNpc(npc) is { } notice)
+                    foreach (var peer in dungeon.Present(party))
+                    {
+                        Notify(peer.Member,(NotificationType)notice.Id,notice.Body);
+                        if (run.ClearNotificationSent && merchant.OpenStock(peer.Character.Character.Id,owner.DungeonStore.SecretShopEvent) is { } menu)
+                            Notify(peer.Member,(NotificationType)menu.Id,menu.Body);
+                    }
+        }
         internal DungeonMerchant? PartyMerchant(Guid visit)
         {
             lock(owner._worldGate) return PartyRun(visit)?.Merchant;
@@ -512,7 +532,8 @@ internal sealed partial class NativeWorldSessions
                     int cardGold = party.QuickMatched ? resources.QuickParties.ResultCardGold(gold[i], party.Members.Count()) : gold[i];
                     members[seat] = plan.GenerateMember(run,result,characters[i],channel,resources,owner.DungeonStore.MonsterRewards,
                         owner.DungeonStore.ClearRewardEvents,owner.DungeonStore.CharacterManage(p.Account.Id,resources.CharacterManage),
-                        p.Member.WorldUid,luck,cardGold,globalExperience);
+                        p.Member.WorldUid,luck,cardGold,globalExperience,owner._pcRoomSessions.Contains(p.Member.SelectionId) ||
+                            characters[i].Character.PcRoomUntil>owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds());
                 }
                 var prepared = owner.DungeonStore.PrepareDungeonClear(run,result,resources.Archive,resources.Templates,members,
                     owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());

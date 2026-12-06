@@ -14,6 +14,8 @@ internal sealed record NativeDungeonMemberPreparation(int AccountId, int Charact
 {
     public NativeQuestClearPlan? QuestClear { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool GoldCardDisabled { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public byte UnlockedDifficulty { get; init; }
 }
 internal sealed record NativeDungeonExperienceCredit(int CharacterId, int Requested, int BeforeExperience,
@@ -59,7 +61,7 @@ internal sealed partial class LocalStore
             throw new InvalidDataException("奖励准备未绑定已完成的原生副本及其PVF版本。");
         var cardMembers = members.Select(member => member == null ? null
             : new NativeCardMember(member.AccountId, member.CharacterId, member.NormalCost, member.PaidCost,
-                member.Paid, member.MemberState)).ToArray();
+                member.Paid, member.MemberState){GoldCardDisabled=member.GoldCardDisabled}).ToArray();
         NativeDungeonCardRound.ValidateMembers(cardMembers);
         foreach (var member in members.OfType<NativeDungeonMemberPreparation>())
         {

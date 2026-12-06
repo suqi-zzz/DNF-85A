@@ -93,6 +93,30 @@ internal sealed class NativeRandomOptionGive
         return 0;
     }
 
+    internal NativeEquipmentOptions? ForGm(NativeItemDefinition gear,NativeOptionField[] options)
+    {
+        if(gear.OptionPart==null) return null;
+        int rarity=gear.Rarity, grade=gear.OptionGrade, level=gear.MinimumLevel;
+        if(!_types.TryGetValue((rarity,grade,level),out var weights) && !_types.TryGetValue((rarity,-1,level),out weights)) return null;
+        for(int type=1;type<=weights.Length;type++)
+        {
+            if(weights[type-1]==0 || !_ranges.ContainsKey((rarity,type))) continue;
+            if(!_quantity.TryGetValue((rarity,-1,type,level),out var qty) && !_quantity.TryGetValue((rarity,grade,type,level),out qty)) continue;
+            if(options.Length<qty.Begin || options.Length>qty.End || qty.Begin!=qty.End && _quantityWeights[options.Length-1]<=0) continue;
+            if(!_choices.TryGetValue((rarity,-1,gear.OptionPart,type,level),out var choice) &&
+                !_choices.TryGetValue((rarity,grade,gear.OptionPart,type,level),out choice)) continue;
+            for(int i=0;i<choice.Ids.Length;i++)
+            {
+                if(choice.Weights[i]==0) continue;
+                var fields=_groups[choice.Ids[i]];
+                if(!options.All(option=>fields.Any(f=>f.Id==option.Index && f.Weight>0))) continue;
+                byte seed=(byte)((Random.Shared.Next(64)<<2)|type);
+                return new(options[0],options.ElementAtOrDefault(1),options.ElementAtOrDefault(2),seed,default,0);
+            }
+        }
+        return null;
+    }
+
     internal NativeEquipmentOptions? Generate(NativeItemDefinition item)
     {
         lock(_streams)

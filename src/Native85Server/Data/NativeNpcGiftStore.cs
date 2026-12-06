@@ -66,7 +66,7 @@ internal sealed partial class LocalStore
             if (definition.ImpossibleGift) return new(7);
             if (source.UnlockAtUtc.HasValue) return new(95);
             if (gift.Count > source.Count || !source.Stackable && gift.Count != 1) return new(17);
-            var relationships = new Dictionary<int, NpcRelationship>(state.NpcRelationships);
+            var relationships = state.NpcRelationships.ToDictionary(entry => entry.Key, entry => entry.Value.At(now, rules));
             if (!relationships.TryGetValue(gift.Npc, out var relation))
             {
                 if (relationships.Count >= 50) return new(22);
@@ -121,7 +121,7 @@ internal sealed partial class LocalStore
                     changed = inserted.Changed;
                 }
             }
-            relationships[gift.Npc] = new(after, gifts + 1, resetDay);
+            relationships[gift.Npc] = new(after, gifts + 1, resetDay) { TrustUntilUtc = level == 4 ? relation.TrustUntilUtc : null };
             updated = updated with { NpcRelationships = relationships };
             ValidateWorldState(role, updated);
             SaveWorldAndItems(db, tx, role.Id, updated);

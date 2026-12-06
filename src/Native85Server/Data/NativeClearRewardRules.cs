@@ -41,6 +41,7 @@ internal sealed class NativeClearRewardRules
     internal IReadOnlyList<NativeCardBlankItem> GoldCardBlankItems { get; }
     internal IReadOnlyList<NativeCardBlankItem> PcRoomCardBlankItems { get; }
     internal int GoldCardBlankDrawWeight { get; }
+    internal int PcRoomBlankDrawWeight {get;private set;}
     internal float GoldCardCreateRate { get; }
     private readonly IReadOnlyDictionary<int, int> _commissions, _mapRates;
 
@@ -84,7 +85,7 @@ internal sealed class NativeClearRewardRules
         var goldItems = new List<NativeCardBlankItem>();
         var pcItems = new List<NativeCardBlankItem>();
         float cardRate = 0;
-        int blankWeight = 0, probabilityCount = 0;
+        int blankWeight = 0, pcBlankWeight=0, probabilityCount = 0;
         var present = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var (tag, values) in Sections(archive, resource))
@@ -128,7 +129,7 @@ internal sealed class NativeClearRewardRules
                 case "[reward item rate per map max count]": ReadPairs(values, mapRates, 9, tag); break;
                 case "[gold card cost table]": ReadPairs(values, commissions, 200, tag); break;
                 case "[gold card blank item]": blankWeight = AppendBlankItems(values, goldItems, tag); break;
-                case "[pcroom card blank item]": AppendBlankItems(values, pcItems, tag); break;
+                case "[pcroom card blank item]": pcBlankWeight=AppendBlankItems(values, pcItems, tag); break;
                 default: throw new InvalidDataException($"原生结算奖励表包含未知标签：{tag}");
             }
         }
@@ -147,7 +148,7 @@ internal sealed class NativeClearRewardRules
         }
         if (!hasGoldRanges) throw new InvalidDataException("公共金币表缺少 [gold drop ref table]。");
         return new(probabilities, dropKinds, types, rarities, difficultyBonuses, partyGold, difficultyGold,
-            itemRanges, goldRanges, goldItems.ToArray(), pcItems.ToArray(), blankWeight, cardRate, commissions, mapRates);
+            itemRanges, goldRanges, goldItems.ToArray(), pcItems.ToArray(), blankWeight, cardRate, commissions, mapRates){PcRoomBlankDrawWeight=pcBlankWeight};
     }
 
     private static IEnumerable<(string Tag, ScriptToken[] Values)> Sections(NativePvfArchive archive, string resource)

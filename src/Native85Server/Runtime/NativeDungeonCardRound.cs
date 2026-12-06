@@ -4,7 +4,11 @@ using Native85Server.Protocol;
 namespace Native85Server.Runtime;
 
 internal sealed record NativeCardMember(int AccountId, int CharacterId, int NormalCost, int PaidCost,
-    NativeCardReward PaidReward, byte MemberState);
+    NativeCardReward PaidReward, byte MemberState)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool GoldCardDisabled { get; init; }
+}
 internal sealed record NativePaidCardCapacity(bool AllowOverflowMail, bool RequireTwoEquipmentSlots);
 internal sealed record NativeCardRoundSnapshot(NativeCardMember?[] Members, byte[][] Owners,
     int Received, byte Phase, long? CardDeadlineMilliseconds, long? StageDeadlineMilliseconds);
@@ -114,6 +118,7 @@ internal sealed class NativeDungeonCardRound
         if (_owners[request.Type].Contains((byte)seat) || _owners[request.Type][request.Card] != byte.MaxValue)
             return Unchanged();
         var member = _members[seat]!; int fee = request.Type == 0 ? member.NormalCost : member.PaidCost;
+        if(request.Type==1 && member.GoldCardDisabled) return Unchanged();
         if (user.State.Money < fee) return Unchanged();
         var owners = _owners.Select(group => group.ToArray()).ToArray(); owners[request.Type][request.Card] = (byte)seat;
         var members = _members.ToArray();

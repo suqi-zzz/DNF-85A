@@ -24,7 +24,13 @@ internal sealed class NativeDeathTowerRun
     internal byte Difficulty { get; }
     internal bool Defeated { get; private set; }
     internal bool Cleared => !_alive.Values.Any(monster => monster.Team == 100);
-    internal bool LastFloor => Floor.Stage == _dungeon.DeathTowerMaps.Count;
+    private int? _gmNextFloor;
+    internal bool LastFloor => _gmNextFloor == null && Floor.Stage == _dungeon.DeathTowerMaps.Count;
+    internal void GmNextFloor(int target)
+    {
+        if (!Defeated && Settlement == null && target >= 1 && target <= _dungeon.DeathTowerMaps.Count)
+            _gmNextFloor = target;
+    }
 
     internal NativeDeathTowerRun(NativePvfResources resources, NativeDungeonDefinition dungeon, byte difficulty,
         long sequence, long now)
@@ -105,7 +111,8 @@ internal sealed class NativeDeathTowerRun
         if (Defeated || LastFloor) return 22;
         if (_phase != 2 || sequence <= _lastSequence) return 19;
         if (!Cleared) return 22;
-        var next = _stages.Prepare(_dungeon.Id, Floor.Stage + 1, NativeLibcRandom.Shared);
+        var next = _stages.Prepare(_dungeon.Id, _gmNextFloor ?? Floor.Stage + 1, NativeLibcRandom.Shared);
+        _gmNextFloor = null;
         Floor = next;
         Ground = new(next.FirstDrop);
         BeginFloor(sequence, now);

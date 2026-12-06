@@ -74,7 +74,10 @@ internal sealed class NativePvpResult
 }
 
 internal enum NativePvpScoreMode { Duel, Team, Individual, Relay }
-internal sealed record WorldPvpMissions(ushort History, ushort TeamHistory, ushort OtherHistory, int Within, int[] Cleared);
+internal sealed record WorldPvpMissions(ushort History, ushort TeamHistory, ushort OtherHistory, int Within, int[] Cleared)
+{
+    public Dictionary<int,GmMissionProgress> Active { get; init; } = [];
+}
 internal readonly record struct NativePvpScoreAward(int Character, NativePvpScoreMode Mode, bool Won, bool Lost, int Kills,
     int WinPoints, int RatingDelta, NativePvpBattleRules Rules);
 internal readonly record struct NativePvpWalletReceipt(int Character, int WinPoints, NativePvpRecord Record, int RatingDelta, int Within,

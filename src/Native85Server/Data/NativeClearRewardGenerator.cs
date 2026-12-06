@@ -25,12 +25,21 @@ internal sealed class NativeClearRewardGenerator(NativeClearRewardRules rules, N
     internal NativeItemGenerationRequest? GenerateGoldCard(NativeDungeonDefinition dungeon,
         NativeClearItemContext normal, bool freeCard, bool blankItemEvent, NativeLibcRandom blankRandom)
     {
-        var item = GenerateItem(dungeon, normal with { ProbabilityKind = "event",
+        var item = GenerateItem(dungeon, normal with { ProbabilityKind = normal.ProbabilityKind=="pcroom default" ? "pcroom event" : "event",
             ItemProbabilityScale = freeCard ? normal.ItemProbabilityScale : rules.GoldCardCreateRate });
-        if (item != null || !blankItemEvent || rules.GoldCardBlankItems.Count == 0) return item;
-        int draw = blankRandom.GetRandInt(rules.GoldCardBlankDrawWeight);
+        return item??(blankItemEvent ? BlankCard(rules.GoldCardBlankItems,rules.GoldCardBlankDrawWeight,blankRandom):null);
+    }
+    internal NativeItemGenerationRequest? PcRoomBonus(NativeDungeonDefinition dungeon, NativeClearItemContext normal,bool blankEvent,NativeLibcRandom random)
+    {
+        return GenerateItem(dungeon,normal with {ProbabilityKind="pcroom bonus"}) ??
+            (blankEvent ? BlankCard(rules.PcRoomCardBlankItems,rules.PcRoomBlankDrawWeight,random):null);
+    }
+    private NativeItemGenerationRequest? BlankCard(IReadOnlyList<NativeCardBlankItem> entries,int weight,NativeLibcRandom blankRandom)
+    {
+        if(entries.Count==0) return null;
+        int draw = blankRandom.GetRandInt(weight);
         // The native loop continues through -1 rows even after the draw is exhausted.
-        foreach (var row in rules.GoldCardBlankItems)
+        foreach (var row in entries)
         {
             draw -= row.Weight;
             if (draw < 0 && row.ItemId != -1)

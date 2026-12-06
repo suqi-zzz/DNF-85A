@@ -126,6 +126,20 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
     private readonly HashSet<int> _shopping = [];
     private readonly object _gate = new();
     private int _npc = -1;
+    internal NativePacket? GmChangeNpc(int npc)
+    {
+        lock (_gate)
+        {
+            if (dungeon.BloodDungeonType != 0 || npc is not (1000 or 1002 or 1003 or 1004)) return null;
+            if (_npc != npc)
+            {
+                _npc = npc;
+                _stock.Clear();
+                _shopping.Clear();
+            }
+            return Spawn();
+        }
+    }
     internal NativePacket Spawn()
     {
         lock (_gate)

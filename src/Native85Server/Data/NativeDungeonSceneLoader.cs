@@ -9,11 +9,12 @@ internal static class NativeDungeonSceneLoader
         (int A, int B)? quickWeights=null,NativeTimeSpiral? timeSpiral=null)
     {
         if(members is <1 or >4) throw new ArgumentOutOfRangeException(nameof(members));
-        maze.RequireCoordinateLayout();
+        bool invasion=maze.Width==1 && maze.Height==1 && boss==(-1,-1) && definition.Resource.StartsWith("dungeon/VillageAttack/",StringComparison.OrdinalIgnoreCase);
+        if(!invasion) maze.RequireCoordinateLayout();
         if (!definition.Mazes.Contains(maze) || !maze.Starts.Contains(start) || !maze.Bosses.Contains(boss))
             throw new InvalidDataException("迷宫与起点/Boss坐标不属于所选地下城。");
         int dungeonId = definition.Id, width = maze.Width, height = maze.Height;
-        int startX = start.X, startY = start.Y, bossX = boss.X, bossY = boss.Y;
+        int startX = start.X, startY = start.Y, bossX = invasion ? byte.MaxValue : boss.X, bossY = invasion ? byte.MaxValue : boss.Y;
         int minimumRequiredLevel = definition.MinimumRequiredLevel, basisLevel = definition.BasisLevel, standardLevel = basisLevel;
         float experienceIncreasingPoint = definition.ExperienceWeight; bool noFatigue = definition.NoFatigue;
         var championValues = definition.Champions; var pathGateObjectIds = definition.PathGateObjects;

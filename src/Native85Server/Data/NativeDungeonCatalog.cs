@@ -44,6 +44,7 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
     internal bool HellEnabled {get;init;}
     internal int BloodMaxRound { get; init; }
     internal byte CirculationClass { get; init; }
+    internal bool GoldCardDisabled { get; init; }
     internal int MinimumDimensionMembers {get;init;}
     internal int WorldMapIconFrame {get;init;}
     internal bool IndividualMapMovement { get; init; }
@@ -114,7 +115,24 @@ internal sealed class NativeDungeonCatalog
     internal IReadOnlyDictionary<int, string> Index { get; }
     internal static NativeDungeonCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));
     private NativeDungeonCatalog(NativePvfArchive archive)
-    { _archive = archive; Index = NativeCharacterInitialData.Index(archive, "dungeon/dungeon.lst"); }
+    {
+        _archive = archive;
+        var index=NativeCharacterInitialData.Index(archive,"dungeon/dungeon.lst").ToDictionary();
+        const string dale="southerndale/grimseeker.dgn";
+        if(archive.ResolveServerScript("dungeon/"+dale)!=null)
+        {
+            if(index.TryGetValue(100,out var other) && !other.Equals(dale,StringComparison.OrdinalIgnoreCase)
+                || index.Any(p=>p.Key!=100 && p.Value.Equals(dale,StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("南部溪谷与 dungeon.lst 的编号 100 冲突。");
+            var script=archive.Tokens("dungeon/"+dale);
+            int type=NativePvfSections.FindUnique(script,dale,"[dungeon type]")+1;
+            int flag=NativePvfSections.FindUnique(script,dale,"[powerwar dungeon]")+1;
+            if(type>=script.Count || script[type].Text!="power dungeon" || flag>=script.Count || script[flag].ScanInt(dale)!=1)
+                throw new InvalidDataException(dale+" 缺少原生势力地下城标记。");
+            index[100]=dale;
+        }
+        Index=index;
+    }
     internal NativeDungeonDefinition Get(int id) => _definitions.GetOrAdd(id, Read);
 
     private NativeDungeonDefinition Read(int id)
@@ -131,6 +149,7 @@ internal sealed class NativeDungeonCatalog
         byte bloodDungeonType = 0;
         int bloodMaxRound = 0;
         byte circulationClass = 0;
+        bool goldCardDisabled=false;
         int minimumDimensionMembers=1, worldMapFrame=0;
         bool hellEnabled=false;
         int? fixedDifficulty = null;
@@ -210,6 +229,13 @@ internal sealed class NativeDungeonCatalog
                     worldMapFrame=Int(ref at);
                     break;
                 case "[powerwar dungeon]": circulationClass = checked((byte)Int(ref at)); break;
+                case "[gold card use]": goldCardDisabled=Int(ref at)==0; break;
+                case "[revision table]" when id==100:
+                    if(at>=tokens.Count || tokens[at++] is not {Type:7,Text:{ } tablePath})
+                        throw new InvalidDataException(resource+" [revision table]");
+                    var revision=_archive.Tokens(tablePath);
+                    _=NativePvfSections.FindUnique(revision,tablePath,"[Revision Table]");
+                    break;
                 case "[tower limit of stackable item]": limitsTowerConsumables = Int(ref at) == 1; break;
                 case "[tower max clear item num]":
                     towerMaxRewardCards = Int(ref at);
@@ -450,6 +476,7 @@ internal sealed class NativeDungeonCatalog
             HellEnabled=hellEnabled,
             BloodMaxRound = bloodMaxRound,
             CirculationClass = circulationClass,
+            GoldCardDisabled=goldCardDisabled,
             MinimumDimensionMembers=minimumDimensionMembers,WorldMapIconFrame=worldMapFrame,
             LimitsTowerConsumables = limitsTowerConsumables,
             TowerMaxRewardCards = towerMaxRewardCards,

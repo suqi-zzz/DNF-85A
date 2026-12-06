@@ -116,13 +116,18 @@ internal sealed class NativeAmplificationCatalog
         Func<int, int> draw)
     {
         if (!CanInvest(definition, item, 0, rules) || draw(10000) >= _dropRates[definition.Rarity]) return item;
+        return RollAbility(definition, item, !definition.DropAmplificationIdentified, draw);
+    }
+
+    internal WorldItem RollAbility(NativeItemDefinition definition, WorldItem item, bool sealedAbility, Func<int,int> draw)
+    {
         int roll = draw(10000);
         foreach (var (type, cumulative) in _dropOptions)
         {
             if (roll >= cumulative) continue;
             ushort value = Value(type, definition.Rarity);
             if (value == 0) break;
-            return item with { AmplifyType = definition.DropAmplificationIdentified ? type : (byte)(0x80 | type),
+            return item with { AmplifyType = sealedAbility ? (byte)(0x80 | type) : type,
                 AmplifyValue = value };
         }
         return item;

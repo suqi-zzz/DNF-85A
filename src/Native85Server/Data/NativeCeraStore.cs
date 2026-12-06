@@ -112,7 +112,6 @@ internal sealed partial class LocalStore
         return cmd.ExecuteScalar() is long value ? checked((uint)value) : throw new InvalidDataException("时装币入账失败。");
     }
 
-    private int? CeraBonusRate { get; }
 
     private static int? LoadEventParameter(SqliteConnection db, SqliteTransaction migration, int eventType, long? timestamp = null)
         => LoadEventWords(db,migration,eventType,timestamp)?.First;
@@ -265,7 +264,7 @@ internal sealed partial class LocalStore
 
     internal NativeCeraPurchaseResult BuyCeraItems(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeCeraBuyRequest request, string reference, DateTimeOffset? now = null,
-        int? resetHour = null,LocalAccount? editionBuyer=null,int editionGroup=0)
+        int? resetHour = null,LocalAccount? editionBuyer=null,int editionGroup=0,bool mileageShopOpen=true)
     {
         ValidateCeraPurchaseInput(accountId, characterId, request, reference);
         if (resetHour is < 0 or > 23) throw new InvalidDataException("Checkout reset hour must be an explicit hour from 0 through 23.");
@@ -375,6 +374,7 @@ internal sealed partial class LocalStore
                 bool hasLimitSchedule = false, bindLegacyLimit = false;
                 ushort error = 0;
                 if (goods == null) error = 21;
+                else if(goods.Group==11 && !mileageShopOpen) error=21;
                 else if (edition!=null && !packageBuy && (selection.Options.Length!=0 || selection.Additional.Length!=0 || deliveryGroup!=0 && selection.SelectType!=0))
                     error=7;
                 else if (goods.Sticker == 99 || goods.GiftOnly && request.Gift == 0

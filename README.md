@@ -7,7 +7,8 @@
 1. 准备好台服 85A（0828）客户端。打开游戏根目录，应能看到 `Run\DNF.exe`、`Run\Script.pvf` 和原有游戏资源。发行包只提供服务端和客户端所需的增量组件；首次安装需自备完整客户端。
 2. 关闭游戏。下载发布页 **Assets** 中的 **DNF-85A-Server-win-x64-版本号.zip**，将 ZIP 内的 `Server` 和 `Run` **一起解压到游戏根目录**，允许合并文件夹并替换同名文件。若要保留原版客户端，先备份 `Run\dbghelp.dll` 和已有的同名组件。[下载最新发布包](https://github.com/suqi-zzz/DNF-85A/releases/latest)
 3. 双击 `Server\start-server.cmd`，保持窗口打开。服务就绪时 `Server\logs\server.log` 会出现 `READY native85-only`、`channel-port=7101` 和 `sdk-configured=True`。
-4. 双击 `Server\start-client.cmd`，选择频道，创建或选择角色。默认本地账号为 `codex85`。要换账号，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
+4. 双击 `Server\start-client.cmd`，选择频道，创建或选择角色。默认本地账号 `codex85` 自带一级 GM 权限。要用普通账号游玩，在 `Server` 目录运行 `start-client.cmd "..\Run\DNF.exe" my_account`。
+5. 要使用 GM，选角后在游戏聊天框单独发送 `//dhflwls` 开启本次会话，再输入指令。例如 `//lv 85` 设置角色为 85 级。发行包内的 `Server\85A-GM指令.md` 列出了 142 项原表指令的参数、实际效果和支持状态。[在线阅读 GM 指令表](docs/85A-GM指令.md)
 
 解压合并后的目录如下。中文路径和空格均可使用。
 
@@ -16,7 +17,7 @@
 ├─ Server/
 │  ├─ Native85Server.exe
 │  ├─ start-server.cmd、start-client.cmd
-│  ├─ VERSION.txt、CHANGELOG.txt
+│  ├─ VERSION.txt、CHANGELOG.txt、85A-GM指令.md
 │  ├─ cfg/
 │  └─ Data/dproto85/
 └─ Run/

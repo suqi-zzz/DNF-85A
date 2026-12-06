@@ -10,7 +10,7 @@ internal sealed partial class LocalStore
     {
         long now = _clock.GetUtcNow().ToUnixTimeSeconds();
         var active = ActiveContracts(db, tx, role.AccountId, now);
-        if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0 };
+        if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0,PcRoomUntil=0 };
         var types = NativeCeraCatalog.For(archive).ContractsByType;
         int skillLevels = 0;
         long growthEnd = 0;
@@ -23,7 +23,8 @@ internal sealed partial class LocalStore
             foreach (var (kind,levels) in product.OverEquip)
                 equipment[kind] = Math.Max(equipment.GetValueOrDefault(kind),levels);
         }
-        return role with { ContractSkillLevels=skillLevels, ContractEquipmentLevels=equipment, GrowthContractUntil=growthEnd };
+        return role with { ContractSkillLevels=skillLevels, ContractEquipmentLevels=equipment, GrowthContractUntil=growthEnd,
+            PcRoomUntil=active.FirstOrDefault(row=>row.Type==12) is {} pc ? now+pc.Seconds : 0 };
     }
 
     private LoadedCharacter ReconcileContractSkills(SqliteConnection db, SqliteTransaction tx, LoadedCharacter owner,

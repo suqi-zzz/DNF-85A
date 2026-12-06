@@ -88,6 +88,34 @@ internal sealed class NativeHellParty
     }
     internal byte Event(byte difficulty)=>_levels[difficulty-1].Event;
 
+    internal TutorialScene? WithGmGroup(TutorialScene scene,int groupId,NativePvfArchive archive)
+    {
+        if(scene.SealCell is not { } seal || !_groups.TryGetValue(groupId,out var group)) return null;
+        int map=scene.Maps[seal].Single();
+        var rows=scene.Monsters[map];
+        var first=Array.Find(rows,mob=>mob.HellGroupOrder!=0);
+        if(first==null) return null;
+        var actors=rows.Where(mob=>mob.HellGroupOrder==0).ToList();
+        if(actors.Count+group.Monsters.Length>byte.MaxValue) return null;
+        var resources=scene.MonsterResources.ToDictionary();
+        var index=NativeCharacterInitialData.Index(archive,"monster/monster.lst");
+        foreach(var (id,kind) in group.Monsters)
+        {
+            if(kind==5) _=NativeMapAiCharacters.For(archive).Level(id);
+            else if(!resources.ContainsKey(id))
+            {
+                if(!index.TryGetValue(id,out string? path)) throw new InvalidDataException($"深渊组合 {groupId} 缺少怪物 {id}。");
+                _=archive.Tokens("monster/"+path);
+                resources.Add(id,"monster/"+path);
+            }
+            actors.Add(new(id,first.Level,kind,100,actors.Count,_levels[group.Difficulty-1].Specific,1)
+                {HellGroupOrder=first.HellGroupOrder,HellGroupIndex=checked((ushort)groupId),HellDifficulty=group.Difficulty});
+        }
+        var maps=scene.Monsters.ToDictionary();
+        maps[map]=actors.ToArray();
+        return scene with {Monsters=maps,MonsterResources=resources,HellDifficulty=group.Difficulty,HellEvent=Event(group.Difficulty)};
+    }
+
     internal List<TutorialMonster> LoadGroups(IReadOnlyList<ScriptToken> tokens,ref int at,string path,byte difficulty,int level,int firstOrder)
     {
         var groups=new SortedDictionary<int,List<(int Id,int Weight)>>();

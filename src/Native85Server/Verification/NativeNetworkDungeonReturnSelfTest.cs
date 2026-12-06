@@ -22,6 +22,18 @@ internal static class NativeNetworkDungeonReturnSelfTest
         await using var host = new ServerHost(archive, directory, log,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-snapshots"));
         await VerifyRosterMove(store, host, directory, channel, templates, new NativeCharacterNames(archive), timeout.Token);
+        var defaultGm = Create("codex85", "DefaultGM", 0, false);
+        Check(store.GameMasterLevel(defaultGm.Account.Id) == 1, "default launcher account starts with GM level one");
+        await using (var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token))
+        {
+            await client.Login(defaultGm.Login);
+            await client.Select();
+            await client.Send(176, Gm(NativeGameMasterCommands.Load(archive).StartMode!));
+            await client.Send(176, Gm("fatigue set 8"));
+            await Barrier(client);
+            var saved = store.LoadCharacter(defaultGm.Account.Id, defaultGm.Owner.Character.Id, templates[0], archive).State;
+            Check(saved.Fatigue == saved.MaximumFatigue - 8, "default GM command persists without a manual grant");
+        }
 
         for (byte job = 0; job < 12; job++)
         {
@@ -335,9 +347,27 @@ internal static class NativeNetworkDungeonReturnSelfTest
         await retryClient.ReadUntil(1, 37);
         using var kill = new PacketWriter();
         var gmCatalog = NativeGameMasterCommands.Load(archive);
+        Check(gmCatalog.TryParse("randitem 21002123 120 30 143 70 43 50",out var randomOp,out _,out _,out _,out var gmFields)
+            && randomOp==NativeGmOperation.RandomGear && gmFields.SequenceEqual(new NativeOptionField[]{new(120,30,30),new(143,70,70),new(43,50,50)})
+            && !gmCatalog.TryParse("randitem 21002123 120 30 120 70",out _,out _,out _,out _),"GM accepts the PVF three-option example and rejects duplicate indexes");
+        Check(gmCatalog.TryParse("lvclear",out _,out int implicitLow,out int implicitHigh,out _) && implicitLow==-1 && implicitHigh==-1
+            && gmCatalog.TryParse("lvclear 12",out _,out int lowOnly,out int sameLevel,out _) && lowOnly==12 && sameLevel==-1,
+            "GM epic clear accepts omitted range endpoints");
         kill.Dstr(System.Text.Encoding.UTF8.GetBytes("//" + gmCatalog.KillRoom));
         using var startMode = new PacketWriter();
         startMode.Dstr(System.Text.Encoding.UTF8.GetBytes("//" + gmCatalog.StartMode));
+        static byte[] Gm(string literal)
+        {
+            using var packet = new PacketWriter();
+            packet.Dstr(System.Text.Encoding.UTF8.GetBytes("//" + literal));
+            return packet.ToArray();
+        }
+        var gmRole = entryFixture.Owner.Character;
+        WorldState SavedGmState() => store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive).State;
+        var beforeGm = SavedGmState();
+        await retryClient.Send(176, Gm("fatigue set 9"));
+        await Barrier(retryClient);
+        Check(SavedGmState().Fatigue == beforeGm.Fatigue, "ordinary account cannot set fatigue");
         int firstKill = retryClient.Seen.Count;
         await retryClient.Send(176, startMode.ToArray());
         await retryClient.Send(107, [0]);
@@ -357,6 +387,302 @@ internal static class NativeNetworkDungeonReturnSelfTest
         Check(!retryClient.Seen.Skip(firstKill).Any(IsDeath), "GM room kill requires active GM mode");
         await retryClient.Send(176, startMode.ToArray());
         await retryClient.Send(176, startMode.ToArray());
+        await retryClient.Send(176, Gm("fatigue set 9"));
+        Check((await retryClient.ReadUntil(1, 176)).Body.AsSpan(0, 2).SequenceEqual(new byte[] {1, 105}),
+            "native GM fatigue result 105");
+        var setFatigue = SavedGmState();
+        Check(setFatigue.Fatigue == setFatigue.MaximumFatigue - 9 && setFatigue.UsedFatigue == beforeGm.UsedFatigue,
+            "GM sets remaining fatigue without spending it");
+        var spendFrame = retryClient.Encode(176, Gm("fatigue 2"));
+        await retryClient.Write(spendFrame);
+        await retryClient.Write(spendFrame);
+        await retryClient.Send(176, Gm("fatigue set oops"));
+        await Barrier(retryClient);
+        var spent = SavedGmState();
+        Check(spent.UsedFatigue == beforeGm.UsedFatigue + 2 && spent.Fatigue == setFatigue.Fatigue + 2,
+            "GM fatigue charges the real owner once across duplicate frames and rejects malformed input");
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
+        {
+            db.Open(); using var seed = db.CreateCommand();
+            seed.CommandText = """
+                UPDATE character_world_state SET document=json_set(document,'$.Coins',12,'$.PaidCoins',3,'$.EventCoins',4)
+                  WHERE character_id=$role;
+                INSERT INTO account_cargo(m_id,capacity,money) VALUES($account,8,25);
+                INSERT INTO account_cargo_items(m_id,slot,document) VALUES($account,0,'{}');
+                """;
+            seed.Parameters.AddWithValue("$account", gmRole.AccountId); seed.Parameters.AddWithValue("$role", gmRole.Id);
+            seed.ExecuteNonQuery();
+        }
+        await retryClient.Send(176, Gm("spd"));
+        var statusMessage = new PacketReader((await retryClient.ReadUntil(0, 12)).Body);
+        Check(statusMessage.U32() == 0 && statusMessage.Ascii(255).StartsWith("charac_stat move_speed=", StringComparison.Ordinal),
+            "GM speed command returns the native chat record");
+        async Task<string> GmText(string literal)
+        {
+            await retryClient.Send(176, Gm(literal));
+            var packet = new PacketReader((await retryClient.ReadUntil(0,12)).Body);
+            Check(packet.U32() == 0, "GM chat header");
+            return packet.Ascii(255);
+        }
+        Check((await GmText("sr 90")).EndsWith("90") && (await GmText("setrank off")).EndsWith("off"),
+            "rank override reads the PVF alias and off form");
+        Check((await GmText("power join a")).Contains("closed"),"power war requires an active round");
+        Check((await GmText("power war start")).Contains("started") && (await GmText("power war start")).Contains("already"),
+            "starting a live war twice preserves the same round");
+        Check((await GmText("power join a")).EndsWith("1") && (await GmText("power up")).EndsWith("enabled") &&
+            (await GmText("power down")).EndsWith("disabled"),"power war side and power-up controls");
+        Check((await GmText("power win 6")).EndsWith("6") && (await GmText("power join b")).EndsWith("2") &&
+            (await GmText("power war end")).EndsWith("ended") && (await GmText("power win 7")).Contains("closed"),
+            "ending the round removes its participants and streaks");
+        await retryClient.Send(176,Gm("sethp 321"));
+        var actorHp=new PacketReader((await retryClient.ReadUntil(0,136)).Body);
+        Check(actorHp.U16()==WorldUid(retryClient.Seen) && actorHp.I32()==321,"GM sends current-room actor HP using the 0828 reader layout");
+        Check((await GmText("upgrade fail")).EndsWith("failure") && (await GmText("upgrade success")).EndsWith("success"),
+            "GM selects the outcome of the next eligible upgrade");
+        Check((await GmText("startevent 58")).Contains("active") && store.IsScheduleEventActive(58,DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            "GM starts the realm event");
+        Check((await GmText("endevent 58")).Contains("ended") && !store.IsScheduleEventActive(58,DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            "GM ends the realm event");
+        Check((await GmText("startevent 9 17 3")).Contains("active") &&
+            new LocalStore(Path.Combine(directory,"native85.db")).SchoolMatchParameter==17,"GM event parameters reach the event consumer");
+        await GmText("endevent 9");
+        Check((await GmText("cli 7486")).Contains("1 draws") && (await GmText("checklottoitem 7486 10")).Contains("10 draws"),
+            "GM lottery previews use both PVF signatures without consuming a pot");
+        await retryClient.Send(176,Gm("dropitem 104000023"));
+        var droppedGear = new PacketReader((await retryClient.ReadUntil(0,(ushort)NotificationType.ENUM_NOTIPACKET_DROP_ITEM)).Body);
+        droppedGear.U16();
+        Check(droppedGear.U16() == 300 && droppedGear.U16() == 240 && droppedGear.U16() > 0 && droppedGear.I32() == 104000023,
+            "GM generated drop uses a real room UID and the native coordinates");
+        await retryClient.Send(176,Gm("resetMissionList"));
+        var missionList = new PacketReader((await retryClient.ReadUntil(0,320)).Body);
+        Check(missionList.Byte() > 0, "GM PvP mission reset builds an eligible list");
+        var firstMission = SavedGmState().PvpMissions!.Active[1].Id;
+        await retryClient.Send(176,Gm("mission 1 7")); await retryClient.ReadUntil(0,320);
+        Check(SavedGmState().PvpMissions!.Active[1].Current == 7, "GM mission progress persists");
+        var missionBefore = SavedGmState();
+        using(var db=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open(); using var stage=db.CreateCommand();
+            stage.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$role";
+            stage.Parameters.AddWithValue("$role",gmRole.Id);
+            var missionMaterial=NativeItemCatalog.For(archive).Get(3312);
+            var slots=missionMaterial.StorageSlots(missionBefore.InventoryCapacity).ToHashSet();
+            var filled=missionBefore.Items.Where(i=>i.Location!="main" || !slots.Contains(i.Slot)).Concat(
+                slots.Select(slot=>new WorldItem("main",slot,3312,missionMaterial.StackLimit,0,true,missionMaterial.StackLimit))).ToArray();
+            var json=stage.Parameters.AddWithValue("$state",System.Text.Json.JsonSerializer.Serialize(missionBefore with {Items=filled}));
+            stage.ExecuteNonQuery();
+            Check((await GmText($"clearMission {firstMission}")).StartsWith("Inventory full"),"GM explicitly refuses a full mission reward page");
+            await retryClient.ReadUntil(0,320);
+            var refused=SavedGmState();
+            Check(refused.PvpMissions!.Active[1]==missionBefore.PvpMissions!.Active[1] && !refused.PvpMissions.Cleared.Contains(firstMission)
+                && refused.Items.Length==filled.Length && refused.Items.Count(i=>i.Location=="main" && slots.Contains(i.Slot) &&
+                    i.ItemId==3312 && i.Count==missionMaterial.StackLimit)==slots.Count,"full bag preserves the pending mission and all item stacks");
+            json.Value=System.Text.Json.JsonSerializer.Serialize(missionBefore); stage.ExecuteNonQuery();
+        }
+        var missionFrame = retryClient.Encode(176,Gm($"clearMission {firstMission}"));
+        await retryClient.Write(missionFrame); await retryClient.Write(missionFrame);
+        await retryClient.ReadUntil(0,48); await Barrier(retryClient);
+        var missionAfter = SavedGmState();
+        Check(missionAfter.PvpMissions!.Cleared.Count(id=>id==firstMission)==1
+            && missionAfter.Items.Where(i=>i.ItemId==3312).Sum(i=>i.Count)-missionBefore.Items.Where(i=>i.ItemId==3312).Sum(i=>i.Count)==10,
+            "GM mission completion awards the real PVF reward once");
+        await retryClient.Send(176,Gm("newDailyMission")); await retryClient.ReadUntil(0,320);
+        Check(SavedGmState().PvpMissions!.Active.ContainsKey(18),"GM daily refresh includes the configured frequent mission");
+        var levelBefore = SavedGmState();
+        Check((await GmText("power userpoint 9000")).EndsWith("9000") &&
+            (await GmText("power userpoint 2000")).EndsWith("9999") && SavedGmState().UserWarPoints==9999,
+            "GM adds personal war points with the native cap");
+        await retryClient.Send(176,Gm("itemskill 10 99"));
+        var making=new PacketReader((await retryClient.ReadUntil(0,350)).Body);
+        Check(making.Byte()==11,"all eleven crafting categories are sent");
+        for(int category=0;category<11;category++)
+            Check(making.Byte()==category && making.U16()==(category==10 ? 20 : 0),"crafting points are capped for the current level");
+        Check(SavedGmState().ItemMakingPoints[10]==20 && (await GmText("itemskill 10 150")).Contains("exceed"),
+            "GM crafting proficiency persists and rejects points over the current PVF maximum");
+        await retryClient.Send(176, Gm("lv 51"));
+        Check((await retryClient.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXP)).Body[0] == 51,
+            "GM level change publishes native experience");
+        await Barrier(retryClient);
+        var raised = store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive);
+        int expectedSp = Enumerable.Range(gmRole.Level + 1, 51 - gmRole.Level)
+            .Sum(rank => NativeCharacterInitialData.SpAtLevelUp(archive, rank));
+        Check(raised.Character.Level == 51 && raised.State.Experience == NativeCharacterInitialData.LevelExperience(archive, 51)
+            && raised.State.Sp == levelBefore.Sp + expectedSp && raised.State.Sfp == 2
+            && raised.State.GetSkillTree(1).Sp == levelBefore.GetSkillTree(1).Sp + expectedSp, "GM level persists both skill trees");
+        var gmQuest = NativeQuestCatalog.Load(archive).Available(raised).First(q => q.Grade != 7 && !q.Repeatable
+            && q.RewardType == "[item]" && q.TriggerType == "[seeking]" && q.GivenItems.Length == 0
+            && !raised.State.ActiveQuests.Any(active => active.QuestId == q.Id));
+        await retryClient.Send(176, Gm($"quest {gmQuest.Id}"));
+        Check((await retryClient.ReadUntil(1, 31)).Body[0] == 1, "GM accepts eligible quest through normal owner");
+        await retryClient.Send(176, Gm($"q {gmQuest.Id}"));
+        Check((await retryClient.ReadUntil(1, 176)).Body.AsSpan(0, 2).SequenceEqual(new byte[]{1,102}),
+            "GM quest trigger acknowledges native subcode 102");
+        using (var turnIn = new PacketWriter())
+        {
+            turnIn.U16(34); turnIn.U16((ushort)gmQuest.Id); turnIn.U16(ushort.MaxValue); turnIn.U16(1);
+            await retryClient.Send(34, turnIn.ToArray());
+            Check((await retryClient.ReadUntil(1, 34)).Body[0] == 1 && SavedGmState().ClearedQuests[gmQuest.Id] == 1,
+                "GM readiness hands off to normal reward selection and persists quest completion");
+        }
+        var autoQuest=NativeQuestCatalog.Load(archive).Available(store.LoadCharacter(gmRole.AccountId,gmRole.Id,templates[0],archive))
+            .First(q=>q.Grade!=7 && !q.Repeatable && q.RewardType=="[item]" && q.TriggerType=="[seeking]" &&
+                q.GivenItems.Length==0 && !SavedGmState().ActiveQuests.Any(active=>active.QuestId==q.Id));
+        Check((await GmText("autopass")).EndsWith("on"),"GM auto readiness enabled");
+        using(var accept=new PacketWriter())
+        {
+            accept.U16(31); accept.U16((ushort)autoQuest.Id);
+            await retryClient.Send(31,accept.ToArray());
+            Check((await retryClient.ReadUntil(1,31)).Body[0]==1 && (await retryClient.ReadUntil(1,33)).Body[0]==1 &&
+                SavedGmState().ActiveQuests.Single(q=>q.QuestId==autoQuest.Id).Trigger==0,
+                "normal quest acceptance automatically receives readiness without granting the reward");
+        }
+        Check((await GmText("autopass")).EndsWith("off"),"auto readiness toggles off");
+        foreach (int target in new[]{70, 85, 86})
+        {
+            await retryClient.Send(176, Gm($"lv {target}"));
+            // A level change also sends CMD439; consume the resulting EXP before using CMD439 as a barrier.
+            if (target <= 85)
+                Check((await retryClient.ReadUntil(0, 37)).Body[0] == target, "level change pushed the requested rank");
+            await Barrier(retryClient);
+            var relogged = new LocalStore(Path.Combine(directory, "native85.db"))
+                .LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive);
+            int expected = Math.Min(target, 85);
+            Check(relogged.Character.Level == expected && relogged.State.Experience == NativeCharacterInitialData.LevelExperience(archive, expected)
+                && relogged.State.Sfp == expected - 49 && relogged.State.GetSkillTree(1).Sfp == expected - 49,
+                $"GM level {target} persists native level, experience and both SFP trees");
+        }
+        await retryClient.Send(176, Gm($"lv {gmRole.Level}"));
+        Check((await retryClient.ReadUntil(0, 37)).Body[0] == gmRole.Level, "GM downgrade sent native EXP");
+        await Barrier(retryClient);
+        var lowered = store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive);
+        Check(lowered.Character.Level == gmRole.Level && lowered.State.Sp == levelBefore.Sp && lowered.State.Sfp == 0,
+            $"GM level reduction expected level={gmRole.Level} SP={levelBefore.Sp} SFP=0, got level={lowered.Character.Level} SP={lowered.State.Sp} SFP={lowered.State.Sfp}");
+        int existingMaterial = SavedGmState().Items.Where(i => i.ItemId == 3037 && i.Location == "main").Sum(i => i.Count);
+        var material = NativeItemCatalog.For(archive).Get(3037);
+        var issued = retryClient.Encode(176, Gm("item 3037"));
+        await retryClient.Write(issued); await retryClient.Write(issued);
+        await retryClient.Send(176, Gm("bal 43"));
+        Check((await retryClient.ReadUntil(1, 176)).Body.AsSpan(0, 2).SequenceEqual(new byte[] {1, 101}),
+            "GM help ratio emits native result 101");
+        var gmItems = SavedGmState();
+        Check(gmItems.HelpControlRatio == 4300 && gmItems.Items.Where(i => i.ItemId == material.Id && i.Location == "main")
+            .Sum(i => i.Count) == existingMaterial + Math.Min(100, material.StackLimit),
+            "GM item grants the capped PVF quantity once and help ratio persists");
+        Check(gmCatalog.TryParse("npcfav 3 -5", out var favor, out _, out _,out _) && favor == NativeGmOperation.NpcFavor
+            && gmCatalog.TryParse("favterm 3 10", out var term, out _, out _,out _) && term == NativeGmOperation.FavorTerm
+            && !gmCatalog.TryParse("npcfav 3", out _, out _, out _,out _), "native NPC commands parse both integers");
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {DataSource = Path.Combine(directory, "native85.db")}.ToString()))
+        {
+            db.Open(); using var seed = db.CreateCommand();
+            seed.CommandText = """
+                INSERT INTO native_account_contracts(account_id,realm,type,start_utc,end_utc,restrict_code)
+                VALUES($id,0,79,0,4102444800,0),($id,2,79,0,4102444800,0)
+                """;
+            seed.Parameters.AddWithValue("$id", gmRole.AccountId); seed.ExecuteNonQuery();
+            await retryClient.Send(176, Gm("pd"));
+            await Barrier(retryClient);
+            seed.CommandText = "SELECT end_utc-start_utc FROM native_account_contracts WHERE account_id=$id AND realm=0 AND type=79";
+            Check((long)seed.ExecuteScalar()! == 1, "GM premium delete schedules normal one-second expiry");
+            seed.CommandText = "SELECT end_utc FROM native_account_contracts WHERE account_id=$id AND realm=2 AND type=79";
+            Check((long)seed.ExecuteScalar()! == 4102444800L, "GM premium delete preserves another realm");
+        }
+        foreach (bool enable in new[] { true, false })
+        {
+            await retryClient.Send(176, Gm("troublemaker " + (enable ? "on" : "off")));
+            Check((await retryClient.ReadUntil(1, 176)).Body.AsSpan(0,2).SequenceEqual(new byte[]{1,104})
+                && store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive).Character.BlacklistPoints == (enable ? 100 : 0),
+                "GM troublemaker toggles the actual saved points");
+        }
+        var favorRules = new NativeNpcFavor(archive);
+        var npcId = favorRules.Npcs.Keys.First();
+        await retryClient.Send(176, Gm($"npcfav {npcId} 1"));
+        await Barrier(retryClient);
+        Check(SavedGmState().NpcRelationships[npcId].Favor == 1, "GM sets the real NPC relationship");
+        await retryClient.Send(176, Gm($"favterm {npcId} 3"));
+        await Barrier(retryClient);
+        var trusted = SavedGmState().NpcRelationships[npcId];
+        Check(trusted.Favor == favorRules.Maximum && trusted.TrustUntilUtc is long until
+            && trusted.At(until - 1, favorRules).Favor == favorRules.Maximum
+            && trusted.At(until, favorRules).Favor == favorRules.ThirdTierLimit,
+            "GM trust expires at the stored second and preserves the third tier");
+        var mailFrame = retryClient.Encode(176, Gm("mailitem 3037"));
+        await retryClient.Write(mailFrame); await retryClient.Write(mailFrame); await Barrier(retryClient);
+        var mailbox = store.MailPage(gmRole.AccountId, gmRole.Id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), new NativeMailCursor(), false);
+        Check(mailbox.Rows.Count(row => row.Item is {ItemId:3037, Count:1}) == 1, "GM mail persists a single real attachment");
+        var equippedWeapon = SavedGmState().Items.Single(i => i.Location == "equipment" && i.Slot == 11);
+        await retryClient.Send(176, Gm("durable 11 1")); await Barrier(retryClient);
+        Check(SavedGmState().Items.Single(i => i.Location == "equipment" && i.Slot == 11).Durability ==
+            Math.Max(0, equippedWeapon.Durability - 1), "GM durability changes equipped slot only");
+        await retryClient.Send(176, Gm("dirty 104000023")); await Barrier(retryClient);
+        Check(SavedGmState().Items.Any(i => i.Location == "main" && i.ItemId == 104000023
+            && (i.AmplifyType & 0x80) != 0 && i.AmplifyValue > 0), "GM dirty item stores its sealed PVF ability");
+        await retryClient.Send(176, Gm("luckpoint 765")); await Barrier(retryClient);
+        Check(SavedGmState().LuckPoint == 765, "GM luck persisted");
+        await retryClient.Send(176, Gm("age 35")); await Barrier(retryClient);
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {DataSource=Path.Combine(directory, "native85.db")}.ToString()))
+        {
+            db.Open(); using var command = db.CreateCommand(); command.Parameters.AddWithValue("$account",gmRole.AccountId);
+            command.CommandText="SELECT age FROM accounts WHERE id=$account";
+            Check((long)command.ExecuteScalar()! == 35,"GM age persisted on the correct account");
+        }
+        await retryClient.Send(176, Gm("pvprank 8")); await Barrier(retryClient);
+        Check(store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive).Character.PvpRecord.Grade == 8,
+            "GM duel grade persisted in the native record");
+        var recipeOwner = SavedGmState();
+        var bookRecipe = NativeRecipe.Read(archive, NativeItemCatalog.For(archive).Get(5003));
+        await retryClient.Send(176, Gm("recipe 5003")); await Barrier(retryClient);
+        var materialsOwner = SavedGmState();
+        foreach (var (materialId,materialCount) in bookRecipe.Materials)
+            Check(materialsOwner.Items.Where(i=>i.Location=="main" && i.ItemId==materialId).Sum(i=>i.Count)
+                - recipeOwner.Items.Where(i=>i.Location=="main" && i.ItemId==materialId).Sum(i=>i.Count) == materialCount,
+                "GM recipe uses each live PVF ingredient and quantity");
+        await retryClient.Send(176, Gm("grow 1 1")); await Barrier(retryClient);
+        Check(store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive).Character.FirstGrowType == 1,
+            "GM changes to an actual PVF job branch");
+        var oneAchievement = NativeQuestCatalog.Load(archive).Quests.Values.First(q => q.Grade == 7 && q.AchievementCounts.Any(x=>x>1));
+        await retryClient.Send(176,Gm($"tb {oneAchievement.Id} 50")); await Barrier(retryClient);
+        Check(!SavedGmState().Achievements[oneAchievement.Id].Complete,"GM partial title progress");
+        await retryClient.Send(176,Gm($"ac clear {oneAchievement.Id}")); await Barrier(retryClient);
+        Check(SavedGmState().Achievements[oneAchievement.Id].Complete,"GM achievement completion persists");
+        await retryClient.Send(176,Gm("tb reset")); await Barrier(retryClient);
+        Check(SavedGmState().Achievements.ContainsKey(oneAchievement.Id) && SavedGmState().BookTitles.Length==0,
+            "GM title reset preserves achievement records");
+        await retryClient.Send(176,Gm("ac reset")); await Barrier(retryClient);
+        Check(SavedGmState().Achievements.Count == 0, "GM achievement reset");
+        await retryClient.Send(176,Gm("avatar 604580010 7 0")); await Barrier(retryClient);
+        Check(SavedGmState().Items.Any(i=>i.ItemId==604580010 && i.Location=="avatar" && i.Avatar is { ExpiresUtc:>0 }),
+            "GM creates a timed avatar in the separate avatar inventory");
+        await retryClient.Send(176,Gm("empty avat")); await Barrier(retryClient);
+        Check(!SavedGmState().Items.Any(i=>i.Location=="avatar"), "GM avatar clear removes the new instance");
+        var equippedBefore = SavedGmState().Items.Where(i => i.Location != "main").ToArray();
+        await retryClient.Send(176, Gm("ud 37"));
+        await Barrier(retryClient);
+        var emptied = SavedGmState();
+        Check(!emptied.Items.Any(i => i.Location == "main" && i.Slot >= 3) && emptied.Money == gmItems.Money
+            && emptied.Items.Where(i => i.Location != "main").SequenceEqual(equippedBefore),
+            "GM inventory clear preserves currency and all other item spaces");
+        var gearFrame=retryClient.Encode(176,Gm("randitem 2200103 1 30 2 70"));
+        await retryClient.Write(gearFrame); await retryClient.Write(gearFrame); await Barrier(retryClient);
+        var gmGear=SavedGmState().Items.Single(i=>i.Location=="main" && i.ItemId==2200103);
+        Check(gmGear.RandomOptions is {First:{Index:1,First:30,Second:30},Second:{Index:2,First:70,Second:70}} &&
+            gmGear.Identity!=null,"GM item generation persists independent option values once");
+        Check(gmCatalog.TryParse("empty inven",out var clearMain,out _,out _,out _) && clearMain==NativeGmOperation.ClearInventory
+            && gmCatalog.TryParse("ud 38",out var clearAvatars,out _,out _,out _) && clearAvatars==NativeGmOperation.ClearAvatars,
+            "GM inventory commands read the actual tab-separated aliases");
+        await retryClient.Send(176, Gm("coin 8"));
+        await Barrier(retryClient);
+        var deducted = SavedGmState();
+        Check(deducted.OrdinaryCoins == 0 && deducted.Coins == 7 && deducted.PaidCoins == 3 && deducted.EventCoins == 4,
+            "GM coin deduction floors ordinary coins without consuming paid or event currency");
+        await retryClient.Send(176, Gm("coin 0"));
+        await retryClient.Send(176, Gm("cargo delete"));
+        await Barrier(retryClient);
+        Check(SavedGmState().Coins == 0 && store.AccountCargo(gmRole.AccountId) == null,
+            "GM zero clears coin sources and cargo deletion removes the account warehouse and contents");
         await retryClient.Send(176, kill.ToArray()); await Barrier(retryClient);
         var start = retryClient.Seen.Last(p => p.Class == 0 && p.Id == (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP);
         int map = BinaryPrimitives.ReadUInt16LittleEndian(start.Body.AsSpan(14));
@@ -369,6 +695,10 @@ internal static class NativeNetworkDungeonReturnSelfTest
         int afterKill = retryClient.Seen.Count;
         await retryClient.Send(176, kill.ToArray()); await Barrier(retryClient);
         Check(!retryClient.Seen.Skip(afterKill).Any(IsDeath), "replaying GM kill does not duplicate deaths");
+        Check((await GmText("tm 62525 77")).Contains("queued"),"GM queues a real PVF monster");
+        int summonCount=0;
+        await retryClient.Send(176, Gm("allkill"));
+        await Barrier(retryClient);
         foreach (var cell in NativeNetworkGlobalTutorialSelfTest.Route(gmScene).Skip(1))
         {
             await retryClient.Send(45, NativeNetworkGlobalTutorialSelfTest.Move(cell.X, cell.Y));
@@ -378,10 +708,9 @@ internal static class NativeNetworkDungeonReturnSelfTest
             int beforeLoad = retryClient.Seen.Count;
             await Barrier(retryClient);
             Check(!retryClient.Seen.Skip(beforeLoad).Any(IsDeath), "GM kill waits for actual room loading");
+            int beforeDeaths = retryClient.Seen.Count;
             await retryClient.Send(37, new byte[8]);
             await retryClient.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
-            int beforeDeaths = retryClient.Seen.Count;
-            await retryClient.Send(176, kill.ToArray());
             await Barrier(retryClient);
             var notified = retryClient.Seen.Skip(beforeDeaths).Where(IsDeath)
                 .Select(p => BinaryPrimitives.ReadUInt16LittleEndian(p.Body)).Order().ToArray();
@@ -390,6 +719,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
             for (int row = 0; row < room.Body[16]; row++)
             {
                 int offset = 17 + 16 * row;
+                if(BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset+8))==62525 && room.Body[offset+12]==77) summonCount++;
                 int order = BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset + 2));
                 var template = gmScene.Monsters[currentMap].Single(m => m.SpawnOrder == order);
                 if (template.Team != 100) continue;
@@ -405,8 +735,10 @@ internal static class NativeNetworkDungeonReturnSelfTest
             }
             Check(notified.SequenceEqual(expected.Order()), "GM room kill notifies exactly the loaded enemy UIDs");
         }
+        Check(summonCount==1,"one GM summon appears in a new room and follows its normal UID death flow");
         Check(retryClient.Seen.Skip(firstKill).Count(p => p.Class == 0 &&
             p.Id == (ushort)NotificationType.ENUM_NOTIPACKET_ENABLE_CLEAR_DUNGEON) == 1, "GM run enables clear once");
+        Console.WriteLine("PASS GM coin, fatigue, account warehouse and subsequent-room allkill via encrypted CMD176");
         Console.WriteLine("PASS encrypted GM tutorial room transitions, loading gate, boss confirmation and single clear");
         Console.WriteLine("PASS authorised GM current-room kill, ordinary and inactive account denial, and replay");
 
@@ -783,6 +1115,10 @@ internal static class NativeNetworkDungeonReturnSelfTest
                         "the actual boss UID depletes the native boss order");
                     await client.ReadUntil(0, 31);
                     var resolved = client.Seen.Skip(firstDeath).Where(p => p.Class == 0).ToList();
+                    int lastDeathPacket = resolved.FindLastIndex(p => p.Id == 38);
+                    int finalBossAck = resolved.FindIndex(p => p.Id == 115 && p.Body.AsSpan().StartsWith(new byte[]{1,1}));
+                    Check(lastDeathPacket >= 0 && lastDeathPacket < finalBossAck && finalBossAck < resolved.FindIndex(p => p.Id == 31),
+                        $"boss confirmation must follow the remaining death notifications before clear: death={lastDeathPacket} ack={finalBossAck}");
                     var deadUids = resolved.Where(p => p.Id == 38).Select(p => BinaryPrimitives.ReadUInt16LittleEndian(p.Body)).Order().ToArray();
                     Check(deadUids.SequenceEqual(roster.Select(actor => actor.Uid).Order())
                         && resolved.Count(p => p.Id == 37) == roster.Length && resolved.Count(p => p.Id == 31) == 1,

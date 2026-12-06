@@ -27,6 +27,7 @@ internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Na
     internal int GuildExperienceSkillLevel { get; init; }
     internal int ContractSkillLevels { get; init; }
     internal long GrowthContractUntil { get; init; }
+    internal long PcRoomUntil {get;init;}
     internal NativePremiumProduct? GrowthContract(NativePvfArchive archive,long now) =>
         GrowthContractUntil>now ? NativeCeraCatalog.For(archive).GrowthContract : null;
     internal IReadOnlyDictionary<string,int>? ContractEquipmentLevels { get; init; }
@@ -47,14 +48,26 @@ internal sealed partial class LocalStore
     private readonly HashSet<string> _restrictedWords = new(StringComparer.Ordinal);
     private readonly HashSet<string> _mailWords = new(StringComparer.Ordinal);
     internal NativeMonsterRewardTable MonsterRewards { get; }
-    internal NativeClearRewardEvents ClearRewardEvents { get; }
-    internal bool WeekendFatigueEvent { get; }
-    internal bool UnlimitedFatigueEvent { get; }
-    internal bool DungeonMonsterEvent { get; }
-    internal int MonsterTableRatio { get; }
-    internal bool SecretShopEvent { get; }
-    internal int MaximumFatigueFactor { get; }
-    internal int? SchoolMatchParameter { get; }
+    private sealed record EventSettings(NativeClearRewardEvents Clear, bool Weekend, bool Unlimited, bool Monster,
+        int TableRatio, bool SecretShop, int MaxFatigue, int? School, int? Cera);
+    private volatile EventSettings _eventSettings;
+    internal NativeClearRewardEvents ClearRewardEvents => _eventSettings.Clear;
+    internal bool WeekendFatigueEvent => _eventSettings.Weekend;
+    internal bool UnlimitedFatigueEvent => _eventSettings.Unlimited;
+    internal bool DungeonMonsterEvent => _eventSettings.Monster;
+    internal int MonsterTableRatio => _eventSettings.TableRatio;
+    internal bool SecretShopEvent => _eventSettings.SecretShop;
+    internal int MaximumFatigueFactor => _eventSettings.MaxFatigue;
+    internal int? SchoolMatchParameter => _eventSettings.School;
+    private int? CeraBonusRate => _eventSettings.Cera;
+    private static EventSettings ReadEventSettings(SqliteConnection db, SqliteTransaction tx, long now)
+    {
+        int? Param(int id) => LoadEventParameter(db, tx, id, now);
+        var cera = Param(17);
+        return new(new(Param(16).HasValue,Param(19).HasValue,Param(3) ?? 0,Param(15).HasValue,Param(29).HasValue),
+            Param(87).HasValue,Param(1).HasValue,Param(36).HasValue,Param(7) ?? 1,Param(58).HasValue,
+            Param(2) ?? 100,Param(9),cera is > 1000 ? 0 : cera);
+    }
     internal LocalStore(string path, TimeProvider? clock = null, NativeChannelSchedule? schedule = null)
     {
         _clock = clock ?? TimeProvider.System;
@@ -295,6 +308,20 @@ internal sealed partial class LocalStore
               FOREIGN KEY(run_id,character_id) REFERENCES native_dungeon_round_members(run_id,character_id));
             """;
         command.ExecuteNonQuery();
+        command.CommandText = "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='native_default_account_gm'";
+        if (command.ExecuteScalar() == null)
+        {
+            // Install once so an operator's later change or revocation survives restarts.
+            command.CommandText = """
+                CREATE TRIGGER native_default_account_gm AFTER INSERT ON accounts WHEN NEW.login='codex85'
+                BEGIN
+                    INSERT INTO gm_manifest(m_id,level) VALUES(NEW.id,1);
+                END;
+                INSERT INTO gm_manifest(m_id,level) SELECT id,1 FROM accounts WHERE login='codex85'
+                ON CONFLICT(m_id) DO NOTHING;
+                """;
+            command.ExecuteNonQuery();
+        }
         CreateMailSchema(db, migration);
         CreateAuctionSchema(db, migration);
         command.CommandText = "SELECT CAST(slang AS BLOB),1 FROM slang_list UNION ALL SELECT CAST(slang AS BLOB),0 FROM slang_list_name";
@@ -318,18 +345,7 @@ internal sealed partial class LocalStore
                 cargoSchema.ExecuteNonQuery();
             }
         }
-        var ceraParameter = LoadEventParameter(db, migration, 17);
-        CeraBonusRate = ceraParameter is > 1000 ? 0 : ceraParameter;
-        ClearRewardEvents = new(LoadEventParameter(db, migration, 16).HasValue,
-            LoadEventParameter(db, migration, 19).HasValue, LoadEventParameter(db, migration, 3) ?? 0,
-            LoadEventParameter(db, migration, 15).HasValue);
-        WeekendFatigueEvent = LoadEventParameter(db, migration, 87).HasValue;
-        UnlimitedFatigueEvent = LoadEventParameter(db, migration, 1).HasValue;
-        DungeonMonsterEvent = LoadEventParameter(db, migration, 36).HasValue;
-        MonsterTableRatio = LoadEventParameter(db,migration,7) ?? 1;
-        SecretShopEvent = LoadEventParameter(db, migration, 58).HasValue;
-        SchoolMatchParameter = LoadEventParameter(db, migration, 9);
-        MaximumFatigueFactor = LoadEventParameter(db, migration, 2) ?? 100;
+        _eventSettings = ReadEventSettings(db, migration, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         NativeMonsterRewardTable.CreateLocalTable(db, migration, seedA21Values: !hasMonsterRewardTable);
         MonsterRewards = NativeMonsterRewardTable.LoadSqlite(db, migration);
         command.CommandText = "SELECT server_group,group_name FROM native_realm WHERE id=1";
