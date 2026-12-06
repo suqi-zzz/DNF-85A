@@ -7,6 +7,7 @@ internal sealed class NativeFairSkillRules
     private sealed record Grants(Dictionary<byte,int> Normal,Dictionary<byte,int> Basic);
     private readonly Dictionary<(int Job,int Growth,int Stage,int Grade),Grants> _skills=[];
     private readonly Dictionary<(int Job,int Growth),int> _fallback=[];
+    private readonly Dictionary<(int Job,int Growth),Dictionary<byte,int>> _freeLevels=[];
     private readonly int[][] _points;
     internal readonly Dictionary<int,int> ResetGrades=[];
     internal byte Version { get; }
@@ -71,8 +72,12 @@ internal sealed class NativeFairSkillRules
                 return row.Value>costs.Length ? -1 : costs.Take(row.Value).Sum();
             }
             _fallback[(key.Job,key.Growth)]=all.Normal.Sum(Cost)-all.Basic.Sum(Cost);
+            _freeLevels[(key.Job,key.Growth)]=all.Basic.Where(p=>catalog.Find((byte)key.Job,p.Key)!=null).ToDictionary();
         }
     }
+
+    internal IReadOnlyDictionary<byte,int>? FreeLevels(LocalCharacter role) =>
+        _freeLevels.GetValueOrDefault((role.Job,role.FirstGrowType));
 
     internal WorldSkillTree Tree(LoadedCharacter owner,NativePvfArchive archive,bool reset)
     {

@@ -64,6 +64,39 @@ internal static class NativeComboSkillSelfTest
         Check(Saved().First.Sp==7654 && Saved().First.Skills.Length>0);
         var normal=store.LoadCharacter(account.Id,role.Id,template,settings.Archive).State;
         Check(original.Sp==normal.Sp && original.Skills.SequenceEqual(normal.Skills));
+        cmd.CommandText="UPDATE native_fair_pvp_skill SET document=json_set(document,'$.First.Sp',321,'$.First.Sfp',7) WHERE character_id=$id";
+        Check(cmd.ExecuteNonQuery()==1);
+        cmd.CommandText="INSERT INTO native_account_contracts(account_id,realm,type,start_utc,end_utc,restrict_code) VALUES($account,0,33,$start,$end,0)";
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        cmd.Parameters.AddWithValue("$account",account.Id);cmd.Parameters.AddWithValue("$start",now-1);cmd.Parameters.AddWithValue("$end",now+600);
+        cmd.ExecuteNonQuery();
+        await using(var lethe=await Login())
+        {
+            var before=Saved();
+            int start=lethe.Seen.Count;
+            await lethe.Send(210,[1]);
+            var reset=await lethe.ReadUntil(1,210);
+            if(reset.Body[0]!=1) throw new InvalidDataException($"公平频道有效遗忘契约 CMD210 返回 {Convert.ToHexString(reset.Body)}");
+            var after=Saved();
+            Check(before.First.Sp==321 && after.First.Sp==7654 && after.First.Sfp==7 && after.First.Skills.SequenceEqual(before.First.Skills)
+                && after.LetheBackup is {Sp:321,Sfp:7} backup && backup.Skills.SequenceEqual(before.First.Skills)
+                && after.Second.Sp==before.Second.Sp && after.Second.Sfp==before.Second.Sfp && after.Second.Skills.SequenceEqual(before.Second.Skills)
+                && lethe.Seen.Skip(start).Any(packet=>packet.Class==0 && packet.Id==19));
+            var dungeon=store.LoadCharacter(account.Id,role.Id,template,settings.Archive).State;
+            Check(dungeon.OneDayLetheBackup==null && dungeon.Sp==normal.Sp && dungeon.Skills.SequenceEqual(normal.Skills));
+            Console.WriteLine("PASS fair CMD210 uses the configured 7654 SP budget and preserves both dungeon trees");
+        }
+        // A character can still have a confirmed flag when another character renews the account entitlement.
+        cmd.CommandText="UPDATE native_fair_pvp_skill SET document=json_set(document,'$.LetheState',2) WHERE character_id=$id";
+        Check(cmd.ExecuteNonQuery()==1);
+        await using(var renewed=await Login())
+        {
+            var resumed=Saved();
+            if(resumed.LetheState!=1 || resumed.LetheBackup is not {Sp:7654,Sfp:7})
+                throw new InvalidDataException("有效契约重登仍保留已确认标志或前一次试用备份");
+            var treeNotice=renewed.Seen.Where(p=>p.Class==0 && p.Id==180).ToArray();
+            Check(treeNotice.Length==1 && treeNotice[0].Body.AsSpan().StartsWith(new byte[]{2,1}));
+        }
         record[20]=9;cmd.Parameters["$rec"].Value=record;
         cmd.CommandText="UPDATE character_pvp_result SET result=$rec WHERE character_id=$id";cmd.ExecuteNonQuery();
         await using var again=await Login();
@@ -174,6 +207,45 @@ internal static class NativeComboSkillSelfTest
         await relog.Send(508,[0]); Check((await relog.ReadUntil(1,508)).Body[0]==1);
         var final=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         Check(final.Skills.Any(s=>s.Id==extra.Id && s.Slot is >=6 and <=197 && s.Level==extra.Level) && final.Skills.All(s=>s.Slot!=198));
+        // Older saves may place the same skill in its group, an unrelated group, and the extended bar.
+        var group=catalog.Get(template.Job,extra.Id).Group;
+        byte ordinary=final.Skills.Single(s=>s.Id==extra.Id).Slot;
+        byte misplaced=checked((byte)Enumerable.Range(6,192).First(slot=>NativeSkillCatalog.SlotGroup(slot)!=(int)group &&
+            NativeSkillCatalog.SlotGroup(slot)!=4 && final.Skills.All(s=>s.Slot!=slot)));
+        var legacy=final with {Skills=[extra with {Slot=misplaced,Level=1},..final.Skills.Where(s=>s.Id!=extra.Id),
+            extra with {Slot=ordinary,Level=2},extra with {Slot=198,Level=3}]};
+        void SaveLegacy(WorldState state)
+        {
+            using var db=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder{DataSource=database}.ToString());
+            db.Open();using var cmd=db.CreateCommand();
+            cmd.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$state",System.Text.Json.JsonSerializer.Serialize(state));cmd.Parameters.AddWithValue("$id",role.Id);
+            Check(cmd.ExecuteNonQuery()==1);
+        }
+        SaveLegacy(legacy);
+        var move=relog.Encode(28,[0,ordinary,198]);
+        await relog.Write(move);
+        Check((await relog.ReadUntil(1,28)).Body.AsSpan().StartsWith(new byte[]{1,unchecked((byte)legacy.SkillTreeIndex),ordinary,198}));
+        var swapped=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(swapped.Skills.Contains(extra with {Slot=ordinary,Level=3}) && swapped.Skills.Contains(extra with {Slot=198,Level=2}) &&
+            swapped.Skills.Contains(extra with {Slot=misplaced,Level=1}) && swapped.Sp==legacy.Sp && swapped.Sfp==legacy.Sfp);
+        await relog.Write(move);
+        await relog.Send(439,[]);await relog.ReadUntil(1,439);
+        Check(store.LoadCharacter(account.Id,role.Id,template,archive).State.Skills.SequenceEqual(swapped.Skills));
+        SaveLegacy(legacy);
+        await relog.Send(508,[0]);Check((await relog.ReadUntil(1,508)).Body[0]==1);
+        var merged=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(merged.Skills.Contains(extra with {Slot=ordinary,Level=3}) && merged.Skills.Contains(extra with {Slot=misplaced,Level=1})
+            && merged.Skills.All(s=>s.Slot!=198) && merged.GetSkillTree(1).Skills.SequenceEqual(legacy.GetSkillTree(1).Skills));
+        // At level one selection can legitimately trim a synthetic rank. Use real level progression before checking relog.
+        using(var resources=new NativePvfResources(archive.Path,1))
+            store.GmSetLevel(role,55,resources);
+        await relog.DisposeAsync();
+        await using var nextLogin=await Connect();
+        var stored=store.LoadCharacter(account.Id,role.Id,template,archive);
+        Check(stored.State.Skills.Contains(extra with {Slot=ordinary,Level=3}) && stored.State.Skills.Contains(extra with {Slot=misplaced,Level=1}) &&
+            stored.State.Skills.All(s=>s.Slot!=198) && nextLogin.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(stored,catalog)));
+        Console.WriteLine($"PASS legacy CMD28/CMD508: duplicate move replay rejected; group slot {ordinary} rank 3, unrelated slot {misplaced} rank 1 on relog");
         Console.WriteLine("PASS Black Knight combo bars: PVF containers, independent trees, recursive command removed, reconnect and extension reset preserving learned skill");
     }
     private static void Check(bool result,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(result))] string? expression=null)

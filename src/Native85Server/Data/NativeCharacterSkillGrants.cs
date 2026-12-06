@@ -170,7 +170,8 @@ internal sealed class NativeCharacterSkillGrants
                 else slots[owned.Slot] = owned with { Level = checked((byte)cap) };
             }
             var skills = slots.Values.OrderBy(s => s.Slot).ToArray();
-            skills = ApplyGrants(character, skills, initial.Where(g => !slots.Values.Any(s => s.Id == g.Id)));
+            skills = ApplyGrants(character, skills, initial.Where(g =>
+                catalog.Get(character.Job,g.Id).FindOwnedSlot(slots,checkExtensionBeforeGroup:true)==null));
             skills = ApplyGrants(character, skills, profession.GivenSkills(state.ExpertJobType).Select(id => (id, expertLevel)));
             if (sp > tree.Sp || sfp > tree.Sfp) refunds?.Add(new(index, rows));
             return sp == tree.Sp && sfp == tree.Sfp && tree.Skills.SequenceEqual(skills) ? tree : new(skills, sp, sfp);
@@ -209,21 +210,25 @@ internal sealed class NativeCharacterSkillGrants
         if (flag is not (1 or 2)) return current;
         var backup = (index == 0 ? state.OneDayLetheBackup : state.OneDayLetheSecondBackup)
             ?? throw new InvalidDataException($"遗忘契约恢复技能树 {index} 缺少状态 {flag} 的备份。");
-        if (state.DungeonSkillData != null) return backup;
-
-        var minimums = Mandatory(new(character,state));
+        var fair=state.DungeonSkillData==null ? null : NativeFairSkillRules.For(_archive);
+        var minimums = fair==null ? Mandatory(new(character,state)) : fair.FreeLevels(character);
         var catalog = NativeSkillCatalog.For(_archive);
-        int sp = BaseSp(character.Level);
-        int sfp = character.Level > 49 ? character.Level - 49 : current.Sfp;
+        int sp = fair==null ? BaseSp(character.Level) : fair.Tree(new(character,state),_archive,true).Sp;
+        int sfp = fair==null && character.Level>49 ? character.Level-49 : current.Sfp;
+        // calcUsedSP returns before visiting any slot when get_give_skill has no fair job/growth row.
+        if(minimums==null) return backup with {Sp=sp,Sfp=sfp};
         foreach (var owned in backup.Skills.OrderBy(s=>s.Slot))
         {
-            var rules = catalog.Get(character.Job,owned.Id).Learning;
+            // calcUsedSP stops at the first removed skill; master_new_skills still restores every saved slot.
+            var skill=catalog.Find(character.Job,owned.Id);
+            if(skill==null) break;
+            var rules = skill.Learning;
             int spent = RankCost(rules,minimums.GetValueOrDefault(owned.Id),owned.Level,character);
             if (rules.Special) sfp = Math.Max(0,sfp-spent);
             else sp = Math.Max(0,sp-spent);
         }
         var restored = backup with { Sp=sp, Sfp=sfp };
-        if (character.FirstGrowType == 0 && character.SecondGrowType == 0) return restored;
+        if (fair!=null || character.FirstGrowType == 0 && character.SecondGrowType == 0) return restored;
         var slots = backup.Skills.ToDictionary(skill => (int)skill.Slot);
         var occupied = slots.Keys.ToHashSet();
         foreach (var (id,level) in GrantedSkills(character,includeInitial:false))
@@ -309,24 +314,26 @@ internal sealed class NativeCharacterSkillGrants
     internal WorldSkill[] ApplyGrants(LocalCharacter character, WorldSkill[] original,
         IEnumerable<(byte Id, int Level)> grants, bool fixedAwakeningOnly = false)
     {
-        var skills = original;
+        var slots = original.ToDictionary(s=>(int)s.Slot);
+        bool changed=false;
         var catalog = NativeSkillCatalog.For(_archive);
         foreach (var (id, minimum) in grants)
         {
             var definition = catalog.Find(character.Job, id);
             if (definition == null || (fixedAwakeningOnly && (!definition.Active || definition.Learning.FixedLevel == null))) continue;
             byte target = checked((byte)(fixedAwakeningOnly ? definition.Learning.FixedGiveLevel(character, minimum) : minimum));
-            var owned = skills.Where(skill => skill.Id == id).MinBy(skill => skill.Slot);
+            var owned = definition.FindOwnedSlot(slots,checkExtensionBeforeGroup:true);
             if ((owned?.Level ?? 0) == target) continue;
             if (owned != null)
             {
-                skills = target == 0 ? skills.Where(s => s != owned).ToArray()
-                    : skills.Select(s => s == owned ? s with { Level = target } : s).ToArray();
+                if(target==0) slots.Remove(owned.Slot);
+                else slots[owned.Slot]=owned with {Level=target};
+                changed=true;
                 continue;
             }
-            int slot = definition.FindFreeSlot(character.Job, skills.Select(s => (int)s.Slot).ToHashSet());
-            if (slot >= 0) skills = [..skills, new WorldSkill((byte)slot, id, target)];
+            int slot = definition.FindFreeSlot(character.Job, slots.Keys.ToHashSet());
+            if (slot >= 0) {slots.Add(slot,new((byte)slot,id,target));changed=true;}
         }
-        return ReferenceEquals(skills, original) ? original : skills.OrderBy(s => s.Slot).ToArray();
+        return changed ? slots.Values.OrderBy(s=>s.Slot).ToArray() : original;
     }
 }

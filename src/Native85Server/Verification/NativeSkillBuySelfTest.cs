@@ -295,6 +295,42 @@ internal static class NativeSkillBuySelfTest
         Check(reserved.IsMastered(slots, 10, checkExtensionBeforeGroup: false)
             && !reserved.IsMastered(slots, 10, checkExtensionBeforeGroup: true),
             "group 2 includes slot 149 and both native overloads honor their own search order");
+        var towns=NativeTownCatalog.For(archive);
+        var blacklist=NativeBlacklistRules.Load(archive);
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        LoadedCharacter Select() => store.EnterTownOnSelection(account,character,template,archive,towns,
+            owner.State.FatigueDayStartUtc??now,owner.State.MaximumFatigue,blacklist,now,refunds);
+        PersistProgress(database,character,owner with {State=state});
+        refunds.Clear();
+        var selected=Select();
+        var learned=selected.State.Skills.Where(s=>s.Id==required.Id).ToArray();
+        int free=template.Skills.Single(s=>s.Id==required.Id).Level;
+        Check(learned.Any(s=>s.Slot==wrongSlot && s.Level==10) && learned.Any(s=>s.Slot!=wrongSlot && s.Level==free),
+            "selection must restore a missing initial skill in its native group while keeping the old misplaced slot");
+        Check(refunds.Count==1 && refunds[0].Rows.Single()==new NativeSkillReturn(210,1,0,1),
+            "restoring the initial skill does not retroactively qualify its dependent or change the other tree");
+        var upgraded=store.BuySkills(account,character,template,archive,new(0,[new(required.Id,0,1)]));
+        Check(upgraded.Error==0 && upgraded.Changes.Single().Level==free+1 && upgraded.Changes.Single().Slot!=wrongSlot,
+            "learning after repair must use the visible rank and leave its legacy duplicate untouched");
+        refunds.Clear();
+        var reopened=Select();
+        Check(refunds.Count==0 && reopened.State.Sp==upgraded.Loaded.State.Sp && reopened.State.Sfp==selected.State.Sfp &&
+            reopened.State.Skills.Contains(upgraded.Changes.Single()) && reopened.State.Skills.Any(s=>s.Id==required.Id && s.Slot==wrongSlot && s.Level==10),
+            "reselection must keep the purchase without a second refund");
+        byte groupSlot=(byte)(6+48*required.Group);
+        var copies=reopened.State.Skills.Where(s=>s.Id!=required.Id && s.Slot!=groupSlot && s.Slot!=198)
+            .Append(new(groupSlot,required.Id,1)).Append(new(198,required.Id,10)).ToArray();
+        PersistProgress(database,character,reopened with {State=reopened.State with {Skills=copies}});
+        var mixed=store.BuySkills(account,character,template,archive,new(0,[new(required.Id,1,2),new(required.Id,0,1)]));
+        Check(mixed.Error==21 && store.LoadCharacter(account,character,template,archive).State.Skills.SequenceEqual(copies),
+            "a batch first validates the class-group copy before the extended shortcut and rejects without mutation");
+        var single=store.BuySkills(account,character,template,archive,new(0,[new(required.Id,0,1)]));
+        Check(single.Error==0 && single.Changes.Single()==new WorldSkill(198,required.Id,11),
+            "single purchase changes the extended shortcut before the class-group copy");
+        var batch=store.BuySkills(account,character,template,archive,new(0,[new(required.Id,0,1),new(required.Id,0,1)]));
+        Check(batch.Error==0 && batch.Changes.SequenceEqual(new WorldSkill[]{new(198,required.Id,12),new(198,required.Id,13)})
+            && batch.Loaded.State.Skills.Contains(new(groupSlot,required.Id,1)),
+            "validated batch applies each rank to the live shortcut and preserves the group copy");
         PersistProgress(database, character, owner);
     }
 

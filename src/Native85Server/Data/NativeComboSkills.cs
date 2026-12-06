@@ -109,7 +109,7 @@ internal sealed partial class LocalStore
             {
                 var definition=resources.Skills.Find(role.Job,skill.Id);
                 if(definition==null) continue;
-                var existing=slots.Values.FirstOrDefault(s=>s.Slot<198 && s.Id==skill.Id);
+                var existing=definition.FindInGroup(slots);
                 int to=existing?.Slot ?? definition.FindFreeSlot(role.Job,slots.Keys.ToHashSet());
                 if(to is <6 or >197) continue;
                 if(existing==null || existing.Level<skill.Level) slots[to]=skill with { Slot=(byte)to };

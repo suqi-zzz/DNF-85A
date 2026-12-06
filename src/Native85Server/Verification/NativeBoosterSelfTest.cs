@@ -391,6 +391,22 @@ internal static class NativeBoosterSelfTest
         Check((await client.ReadUntil(1,160)).Body[0]==1,"启用改价验证契约");
         await client.Send(210,[1]);Check((await client.ReadUntil(1,210)).Body[0]==1,"重置试用树");
         await client.DisposeAsync();
+        using(var legacy=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            legacy.Open();using var cmd=legacy.CreateCommand();
+            cmd.CommandText="""
+                UPDATE character_world_state SET document=json_remove(document,'$.OneDayLetheSecondBackup','$.OneDayLetheSecondState')
+                WHERE character_id=$id
+                """;
+            cmd.Parameters.AddWithValue("$id",role.Id);Check(cmd.ExecuteNonQuery()==1,"准备仅留第一棵备份的旧行");
+        }
+        await using(var legacySelect=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token))
+        {
+            await legacySelect.Login(account.Login);await legacySelect.Select();
+            var refreshed=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+            Check(refreshed.OneDayLetheBackup!.Skills.SequenceEqual(paid.Skills) && refreshed.OneDayLetheSecondBackup!.Skills.SequenceEqual(tree.Skills),
+                "补旧行第二棵备份覆盖了第一棵试用前技能");
+        }
 
         var skills=NativeSkillCatalog.For(archive);
         var replacements=baseChanges.ToDictionary();
@@ -409,6 +425,54 @@ internal static class NativeBoosterSelfTest
         File.Move(next,pvf,true);
         int remaining=store.ActiveContracts(account.Id,clock.GetUtcNow().ToUnixTimeSeconds()).Single(c=>c.Type==33).Seconds;
         clock.Advance(remaining*1000L);
+        using(var fairResources=new NativePvfResources(pvf,1))
+        {
+            var pending=store.LoadCharacter(account.Id,role.Id,template,fairResources.Archive).State;
+            Check(pending.OneDayLetheBackup!=null && pending.OneDayLetheSecondBackup!=null,"普通树在到期选角前持有两份备份");
+            using(var session=new NativeFairSkillSession(true){Role=role.Id})
+            {
+                var view=store.LoadCharacter(account.Id,role.Id,template,fairResources.Archive);
+                Check(view.Character.PvpRecord.Grade<=9,"公平频道低段位夹具");
+                var entered=store.EnterTownOnSelection(account.Id,role.Id,template,fairResources.Archive,fairResources.Towns,
+                    pending.FatigueDayStartUtc!.Value,pending.MaximumFatigue,fairResources.Blacklist,clock.GetUtcNow().ToUnixTimeSeconds(),pvpSkillTree:true);
+                Check(entered.State.Skills.SequenceEqual(view.State.Skills) && entered.State.Sp==view.State.Sp &&
+                    entered.State.Sfp==view.State.Sfp,"公平选角误用普通遗忘备份覆盖决斗技能或点数");
+            }
+            var afterFair=store.LoadCharacter(account.Id,role.Id,template,fairResources.Archive).State;
+            Check(afterFair.OneDayLetheBackup?.Skills.SequenceEqual(pending.OneDayLetheBackup!.Skills)==true &&
+                afterFair.OneDayLetheSecondBackup?.Skills.SequenceEqual(pending.OneDayLetheSecondBackup!.Skills)==true,
+                "公平选角消耗了普通树待恢复的遗忘备份");
+            var ranked=store.GmSetPvpGrade(role,fairResources,10);
+            using(var session=new NativeFairSkillSession(true){Role=role.Id})
+            {
+                var fair=store.LoadCharacter(account.Id,role.Id,template,fairResources.Archive);
+                var rules=NativeFairSkillRules.For(fairResources.Archive);
+                var baseTree=rules.Tree(fair,fairResources.Archive,true);
+                var free=rules.FreeLevels(ranked.Character) ?? throw new InvalidDataException("缺少公平树赠送技能夹具");
+                var paidRanks=paid.Skills.Where(s=>s.Id is 1 or 210).ToArray();
+                int FreeCost(byte id,int cost)=>Math.Max(0,paidRanks.Single(s=>s.Id==id).Level-free.GetValueOrDefault(id))*cost;
+                var snapshot=FairSkillData.Capture(fair.State,rules.Version) with
+                {
+                    First=fair.State.GetSkillTree(0) with {Sfp=7},LetheState=1,
+                    LetheBackup=new(paidRanks,1,1)
+                };
+                using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+                {
+                    db.Open();using var cmd=db.CreateCommand();
+                    cmd.CommandText="INSERT INTO native_fair_pvp_skill(character_id,document) VALUES($id,$doc) ON CONFLICT(character_id) DO UPDATE SET document=excluded.document";
+                    cmd.Parameters.AddWithValue("$id",role.Id);cmd.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(snapshot));cmd.ExecuteNonQuery();
+                }
+                var entered=store.EnterTownOnSelection(account.Id,role.Id,template,fairResources.Archive,fairResources.Towns,
+                    pending.FatigueDayStartUtc!.Value,pending.MaximumFatigue,fairResources.Blacklist,clock.GetUtcNow().ToUnixTimeSeconds(),pvpSkillTree:true);
+                var first=entered.State.GetSkillTree(0);
+                Check(first.Sp==Math.Max(0,baseTree.Sp-FreeCost(1,20)) && first.Sfp==Math.Max(0,7-FreeCost(210,3)) &&
+                    first.Skills.SequenceEqual(paidRanks) && entered.State.OneDayLetheBackup==null,
+                    $"公平树到期改价 SP/SFP 错误：{first.Sp}/{first.Sfp}");
+                var reread=store.LoadCharacter(account.Id,role.Id,template,fairResources.Archive).State.GetSkillTree(0);
+                Check(reread.Sp==first.Sp && reread.Sfp==first.Sfp && reread.Skills.SequenceEqual(first.Skills),"公平树改价未落库");
+                Console.WriteLine($"PASS fair Lethe expiry: grade 10 restored SP/SFP {first.Sp}/{first.Sfp}; ordinary backups survive grade 0 and grade 10 selections");
+            }
+        }
         await using var reselect=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
         await reselect.Login(account.Login);await reselect.Select();
         using var updated=new NativePvfArchive(pvf);
@@ -441,6 +505,101 @@ internal static class NativeBoosterSelfTest
         Check(reselect.Seen.Skip(beforeExpiry).Any(p=>p.Class==0 && p.Id==19 && p.Body.AsSpan().StartsWith(skillPacket)),
             "在线到期只改变余额时缺少匹配的技能通知");
         Console.WriteLine($"PASS online Lethe expiry: skill slots preserved, NOTI19 and SQLite report {online.State.Sp}/{online.State.Sfp}");
+        await reselect.DisposeAsync();
+
+        // Legacy saves can retain a slot whose skill ID was removed from the active job index.
+        byte missingId=Enumerable.Range(1,255).Select(i=>(byte)i).First(id=>skills.Find(role.Job,id)==null);
+        WorldSkill[] legacySlots=[paid.Skills.Single(s=>s.Id==1) with {Slot=0},new(1,missingId,1),
+            paid.Skills.Single(s=>s.Id==210) with {Slot=2}];
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            db.Open();using var cmd=db.CreateCommand();
+            cmd.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$id",role.Id);
+            cmd.Parameters.AddWithValue("$state",System.Text.Json.JsonSerializer.Serialize(online.State with
+                {OneDayLetheState=1,OneDayLetheBackup=new(legacySlots,0,0)}));
+            Check(cmd.ExecuteNonQuery()==1,"准备旧技能索引备份");
+        }
+        await using var legacyLogin=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await legacyLogin.Login(account.Login);await legacyLogin.Select();
+        var recovered=store.LoadCharacter(account.Id,role.Id,template,archive);
+        Check(recovered.State.Sp==paid.Sp && recovered.State.Sfp==tree.Sfp && recovered.State.OneDayLetheBackup==null &&
+            legacySlots.All(s=>recovered.State.Skills.Contains(s)),"旧索引恢复应保留技能槽并计入首个缺失项之前的费用");
+        Check(legacyLogin.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(recovered,skills)),
+            "旧技能索引角色选角后收到不一致的技能点数或槽位");
+        Console.WriteLine($"PASS legacy Lethe missing skill {missingId}: login restores recorded slots and charges only preceding skills");
+        await legacyLogin.DisposeAsync();
+
+        var prerequisite=skills.Get(role.Job,1);
+        byte wrongSlot=(byte)(6+48*((prerequisite.Group+1)%4));
+        var dependent=paid.Skills.Single(s=>s.Id==210);
+        var valid=paid.Skills.Single(s=>s.Id==1);
+        var misplaced=paid.Skills.Where(s=>s.Id!=1 && s.Slot!=wrongSlot).Append(valid with {Slot=wrongSlot}).ToArray();
+        Check(misplaced.Contains(dependent),"错组夹具应保留依赖技能");
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            db.Open();using var seed=db.CreateCommand();
+            seed.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            seed.Parameters.AddWithValue("$id",role.Id);
+            seed.Parameters.AddWithValue("$state",System.Text.Json.JsonSerializer.Serialize(recovered.State with
+                {Skills=misplaced,Sp=paid.Sp,Sfp=paid.Sfp,InactiveSkillTree=paid}));
+            Check(seed.ExecuteNonQuery()==1,"设置普通选角错组与另一棵正常技能树");
+        }
+        await using var repaired=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await repaired.Login(account.Login);await repaired.Select();await repaired.Send(439,[]);await repaired.ReadUntil(1,439);
+        var refund=SkillPackets.PointReturn(new(0,[new(210,1,0,1)]));
+        Check(repaired.Seen.Count(p=>p.Class==0 && p.Id==122 && p.Body.AsSpan().StartsWith(refund))==1,"普通选角缺少对应技能和点数的退款通知");
+        var selected=store.LoadCharacter(account.Id,role.Id,template,archive);
+        Check(repaired.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(selected,skills))
+            && selected.State.Sfp==paid.Sfp+1 && selected.State.GetSkillTree(1).Skills.SequenceEqual(paid.Skills),"普通选角退款落库与通知不一致");
+        var visible=selected.State.Skills.Single(s=>s.Id==1 && s.Slot!=wrongSlot);
+        var buyFrame=repaired.Encode(29,[0,1,1,0,1]);
+        await repaired.Write(buyFrame);
+        var learned=await repaired.ReadUntil(1,29);
+        Check(learned.Body[0]==1,"修复后的基础技能应可直接学习");
+        var changed=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(changed.Skills.Contains(visible with {Level=(byte)(visible.Level+1)}) && changed.Skills.Contains(valid with {Slot=wrongSlot}),
+            "CMD29 没有作用在选角返回的正常槽位");
+        await repaired.Write(buyFrame);await repaired.Send(439,[]);await repaired.ReadUntil(1,439);
+        var repeated=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(repeated.Sp==changed.Sp && repeated.Skills.SequenceEqual(changed.Skills),"重复技能购买报文再次扣除 SP 或增加等级");
+        await repaired.Send(29,[0,1,1,0,1]);Check((await repaired.ReadUntil(1,29)).Body[0]==1,"新的技能购买序号应当成功");
+        await repaired.DisposeAsync();
+        await using var nextLogin=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await nextLogin.Login(account.Login);await nextLogin.Select();await nextLogin.Send(439,[]);await nextLogin.ReadUntil(1,439);
+        var final=store.LoadCharacter(account.Id,role.Id,template,archive);
+        Check(final.State.Skills.Contains(visible with {Level=(byte)(visible.Level+2)}) &&
+            final.State.Skills.Contains(valid with {Slot=wrongSlot}) && final.State.Sfp==selected.State.Sfp &&
+            !nextLogin.Seen.Any(p=>p.Class==0 && p.Id==122) && nextLogin.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(final,skills)),
+            "按新序号学习后重登应保留等级并且不再退款");
+        Console.WriteLine($"PASS encrypted selection and purchase after a misplaced prerequisite: NOTI122 restores 1 SFP, CMD29 changes slot {visible.Slot} and keeps slot {wrongSlot}");
+        const int runeId=2660294;
+        var runeGrant=store.PickupMonsterStackable(account.Id,role.Id,template,archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(runeId),2,0));
+        Check(runeGrant.Error==0,"向隔离角色发放两枚技能退款道具");
+        using var refundRequest=new PacketWriter();refundRequest.I32(runeId);refundRequest.Byte(0);refundRequest.Byte(1);refundRequest.Byte(1);
+        var staleRefund=nextLogin.Encode(424,refundRequest.ToArray());
+        await nextLogin.Send(29,[0,1,1,0,1]);Check((await nextLogin.ReadUntil(1,29)).Body[0]==1,"新的技能学习应先提交");
+        await nextLogin.Write(staleRefund);
+        Check((await nextLogin.ReadUntil(1,424)).Body[0]==0,"较早序号的退款不应撤销后提交的技能学习");
+        var oneRefund=nextLogin.Encode(424,refundRequest.ToArray());
+        await nextLogin.Write(oneRefund);
+        Check((await nextLogin.ReadUntil(1,424)).Body[0]==1,"使用一枚道具退回一阶技能");
+        await nextLogin.ReadUntil(0,13);
+        await nextLogin.Write(oneRefund);Check((await nextLogin.ReadUntil(1,424)).Body[0]==0,"同一退款报文不能再次消耗道具");
+        var afterRune=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        Check(afterRune.Sp==final.State.Sp && afterRune.Skills.SequenceEqual(final.State.Skills) &&
+            afterRune.Items.Single(i=>i.ItemId==runeId).Count==1,"重复或乱序请求改变了余额、技能或退款道具数量");
+        await nextLogin.Send(424,refundRequest.ToArray());Check((await nextLogin.ReadUntil(1,424)).Body[0]==1,"新请求能消耗最后一枚退款道具");
+        await nextLogin.DisposeAsync();
+        await using var tokenRelog=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await tokenRelog.Login(account.Login);await tokenRelog.Select();
+        var savedRefund=store.LoadCharacter(account.Id,role.Id,template,archive);
+        Check(savedRefund.State.Items.All(i=>i.ItemId!=runeId) && savedRefund.State.Sp==changed.Sp &&
+            savedRefund.State.Skills.SequenceEqual(changed.Skills) && savedRefund.State.Sfp==changed.Sfp &&
+            tokenRelog.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(savedRefund,skills)),
+            "消耗最后一枚道具后重登应保留退款结果");
+        Console.WriteLine("PASS encrypted CMD29/CMD424: stale and repeated requests rejected, both distinct refunds and SP persisted on relog");
     }
 
     private static async Task VerifyContractBoosters(NativePvfArchive archive, ServerHost host, LocalStore store,

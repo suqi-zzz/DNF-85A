@@ -26,13 +26,21 @@ internal sealed class NativeFairSkillSession : IDisposable
 
 internal sealed record FairSkillData(WorldSkillTree First,WorldSkillTree Second,Dictionary<ushort,byte[]> Commands,byte Version)
 {
+    public byte LetheState {get;init;}=byte.MaxValue;
+    public byte SecondLetheState {get;init;}=byte.MaxValue;
+    public WorldSkillTree? LetheBackup {get;init;}
+    public WorldSkillTree? SecondLetheBackup {get;init;}
     internal static FairSkillData Capture(WorldState state,byte version)=>
-        new(state.GetSkillTree(0),state.GetSkillTree(1),state.SkillCommands,version);
+        new(state.GetSkillTree(0),state.GetSkillTree(1),state.SkillCommands,version)
+        {LetheState=state.OneDayLetheState,SecondLetheState=state.OneDayLetheSecondState,
+            LetheBackup=state.OneDayLetheBackup,SecondLetheBackup=state.OneDayLetheSecondBackup};
     internal WorldState Apply(WorldState state)
     {
         var active=state.SkillTreeIndex==1 ? Second : First;
         return state with {Skills=active.Skills,Sp=active.Sp,Sfp=active.Sfp,
-            InactiveSkillTree=state.SkillTreeIndex==1 ? First : Second,SkillCommands=Commands};
+            InactiveSkillTree=state.SkillTreeIndex==1 ? First : Second,SkillCommands=Commands,
+            OneDayLetheState=LetheState,OneDayLetheSecondState=SecondLetheState,
+            OneDayLetheBackup=LetheBackup,OneDayLetheSecondBackup=SecondLetheBackup};
     }
 }
 

@@ -438,7 +438,8 @@ internal sealed class ServerHost : IAsyncDisposable
         bool altarOpen = false;
         long? lastAltarShopSequence=null;
         long? lastGuildCargoChange = null;
-        long? lastGuildSkillPurchase = null;
+        long? lastSkillChange = null;
+        long? lastSkillMove = null;
         int? displayedGuildCapacity = null;
         NativeAltarRun? altarRun = null;
         DungeonMerchant? CurrentMerchant() => partyVisit is Guid visit ? selectedAuthority.PartyMerchant(visit) : tutorialRun?.Merchant;
@@ -3051,7 +3052,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_ONEDAY_LETHE:
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen ||
-                        selectedAuthority.InPvpRoom || selectedAuthority.InWarRoom || selectedAuthority.InTrade || channel.IsPvp)
+                        selectedAuthority.InPvpRoom || selectedAuthority.InWarRoom || selectedAuthority.InTrade ||
+                        channel.IsPvp && !channel.IsPvpSkillTreeChannel)
                     { await Reply(command,[0,1]); break; }
                     if (!TryReadTutorialRequest(command,body,bytes =>
                     {
@@ -4820,11 +4822,12 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_CHANGE_SKILLSLOT:
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadMove, out var skillMove)) break;
-                    if (activeCharacter == null) { await Reply(command, [0, 19]); break; }
+                    if (activeCharacter == null || requestSequence <= lastSkillMove) { await Reply(command, [0, 19]); break; }
                     try
                     {
                         var moved = _store.MoveSkillSlots(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, skillMove);
+                        if(moved.Error==0) lastSkillMove=requestSequence;
                         activeCharacter = moved.Loaded;
                         await Reply(command, SkillPackets.MoveResult(skillMove, activeCharacter.State.SkillTreeIndex, moved.Error));
                         Log($"SKILL_MOVE account={account.Id} character={activeCharacter.Character.Id} source={skillMove.Source} destination={skillMove.Destination} error={moved.Error}");
@@ -4841,17 +4844,17 @@ internal sealed class ServerHost : IAsyncDisposable
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadBuy, out var skillPurchase)) break;
                     if (activeCharacter == null || channel.IsPvp) { await Reply(command, [0, 19, skillPurchase.Entries[0].Id]); break; }
                     bool buyingGuildSkill = skillPurchase.Entries.Any(e => e.Id is >= 200 and <= 208 && e.Kind == 0);
-                    if (buyingGuildSkill && requestSequence <= lastGuildSkillPurchase)
+                    if (requestSequence <= lastSkillChange)
                     { await Reply(command,[0,19,skillPurchase.Entries[0].Id]); break; }
                     try
                     {
                         var purchased = _store.BuySkills(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, skillPurchase);
+                        if(purchased.Error==0) lastSkillChange=requestSequence;
                         activeCharacter = purchased.Loaded;
                         await Reply(command, SkillPackets.BuyResult(purchased));
                         if (purchased.Error == 0 && buyingGuildSkill)
                         {
-                            lastGuildSkillPurchase = requestSequence;
                             selectedAuthority.PublishGuildInfo(activeCharacter.State.GuildId);
                         }
                         Log($"SKILL_BUY account={account.Id} character={activeCharacter.Character.Id} count={skillPurchase.Entries.Length} error={purchased.Error} failed={purchased.FailedSkill} sp={activeCharacter.State.Sp} sfp={activeCharacter.State.Sfp}");
@@ -4871,10 +4874,13 @@ internal sealed class ServerHost : IAsyncDisposable
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadTokenRefund, out var tokenRefund)) break;
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
                     { await Reply(command, [0, 7]); break; }
+                    if (requestSequence <= lastSkillChange)
+                    { await Reply(command, [0, 19]); break; }
                     try
                     {
                         var refunded = _store.RefundSkillWithItem(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, tokenRefund);
+                        if (refunded.Error == 0) lastSkillChange = requestSequence;
                         activeCharacter = refunded.Loaded;
                         await Reply(command, SkillPackets.TokenRefundResult(tokenRefund, refunded));
                         // The ACK consumes by item ID locally. Publish the whole

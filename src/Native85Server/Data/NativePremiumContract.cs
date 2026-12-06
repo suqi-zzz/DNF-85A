@@ -38,18 +38,9 @@ internal sealed partial class LocalStore
 
     private WorldState ResolveLethe(SqliteConnection db, SqliteTransaction tx, LocalCharacter role, WorldState state, NativePvfArchive archive)
     {
+        if(state.DungeonSkillData!=null && role.PvpRecord.Grade<=9) return state;
         bool active = ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33);
-        if (active)
-        {
-            if (state.OneDayLetheBackup != null && state.OneDayLetheSecondBackup != null) return state;
-            return state with
-            {
-                OneDayLetheBackup = state.GetSkillTree(0),
-                OneDayLetheSecondBackup = state.GetSkillTree(1),
-                OneDayLetheState = 1,
-                OneDayLetheSecondState = 1
-            };
-        }
+        if (active) return BeginLethe(state);
         bool recoverFirst = state.OneDayLetheState is 1 or 2;
         bool recoverSecond = state.OneDayLetheSecondState is 1 or 2;
         if (!recoverFirst && !recoverSecond && state.OneDayLetheBackup == null && state.OneDayLetheSecondBackup == null)
@@ -67,21 +58,13 @@ internal sealed partial class LocalStore
         };
     }
 
-    private WorldState BeginLethe(SqliteConnection db, SqliteTransaction tx, LocalCharacter role, WorldState state)
+    private static WorldState BeginLethe(WorldState state)
     {
-        if (!ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
-            throw new InvalidDataException("遗忘契约已到期。");
-        if (state.OneDayLetheBackup == null || state.OneDayLetheSecondBackup == null)
-            return state with
-            {
-                OneDayLetheBackup = state.GetSkillTree(0), OneDayLetheSecondBackup = state.GetSkillTree(1),
-                OneDayLetheState = 1, OneDayLetheSecondState = 1
-            };
-        return state with
-        {
-            OneDayLetheState = state.OneDayLetheState is 1 or 2 ? state.OneDayLetheState : (byte)1,
-            OneDayLetheSecondState = state.OneDayLetheSecondState is 1 or 2 ? state.OneDayLetheSecondState : (byte)1
-        };
+        if (state.OneDayLetheState is byte.MaxValue or 2)
+            state=state with {OneDayLetheBackup=state.GetSkillTree(0),OneDayLetheState=1};
+        if (state.OneDayLetheSecondState is byte.MaxValue or 2)
+            state=state with {OneDayLetheSecondBackup=state.GetSkillTree(1),OneDayLetheSecondState=1};
+        return state;
     }
 
     internal (LoadedCharacter? Owner, byte Error, byte Tree) ResetLetheSkills(LocalCharacter role,
@@ -90,23 +73,20 @@ internal sealed partial class LocalStore
         using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
         var template = resources.Templates[role.Job];
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,template,resources.Archive);
-        var state = BeginLethe(db,tx,owner.Character,owner.State);
         if (!ActiveContracts(db,tx,role.AccountId,_clock.GetUtcNow().ToUnixTimeSeconds()).Any(row=>row.Type==33))
             return (null,1,0);
+        var state=owner.State;
+        bool fair=state.DungeonSkillData!=null;
         byte tree = state.SkillTreeIndex == 1 ? (byte)1 : (byte)0;
         byte flag = tree == 1 ? state.OneDayLetheSecondState : state.OneDayLetheState;
         if (flag != 1) return (null,1,tree);
-        var grants = NativeCharacterSkillGrants.For(resources.Archive);
-        var reset = grants.InitialDungeonTree(owner with {State=state},template);
+        var reset = fair ? NativeFairSkillRules.For(resources.Archive).Tree(owner,resources.Archive,true)
+            : NativeCharacterSkillGrants.For(resources.Archive).InitialDungeonTree(owner with {State=state},template);
         var current = state with
         {
             Skills = reset.Skills, Sp = reset.Sp,
-            Sfp = owner.Character.Level > 49 ? reset.Sfp : state.Sfp,
-            OneDayLetheBackup = state.OneDayLetheBackup ?? state.GetSkillTree(0),
-            OneDayLetheSecondBackup = state.OneDayLetheSecondBackup ?? state.GetSkillTree(1)
+            Sfp = !fair && owner.Character.Level > 49 ? reset.Sfp : state.Sfp
         };
-        if (tree == 0) current = current with {OneDayLetheState=1};
-        else current = current with {OneDayLetheSecondState=1};
         ValidateWorldState(owner.Character,current);
         SaveWorldDocument(db,tx,role.Id,current); tx.Commit();
         return (owner with {State=current},0,tree);

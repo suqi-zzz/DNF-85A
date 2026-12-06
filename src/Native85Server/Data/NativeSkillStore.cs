@@ -123,6 +123,12 @@ internal sealed partial class LocalStore
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
+            if (request.Entries.Length>1 && loaded.State.Skills.GroupBy(skill=>skill.Id).Any(group=>group.Count()>1))
+            {
+                // Only duplicate IDs can resolve to different slots in the temporary and live trees.
+                var preview=PlanSkillActions(loaded,archive,request,preview:true);
+                if(preview.Error!=0) return preview;
+            }
             var planned = PlanSkillActions(loaded, archive, request,
                 (entry, rules) => BuyGuildSkill(db, transaction, loaded.Character, entry, rules));
             if (planned.Error != 0) return planned;
@@ -132,7 +138,7 @@ internal sealed partial class LocalStore
     }
 
     private static NativeSkillBuyResult PlanSkillActions(LoadedCharacter loaded, NativePvfArchive archive, SkillBuyRequest request,
-        Func<SkillBuyEntry, NativeSkillLearning, (byte Error, byte Level)>? guildPurchase = null)
+        Func<SkillBuyEntry, NativeSkillLearning, (byte Error, byte Level)>? guildPurchase = null,bool preview=false)
     {
         NativeSkillBuyResult Reject(byte error, byte id, byte refundReason = 0) =>
             new(loaded, error, id, []) { RefundReason = refundReason };
@@ -142,17 +148,14 @@ internal sealed partial class LocalStore
         var catalog = NativeSkillCatalog.For(archive);
         var slots = loaded.State.Skills.ToDictionary(skill => (int)skill.Slot);
         var ownedSkills = slots.Values.Where(skill => NativeSkillCatalog.SlotGroup(skill.Slot) != 4);
-        var duplicate = ownedSkills.GroupBy(skill => skill.Id).FirstOrDefault(group => group.Count() > 1);
-        if (duplicate != null) return Reject(21, duplicate.Key);
         var changes = new List<WorldSkill>(); int sp = loaded.State.Sp, sfp = loaded.State.Sfp;
         IReadOnlyDictionary<byte, int>? mandatory = null;
-        // PVF updates can reclassify an already learned skill after its slot was saved.
-        WorldSkill? Find(byte id) => ownedSkills.FirstOrDefault(skill => skill.Id == id);
         foreach (var entry in request.Entries)
         {
             if (entry.Kind > 1) return Reject(19, entry.Id, 7);
             if (entry.Id is >= 200 and <= 208)
             {
+                if(preview && entry.Kind==0) continue; // The original batch delegates guild purchases only in the commit pass.
                 if (entry.Kind != 0 || guildPurchase == null) return Reject(19, entry.Id, 7);
                 var guildSkill = catalog.Find(loaded.Character.Job, entry.Id);
                 if (guildSkill == null) return Reject(21, entry.Id);
@@ -165,7 +168,13 @@ internal sealed partial class LocalStore
             if (skill == null) return Reject(21, entry.Id, entry.Kind == 1 ? (byte)19 : (byte)0);
             var rules = skill.Learning;
             int first = loaded.Character.FirstGrowType, second = loaded.Character.SecondGrowType;
-            var ownedSkill = Find(entry.Id);
+            var ownedSkill = skill.FindOwnedSlot(slots,checkExtensionBeforeGroup:!preview);
+            if(ownedSkill==null || NativeSkillCatalog.SlotGroup(ownedSkill.Slot)==4)
+            {
+                // Keep a single historical rank addressable after a PVF group change.
+                var historical=ownedSkills.Where(s=>s.Id==entry.Id).Take(2).ToArray();
+                ownedSkill=historical.Length==1 ? historical[0] : null;
+            }
             // Older stores could put normal group-two skills in reserved slots.
             // Keep such a record intact until it can be repaired explicitly.
             if (ownedSkill == null && slots.Values.Any(saved => saved.Id == entry.Id))

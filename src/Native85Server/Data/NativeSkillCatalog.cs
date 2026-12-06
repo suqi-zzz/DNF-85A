@@ -10,21 +10,27 @@ internal sealed record NativeSkillDefinition(byte Id, string Resource, bool Acti
     internal int[] GuildExperienceRates { get; init; } = [];
 
     internal bool IsMastered(IReadOnlyDictionary<int, WorldSkill> slots, int level, bool checkExtensionBeforeGroup)
-    {
-        WorldSkill? FindIn(int start, int count)
-        {
-            for (int slot = start; slot < start + count; slot++)
-                if (slots.TryGetValue(slot, out var saved) && saved.Id == Id) return saved;
-            return null;
-        }
+        => FindOwnedSlot(slots,checkExtensionBeforeGroup) is { } owned && owned.Level>=level;
 
+    private WorldSkill? FindIn(IReadOnlyDictionary<int, WorldSkill> slots,int start,int count)
+    {
+        for (int slot = start; slot < start + count; slot++)
+            if (slots.TryGetValue(slot, out var saved) && saved.Id == Id) return saved;
+        return null;
+    }
+
+    internal WorldSkill? FindInGroup(IReadOnlyDictionary<int, WorldSkill> slots) =>
+        Group is >=0 and <=3 ? FindIn(slots,6+48*Group,48) : null;
+
+    internal WorldSkill? FindOwnedSlot(IReadOnlyDictionary<int, WorldSkill> slots, bool checkExtensionBeforeGroup)
+    {
         // get_skillslot_no searches a pending purchase buffer and a saved tree
         // in different orders. Both include group 2's reserved tail (138–149).
-        WorldSkill? found = FindIn(0, 6);
-        if (checkExtensionBeforeGroup) found ??= FindIn(198, 6);
-        if (Group is >= 0 and <= 3) found ??= FindIn(6 + 48 * Group, 48);
-        if (!checkExtensionBeforeGroup) found ??= FindIn(198, 6);
-        return found != null && found.Level >= level;
+        WorldSkill? found = FindIn(slots,0,6);
+        if (checkExtensionBeforeGroup) found ??= FindIn(slots,198,6);
+        found ??= FindInGroup(slots);
+        if (!checkExtensionBeforeGroup) found ??= FindIn(slots,198,6);
+        return found;
     }
 
     internal int FindFreeSlot(byte job, IReadOnlySet<int> occupied)
