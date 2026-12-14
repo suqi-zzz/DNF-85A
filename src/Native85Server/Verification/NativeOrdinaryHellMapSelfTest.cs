@@ -8,6 +8,44 @@ namespace Native85Server.Verification;
 
 internal static class NativeOrdinaryHellMapSelfTest
 {
+    private static void VerifyObjectRoomKills(NativePvfResources resources)
+    {
+        foreach(var (id,x,y) in new[]{(3,0,3),(6,4,1)})
+        {
+            var dungeon=resources.Dungeons.Get(id);
+            var maze=dungeon.Mazes.First(m=>m.Bosses.Contains((x,y)));
+            var scene=NativeDungeonSceneLoader.Load(resources.Archive,0,dungeon,maze,maze.Starts[0],(x,y),resources.Maps)
+                with {OrdinaryDungeon=true};
+            foreach(int map in scene.BossMaps[(x,y)])
+            {
+                var actors=scene.Monsters[map];
+                var roster=scene.Monsters.ToDictionary(p=>p.Key,p=>p.Value);
+                // Pin one object spawn so the check does not depend on the map-load lottery.
+                if(!actors.Any(a=>a.SpecialObjectIndex.HasValue))
+                    roster[map]=[..actors,new TutorialMonster(id==3 ? 3 : 5002,4,1,100,0,0,0){SpecialObjectIndex=0}];
+                var room=scene with { StartX=x,StartY=y,Monsters=roster };
+                TutorialRun Start()
+                {
+                    var run=new TutorialRun(room,1000,monsterDrops:NativeTutorialMonsterDropGenerator.For(resources.Archive),startMapForTest:map);
+                    run.FinishLoading();
+                    return run;
+                }
+                foreach(var mode in new[]{NativeGmOperation.KillRoom,NativeGmOperation.KillEnemies,NativeGmOperation.KillAllActors})
+                {
+                    var run=Start();
+                    var killed=run.GmKillCurrentRoom(mode);
+                    if(killed.Any(k=>k.Monster.SpecialObjectIndex.HasValue) || !run.TryComplete() || run.TryComplete())
+                        throw new InvalidDataException($"GM cleanup of object spawns in dungeon {id} map {map}");
+                }
+                var normal=Start();
+                foreach(var (uid,mob) in normal.Current.Monsters.Where(p=>p.Value.Team==100 && !p.Value.IsSpecialMapActor).ToArray())
+                    if(!normal.TryKill(new(uid,(ushort)mob.Id,0,0,1,0,0,0),out _)) throw new InvalidDataException($"kill {uid}");
+                if(normal.HasBossCleanupTargets || !normal.TryComplete())
+                    throw new InvalidDataException($"boss cleanup of object spawns in dungeon {id} map {map}");
+            }
+            Console.WriteLine($"PASS dungeon {id} boss ({x},{y}) GM and normal clearance, maps {string.Join(',',scene.BossMaps[(x,y)])}");
+        }
+    }
     private static void VerifySealExit(TutorialScene scene)
     {
         var seal = scene.SealCell!.Value;
@@ -218,14 +256,16 @@ internal static class NativeOrdinaryHellMapSelfTest
     internal static async Task Run(NativePvfArchive archive, string directory, bool blood=false, bool fight=false,bool hell=false,bool ranking=false)
     {
         using var resources = new NativePvfResources(archive.Path, 1);
+        if(!blood && !ranking && !hell) VerifyObjectRoomKills(resources);
         string database = Path.Combine(directory, "native85.db");
         var store = new LocalStore(database);
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         using var log = File.CreateText(Path.Combine(directory, "normal-mode.log"));
         log.AutoFlush = true;
-        await using var host = new ServerHost(archive, directory, log);
+        var battleClock = fight ? new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) : null;
+        await using var host = new ServerHost(archive, directory, log,battleClock);
         var cases = ranking ? new[]{(3539,(byte)0,"DragonRank")} : hell ? new[]{(36,(byte)0,"SealHunter")} : blood ? new[] { (11006,(byte)4,"BloodTemple"),(11007,(byte)8,"Ultimate") }
-            : new[] { (36, (byte)0, "Underfoot"), (44, (byte)11, "IcePalace"), (3536,(byte)0,"DragonTraining"),
+            : new[] { (104, (byte)0, "Grandine"), (36, (byte)0, "Underfoot"), (44, (byte)11, "IcePalace"), (3536,(byte)0,"DragonTraining"),
                 (3537,(byte)0,"DragonCave"), (3538,(byte)0,"DragonNest"), (3540,(byte)0,"DragonQuest") };
         foreach (var (id, job, name) in cases)
         {
@@ -279,6 +319,35 @@ internal static class NativeOrdinaryHellMapSelfTest
                     throw new InvalidDataException("深渊测试入场券未入包。");
             }
             var channel = resources.Channels.First(c => c.ChannelId == 11);
+            if(id==104)
+            {
+                var owner=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
+                foreach(int quest in new[]{4589,4590,4591,4592})
+                {
+                    var bound=owner with {State=owner.State with {ActiveQuests=[new(0,quest,0)]}};
+                    var taskScene=NativeSoloDungeon.Load(resources,bound,dungeon,0);
+                    var taskRun=new TutorialRun(taskScene,1000,monsterDrops:NativeTutorialMonsterDropGenerator.For(resources.Archive));
+                    var info=WorldPackets.StartTutorialDungeon(taskScene,taskRun.Current).Single(p=>p.Id==28).Body;
+                    if(!taskScene.QuestMaze || info[9]!=2 || info[10]==info[12] && info[11]==info[13])
+                        throw new InvalidDataException($"Grandine quest {quest} did not choose two distinct object rooms");
+                    foreach(var obj in taskScene.Ridables)
+                    {
+                        int mapId=taskScene.Maps[(obj.MapX,obj.MapY)].First();
+                        var visit=new TutorialRun(taskScene with { StartX=obj.MapX,StartY=obj.MapY },1000,
+                            monsterDrops:NativeTutorialMonsterDropGenerator.For(resources.Archive),startMapForTest:mapId);
+                        var objectRoom=visit.Current;
+                        byte[] payload=WorldPackets.TutorialMap(visit.Scene,objectRoom);
+                        if(payload[^18]!=1 || BitConverter.ToInt32(payload,payload.Length-9)!=obj.Id ||
+                            BitConverter.ToInt32(payload,payload.Length-5)!=100 || objectRoom.ChangeRidable(obj.Id,2))
+                            throw new InvalidDataException($"Grandine {quest} object spawn {obj.Id}");
+                        visit.FinishLoading();
+                        if(!objectRoom.ChangeRidable(obj.Id,2) || !objectRoom.ChangeRidable(obj.Id,3) || objectRoom.ChangeRidable(obj.Id,2) ||
+                            WorldPackets.RevisitDungeonRoom(visit.Scene,objectRoom,null).Body[^2]!=0)
+                            throw new InvalidDataException($"Grandine {quest} object state {obj.Id}");
+                    }
+                }
+                Console.WriteLine("PASS Grandine quests 4589-4592, distinct rooms, object fields, interaction and revisits");
+            }
             await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token);
             await client.Login(account.Login);
             await client.Select();
@@ -408,6 +477,12 @@ internal static class NativeOrdinaryHellMapSelfTest
                 continue;
             }
             await client.Send(16, pick.ToArray());
+            if (id==104)
+            {
+                await client.Send(439,[]); await client.ReadUntil(1,439);
+                if (!client.Seen.Any(p=>p.Class==0 && p.Id==28 && p.Body[3]==0))
+                    throw new InvalidDataException("Grandine ordinary maze admission failed");
+            }
             if(hell)
             {
                 var entry=(await client.ReadUntil(0,28)).Body;
@@ -452,6 +527,16 @@ internal static class NativeOrdinaryHellMapSelfTest
                 await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
                 await client.Send(37,new byte[8]); await client.Send(439,[]); await client.ReadUntil(1,439);
                 int fee = id==11006 ? NativeBloodAdmission.For(archive).Fee(dungeon.MinimumRequiredLevel,0) : 0;
+                if (id==11006)
+                {
+                    var chat = new PacketReader(client.Seen.Last(p=>p.Class==0 && p.Id==12).Body);
+                    _=chat.Byte(); _=chat.U16(); _=chat.Byte();
+                    var format = NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_110"u8,true);
+                    string expected = System.Text.Encoding.GetEncoding(950).GetString(format.Span)
+                        .Replace("%d",fee.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    if (!chat.Dstr(1024).AsSpan().SequenceEqual(System.Text.Encoding.UTF8.GetBytes(expected)))
+                        throw new InvalidDataException("无尽祭坛扣费聊天须用客户端 UTF-8 显示绑定 PVF 的文本与实际金额");
+                }
                 var loaded=Reload();
                 if (loaded.UsedDungeonEntries.GetValueOrDefault(id)!=1 || loaded.Money!=startingMoney-fee ||
                     id==11006 && loaded.BloodWeek?.Entries!=1 || loaded.Fatigue!=state.Fatigue)
@@ -463,6 +548,7 @@ internal static class NativeOrdinaryHellMapSelfTest
                     var countdown=new PacketReader((await client.ReadUntil(0,215)).Body);
                     if(countdown.Byte()!=1 || countdown.I32()!=waves.Phases[0].Delay)
                         throw new InvalidDataException("首轮倒计时与地图不符。");
+                    battleClock!.Advance(waves.Phases[0].Delay);
                     var spawn=new PacketReader((await client.ReadUntil(0,210)).Body);
                     int count=spawn.U16();
                     var ids=new List<ushort>();
@@ -476,6 +562,15 @@ internal static class NativeOrdinaryHellMapSelfTest
                             throw new InvalidDataException("实际刷怪与本图配置不符。");
                     }
                     if (ids.Count==0 || ids.Distinct().Count()!=ids.Count) throw new InvalidDataException("祭坛怪物标识无效。");
+                    if(!waves.Ultimate)
+                    {
+                        int begin=client.Seen.Count;
+                        var single=client.Encode(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(ids[0],suppressDrops:true));
+                        await client.Write(single); await client.Write(single);
+                        await client.Send(439,[]); await client.ReadUntil(1,439);
+                        if(client.Seen.Skip(begin).Count(p=>p.Class==0 && p.Id==38 && BitConverter.ToUInt16(p.Body)==ids[0])!=1)
+                            throw new InvalidDataException("missing or repeated blood dungeon individual kill notice");
+                    }
                     using var kills=new PacketWriter(); kills.Byte((byte)ids.Count); foreach(var uid in ids) kills.U16(uid);
                     await client.Send(255,kills.ToArray());
                     if (waves.Ultimate)
@@ -486,19 +581,59 @@ internal static class NativeOrdinaryHellMapSelfTest
                         if(!(await client.ReadUntil(1,314)).Body.AsSpan().StartsWith(new byte[]{1,2}))
                             throw new InvalidDataException("选择极限祭坛困难档失败。");
                         await client.ReadUntil(0,215);
+                        battleClock.Advance(waves.Phases.First(p=>p.Round==1 && p.Difficulty==2).Delay);
                         var next=new PacketReader((await client.ReadUntil(0,210)).Body);
                         if(next.U16()==0) throw new InvalidDataException("困难档未刷怪。");
                         next.Byte();next.U16();int monster=next.I32();
                         if(!waves.Phases.Any(p=>p.Round==1 && p.Difficulty==2 && p.Monster.Id==monster))
                             throw new InvalidDataException("刷怪未用所选难度。");
+                        async Task Flush()
+                        {
+                            await client.Send(439,[]); await client.ReadUntil(1,439);
+                        }
+                        int cursor=client.Seen.FindLastIndex(p=>p.Class==0 && p.Id==215);
+                        for (int step=0;step<100 && Reload().PendingBlood==null;step++)
+                        {
+                            await Flush();
+                            var fresh=client.Seen.Skip(cursor).ToArray();
+                            cursor=client.Seen.Count;
+                            foreach (var packet in fresh.Where(p=>p.Class==0 && p.Id is 210 or 294))
+                            {
+                                if(packet.Id==294)
+                                {
+                                    if(packet.Body[0]==0) await client.Send(314,[2]);
+                                    continue;
+                                }
+                                var batch=new PacketReader(packet.Body);
+                                int amount=batch.U16();
+                                using var defeated=new PacketWriter(); defeated.Byte(checked((byte)amount));
+                                for (int i=0;i<amount;i++)
+                                { batch.Byte(); defeated.U16(batch.U16()); batch.Bytes(14); }
+                                await client.Send(255,defeated.ToArray());
+                            }
+                            await Flush();
+                            battleClock.Advance(1000);
+                        }
+                        var pending=Reload().PendingBlood ?? throw new InvalidDataException("极限祭坛七轮后无奖励凭据");
+                        foreach(int delay in new[]{5000,8000,8000}) { battleClock.Advance(delay); await Flush(); }
+                        var paidState=Reload();
+                        if(paidState.LastBloodPayout!=pending.Run || paidState.BloodRecords[id].Round!=7 ||
+                            !client.Seen.Any(p=>p.Class==0 && p.Id==260))
+                            throw new InvalidDataException("极限祭坛七轮结算缺少入账或再战通知");
+                        await client.Send(72,[1,2]); await Flush();
+                        battleClock.Advance(1000); await Flush();
+                        if(!client.Seen.Any(p=>p.Class==1 && p.Id==72 && p.Body[0]==1) ||
+                            !client.Seen.Skip(cursor).Any(p=>p.Class==0 && p.Id==24))
+                            throw new InvalidDataException("极限祭坛通关回城失败");
+                        Console.WriteLine("PASS Ultimate altar seven rounds, committed rewards, eligibility and CMD72 town return");
                     }
                     Console.WriteLine($"PASS altar battle: dungeon {id}, native room {mapId}, first spawn {count}, deaths and round choice");
                 }
                 Console.WriteLine($"PASS altar {id}: selection, actual start map, first load, single debit {fee}, duplicate load");
                 continue;
             }
-            var header = await client.ReadUntil(0, 28);
-            var room = await client.ReadUntil(0, 29);
+            var header = id==104 ? client.Seen.Last(p=>p.Class==0 && p.Id==28) : await client.ReadUntil(0, 28);
+            var room = id==104 ? client.Seen.Last(p=>p.Class==0 && p.Id==29) : await client.ReadUntil(0, 29);
             int map = BitConverter.ToUInt16(room.Body, 14);
             if (BitConverter.ToUInt16(header.Body) != id || !resources.Maps.BelongsToDungeon(map, id)
                 || dungeon.Mazes.Any(maze => maze.SealMap == map))

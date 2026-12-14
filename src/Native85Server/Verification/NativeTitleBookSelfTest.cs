@@ -16,6 +16,9 @@ internal static class NativeTitleBookSelfTest
             throw new InvalidDataException("disguise fixture");
         var role=store.Characters(account.Id).Single();
         var loaded=store.LoadCharacter(account.Id,role.Id,template,archive);
+        var cos=NativeItemCatalog.For(archive).Get(7457);
+        var ticket=store.PickupMonsterStackable(account.Id,role.Id,template,archive,NativeItemFactory.Standalone.CreateDefault(cos,2,0));
+        if(ticket.Error!=0) throw new InvalidDataException("GCA costume fixture");
         var channel=ChannelCatalog.Enabled(archive).First(c=>c.ChannelId==11);
         int offset=WorldPackets.Minimum(loaded,1,channel,account).Length-30;
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(35));
@@ -36,6 +39,22 @@ internal static class NativeTitleBookSelfTest
         await using var watcher=await Connect(guest);
         await using var actor=await Connect(account);
         await Read(watcher,0,0);
+        using var use=new PacketWriter();
+        use.U16((ushort)ticket.DestinationSlot);use.Byte(0);use.I32(1);use.I32(cos.Id);use.I32(0);
+        var action=actor.Encode(44,use.ToArray());
+        await actor.Write(action);
+        if((await actor.ReadUntil(1,44)).Body[0]!=1) throw new InvalidDataException("GCA costume use");
+        using var costume=new PacketWriter();costume.Byte(2);costume.U16(1);costume.I32(cos.Id);
+        await actor.Send(211,costume.ToArray());await Read(actor,2,1);await Read(watcher,2,1);
+        using var position=new PacketWriter();position.U16(220);position.U16(256);position.Byte(5);position.U16(100);
+        await actor.Send(35,position.ToArray());await actor.Send(439,[]);await actor.ReadUntil(1,439);
+        var moved=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        if(moved.X!=220 || moved.Y!=256 || moved.Direction!=5) throw new InvalidDataException("GCA costume movement");
+        await actor.Write(action);
+        if((await actor.ReadUntil(1,44)).Body[0]!=0 ||
+            store.LoadCharacter(account.Id,role.Id,template,archive).State.Items.Single(i=>i.ItemId==cos.Id).Count!=1)
+            throw new InvalidDataException("GCA costume replay consumed the next item");
+        await actor.Send(212,[]);await Read(actor,0,0);await Read(watcher,0,0);
         using var w=new PacketWriter(); w.Byte(1); w.U16(311);
         await actor.Send(211,w.ToArray()); await Read(actor,1,311); await Read(watcher,1,311);
         await actor.Send(211,w.ToArray());
@@ -95,6 +114,10 @@ internal static class NativeTitleBookSelfTest
                 throw new InvalidDataException("clone title appearance");
         }
         await using var again = await Connect(owner);
+        var expanded = again.Seen.Single(p=>p.Class==0 && p.Id==339).Body;
+        if (expanded[3]!=0 || new[]{4,10,16}.Any(offset=>BitConverter.ToInt32(expanded,offset)!=titleId))
+            throw new InvalidDataException("reserve equipment lists reset the restored clone title");
+        await Select(again,titleId,false);
         var saved = store.LoadCharacter(owner.Id,role.Id,template,archive).State;
         if (saved.VisibleCloneTitle(archive)!=titleId || (saved with { BookTitles=[] }).VisibleCloneTitle(archive)!=0)
             throw new InvalidDataException("clone title ownership");

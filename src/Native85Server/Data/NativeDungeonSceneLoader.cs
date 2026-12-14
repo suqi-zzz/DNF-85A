@@ -186,6 +186,9 @@ internal static class NativeDungeonSceneLoader
                         var objectItemActions = new List<(int Assignment, int AssignedCount, int RandomCount)>();
                         for (int action = 0; action < actionCount; action++)
                         {
+                            // procSpecialPassiveObject leaves an action at -1 when the final row ends at the section marker.
+                            if (action == actionCount - 1 && at < map.Count && map[at] is { Type:5, Text:"[/special passive object]" })
+                                break;
                             if (at >= map.Count || map[at].Type is not (6 or 7) || map[at].Text == null)
                                 throw new InvalidDataException($"PVF tutorial map {mapId} special passive-object action is missing its type.");
                             string actionType = map[at++].Text!;
@@ -272,15 +275,16 @@ internal static class NativeDungeonSceneLoader
                 }
                 if (map[i].Text == "[monster specific AI]")
                 {
-                    int at = i + 1, count = 0;
+                    // The native reader consumes surplus normal rows without creating monsters (Grandine 42005).
+                    int at = i + 1;
                     while (at < map.Count && map[at].Type == 7)
                     {
                         if (map[at].Text != "[normal]")
                             throw new InvalidDataException($"Tutorial map {mapId} uses an unsupported specific AI.");
-                        count++; at++;
+                        at++;
                     }
-                    if (count != entries.Count || at >= map.Count || map[at].Text != "[/monster specific AI]")
-                        throw new InvalidDataException($"PVF tutorial map {mapId} AI table differs from its monster table.");
+                    if (at >= map.Count || map[at].Text != "[/monster specific AI]")
+                        throw new InvalidDataException($"PVF map {mapId} has an unterminated monster AI table.");
                 }
             }
             if(members>1)
@@ -293,8 +297,10 @@ internal static class NativeDungeonSceneLoader
             if (entries.Count + actors.Count > byte.MaxValue)
                 throw new InvalidDataException($"PVF map/{mapResource} exceeds the START_MAP monster count limit of {byte.MaxValue}.");
             mapChampions[mapId] = new(baseChampions, fixedChampions);
+            // Ordinary scenery is placed directly by the MAP. Only a scripted clear condition needs its missing prototype.
             foreach (int id in passiveIds)
-                RequireResource(passiveObjectResources, passiveObjects, "passiveobject", id);
+                if (passiveObjects.ContainsKey(id) || maze.ClearConditions.Any(c => c.Target == id))
+                    RequireResource(passiveObjectResources, passiveObjects, "passiveobject", id);
             passiveIds.UnionWith(mapGateIds);
             if(validatedTraps.Contains(mapId)) passiveIds.Add(NativeTimeSpiral.TrapObject);
             mapPassiveObjectIds.Add(mapId, passiveIds);
@@ -329,6 +335,7 @@ internal static class NativeDungeonSceneLoader
             basisLevel, experienceIncreasingPoint, noFatigue, championValues,
             monsterResources, passiveObjectResources) { TimeSpiral=timeSpiral,StartMaps = startMaps, BossMaps = candidateBossMaps,
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
+                Ridables=maze.Ridables?.Select() ?? [], RegenerateRidables=maze.Ridables?.Regenerate==true,
                 HellDifficulty=hellDifficulty,HellEvent=hell?.Event(hellDifficulty)??0,
                 SealCell=hell==null ? null : (maze.SealX,maze.SealY),
                 ClearConditions = maze.ClearConditions, MapPassiveObjectIds = mapPassiveObjectIds,

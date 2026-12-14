@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Native85Server.Data;
 
-// Siroco directory from the installed 85A archive (E2E01461); channel 10 is closed.
+// Fixed Siroco directory, including the VM's active zombie1 game channel.
 internal static class LocalChannelTable
 {
     private static readonly (string Key, int NameId, int[] Dungeons)[] Groups =
@@ -25,6 +25,7 @@ internal static class LocalChannelTable
         ("[dragonroad]", 14, []),
         ("[timedoor]", 15, [70, 71, 72, 73, 74, 75, 76, 77]),
         ("[powerstation]", 16, [101, 102, 103, 104]),
+        ("[zombie]", 18, [3100, 3101]),
     ];
     private static readonly IReadOnlyList<float> Weights = Array.AsReadOnly(new float[10]);
     internal static IReadOnlyList<ChannelDefinition> Channels { get; } = Array.AsReadOnly<ChannelDefinition>(
@@ -50,6 +51,7 @@ internal static class LocalChannelTable
         Row(54, "channel_info_cname_502", 8, "[none]", 0),
         Row(55, "channel_info_cname_503", 8, "[none]", 0),
         Row(56, "channel_info_cname_504", 8, "[none]", 0),
+        Row(186, "channel_info_cname_171", 19, "[zombie]", 0),
     ]);
 
     internal static byte[] Script { get; } = Export();

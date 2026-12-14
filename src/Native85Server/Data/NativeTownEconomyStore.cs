@@ -62,7 +62,7 @@ internal sealed partial class LocalStore
             bool fixedTicket = fixedLevel is > 0 and < 32;
             if (definition.EquipmentSlot is < 11 or 12 or > 22 || definition.InventoryCategory != 1
                 || (request.Mode == 0 ? definition.ImpossibleUpgrade : definition.ImpossibleAmplify)
-                || target.Count != 1 || definition.Durability <= 0 || definition.Rarity is < 0 or > 5)
+                || target.Count != 1 || definition.Rarity is < 0 or > 5)
                 return Reject(19);
             if (!target.Identified) return Reject(174);
             if (target.Durability != definition.Durability) return Reject(7);
@@ -112,7 +112,6 @@ internal sealed partial class LocalStore
             catch (InvalidDataException) { return Reject(13); }
             catch (OverflowException) { return Reject(13); }
             if (loaded.State.Money < baseCost) return Reject(10);
-            if (request.GuildItemName.Length > 32) return Reject(19);
 
             if (baseCost < 0) return Reject(13);
             if (ordinaryPenalty == 3)
@@ -479,7 +478,26 @@ internal sealed partial class LocalStore
                 updated = updated with { RedeemItems = [..updated.RedeemItems.TakeLast(20), sale] };
             }
             ValidateWorldState(loaded.Character, updated);
-            SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            using var sold = db.CreateCommand();
+            sold.Transaction = transaction;
+            sold.Parameters.AddWithValue("$id",characterId);
+            sold.Parameters.AddWithValue("$location",location);
+            sold.Parameters.AddWithValue("$slot",item.Slot);
+            sold.Parameters.AddWithValue("$item",item.ItemId);
+            sold.Parameters.AddWithValue("$count",item.Count);
+            sold.Parameters.AddWithValue("$remaining",item.Count-request.Count);
+            const string match = " WHERE character_id=$id AND location=$location AND slot=$slot AND item_id=$item AND count=$count";
+            sold.CommandText = "SELECT 1 FROM character_items" + match;
+            if (sold.ExecuteScalar() == null)
+                SaveWorldAndItems(db, transaction, characterId, updated); // Repair stale legacy indexes from the authoritative document.
+            else
+            {
+                sold.CommandText = (item.Count == request.Count ? "DELETE FROM character_items"
+                    : "UPDATE character_items SET count=$remaining") + match;
+                if (sold.ExecuteNonQuery() != 1) throw new InvalidDataException($"出售物品 {item.ItemId} 在 {location}/{item.Slot} 未写入。");
+                SaveWorldDocument(db, transaction, characterId, updated);
+            }
+            transaction.Commit();
             return new(loaded with { State = updated }, 0, price);
         }
     }

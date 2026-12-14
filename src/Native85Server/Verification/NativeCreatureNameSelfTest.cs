@@ -8,7 +8,7 @@ namespace Native85Server.Verification;
 
 internal static class NativeCreatureNameSelfTest
 {
-    internal static void VerifyEvolution(NativePvfArchive archive, string directory)
+    internal static async Task VerifyEvolution(NativePvfArchive archive, string directory)
     {
         var catalog = NativeCreatureCatalog.For(archive);
         var quests = NativeQuestCatalog.Load(archive);
@@ -51,6 +51,35 @@ internal static class NativeCreatureNameSelfTest
         var branching = ready with { Items = [branchPet] };
         foreach (var target in catalog.Get(152).Alternatives)
             Check(catalog.Evolve(branching,target,15)?.EquippedCreature?.ItemId == catalog.SpeciesItem(target));
+        cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(ready);
+        cmd.ExecuteNonQuery();
+        cmd.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+        cmd.Parameters.AddWithValue("$account",account.Id); cmd.ExecuteNonQuery();
+        using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host=new ServerHost(archive,directory,TextWriter.Null);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,
+            ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11),deadline.Token);
+        await client.Login(account.Login); await client.Select();
+        using var enable=new PacketWriter(); enable.Ascii("//"+NativeGameMasterCommands.Load(archive).StartMode);
+        await client.Send(176,enable.ToArray());
+        ushort uid=BitConverter.ToUInt16(client.Seen.Single(p=>p.Class==1 && p.Id==4).Body,9);
+        async Task Evolve(string command)
+        {
+            using var w=new PacketWriter(); w.Ascii(command);
+            var frame=client.Encode(176,w.ToArray());
+            int first=client.Seen.Count;
+            await client.Write(frame); await client.Write(frame); await client.Send(439,[]); await client.ReadUntil(1,439);
+            var messages=client.Seen.Skip(first).Where(p=>p.Class==0).ToList();
+            var notices=messages.Where(p=>p.Id==106).ToList();
+            if(notices.Count!=1 || notices[0].Body[0]!=definition.RewardData[0] || BitConverter.ToUInt16(notices[0].Body,1)!=uid ||
+                !messages.Any(p=>p.Id==14 && p.Body[0]==3 && BitConverter.ToUInt16(p.Body,3)==23))
+                throw new InvalidDataException($"missing creature evolution or equipped slot update for {command}");
+            Check(store.LoadCharacter(account.Id,role.Id,template,archive).State.EquippedCreature==result.EquippedCreature);
+        }
+        await Evolve($"//creature evolution {definition.RewardData[0]} 1");
+        cmd.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.ExecuteNonQuery();
+        await Evolve("//creature evolution");
         Console.WriteLine($"PASS creature evolution quest 9569: {pet.ItemId}->{result.EquippedCreature!.ItemId}, identity, material, replay, level and four branch choices");
     }
 

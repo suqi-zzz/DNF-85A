@@ -97,6 +97,10 @@ internal static class NativeRecruitmentSelfTest
             if (dungeonTest)
             {
                 const string gaugeFile="etc/hellparty.etc";
+                files[parameters]=NativePvfFixture.ChangeAfter(archive,parameters,"[pc room party exp bonus rate]",1,1);
+                using var benefits=new NativePvfResources(archive.Path,1);
+                foreach(var member in new[]{leader,observer})
+                    store.GmPcRoomDay(store.Characters(member.Id).Single(),benefits);
                 files[gaugeFile]=NativePvfFixture.ChangeAfter(archive,gaugeFile,"[base rising value]",1,20);
             }
             if (routingTest)
@@ -399,6 +403,15 @@ internal static class NativeRecruitmentSelfTest
                 && decoded.Byte() == 0 && decoded.Dstr(255).SequenceEqual("hello"u8));
             await Barrier(second);
             Check(!second.Seen.Any(p => p.Class == 0 && p.Id == 65));
+            using var repeat=new PacketWriter();
+            repeat.Byte(3);repeat.U16(0);repeat.U32(0);repeat.Dstr("/re"u8.ToArray());
+            int repeatAt=first.Seen.Count;
+            await second.Send(17,repeat.ToArray());await Barrier(second);await Barrier(first);
+            var replay=first.Seen.Skip(repeatAt).SingleOrDefault(p=>p.Class==0 && p.Id==65);
+            Check(replay!=null && replay.Body.AsSpan().IndexOf("hello"u8)>=0 &&
+                !first.Seen.Skip(repeatAt).Any(p=>p.Class==0 && p.Id==12));
+            await first.Send(17,repeat.ToArray()); await Barrier(first); await Barrier(second);
+            Check(second.Seen.Last(p=>p.Class==0 && p.Id==12).Body.AsSpan().StartsWith(received.AsSpan(0,14)));
             await first.Send(36, NativeTownDirectionWireSelfTest.Area(2, 5)); await Barrier(first);
             using var areaText = new PacketWriter();
             areaText.Byte(3); areaText.U16(0); areaText.U32(0); areaText.Dstr("test"u8.ToArray());
@@ -542,7 +555,7 @@ internal static class NativeRecruitmentSelfTest
                     if (distance.TryAdd(edge.Key,distance[cell]+1)) queue.Enqueue(edge.Key);
             while (true)
             {
-                for (int i = 0; i < nextMap[16]; i++)
+                for (int i = 0; nextMap[13] != 0 && i < nextMap[16]; i++)
                 {
                     ushort uid = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(nextMap.AsSpan(23+i*16));
                     await second.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,suppressDrops:true));
@@ -566,6 +579,12 @@ internal static class NativeRecruitmentSelfTest
             if (!first.Seen.Any(p => p.Class == 0 && p.Id == 35)) throw new InvalidDataException("缺少双人奖励。"+log);
             Check(first.Seen.Last(p => p.Class == 0 && p.Id == 34).Body[8] == 2);
             await second.ReadUntil(0,35);
+            foreach(var peer in new[]{first,second})
+            {
+                var exp=peer.Seen.Last(p=>p.Class==0 && p.Id==35).Body;
+                uint basis=BitConverter.ToUInt32(exp),bonus=BitConverter.ToUInt32(exp,29);
+                if(basis==0 || bonus!=basis) throw new InvalidDataException($"PC room party EXP expected {basis}, got {bonus}");
+            }
             foreach (ushort command in new ushort[] {69,70})
             {
                 await first.Send(command,[]); await second.Send(command,[]);

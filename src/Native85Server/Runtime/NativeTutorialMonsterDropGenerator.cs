@@ -30,6 +30,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
     private readonly NativeMonsterGeneratorRandom _upgradeRandom;
     private readonly NativeMonsterGeneratorRandom _objectUpgradeRandom;
     private readonly NativeMonsterGeneratorRandom _worldRandom;
+    private readonly NativeMonsterGeneratorRandom _pcWorldRandom, _pcWorld2Random;
     private readonly NativeMonsterGeneratorRandom _dungeonRandom;
 
     internal static NativeTutorialMonsterDropGenerator For(NativePvfArchive archive)
@@ -76,6 +77,8 @@ internal sealed class NativeTutorialMonsterDropGenerator
         _upgradeRandom = owners.MonsterUpgrade;
         _objectUpgradeRandom = owners.ObjectUpgrade;
         _worldRandom = owners.World;
+        _pcWorldRandom = owners.PcWorld;
+        _pcWorld2Random = owners.PcWorld2;
         _dungeonRandom = owners.Dungeon;
     }
 
@@ -207,7 +210,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
         TutorialMonster monster, byte suppressRandomDrop, int characterLevel = 1, int characterMoney = 0,
         int? characterLuckPoint = 0, Action<string>? onUnsupportedEquipment = null, bool dropLimitExcluded = false,
         bool markCompleted = false, IReadOnlyList<int?>? partyLuck = null,NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1,
-        bool finishedHellGroup=false,int growthMembers=0)
+        bool finishedHellGroup=false,int growthMembers=0,(bool First,bool Second) pcDrops=default)
     {
         if (suppressRandomDrop == 1 || monster.Team != 100)
             return [];
@@ -231,15 +234,28 @@ internal sealed class NativeTutorialMonsterDropGenerator
 
         int role = NativeDungeonKillStatistics.MonsterRole(monster.Kind);
         int levelMoneyLimit = _goldLimits.AtLevel(characterLevel);
-        int bourgeoisRate = levelMoneyLimit > 0 ? unchecked(100 * characterMoney / levelMoneyLimit) : 0;
+        int bourgeoisRate = levelMoneyLimit > 0 ? (int)(100L * characterMoney / levelMoneyLimit) : 0;
         int premiumRate=0;
         if (growthMembers>0 && monster.Kind==3 && monster.HellGroupOrder==0 && dungeon.BloodDungeonType==0 &&
             !dungeon.DeclaredTags.Overlaps(["[ancient dungeon]","[dimension dungeon]","[tower of despair]"]))
             premiumRate=NativeCeraCatalog.For(_archive).GrowthContract.IndependentDropPercent[growthMembers-1];
-        var context = new NativeMonsterDropContext(characterLevel, role, scene.BasisLevel,
+        // _MakeDropItems fills the generator's character_level field from the monster.
+        var context = new NativeMonsterDropContext(monster.Level, role, scene.BasisLevel,
             scene.Difficulty, partyLuck?.Count ?? 1, bourgeoisRate, standardDropRate,tableRatio,premiumRate);
         var luckContext = new NativeLuckContext(lootLuck?.Points ?? partyLuck ?? [characterLuckPoint], 0, 0);
-        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false,finishedHellGroup);
+        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false,finishedHellGroup,pcDrops);
+    }
+
+    internal IReadOnlyList<WorldItem> TournamentDrops(NativeTournamentRun run,LoadedCharacter owner,NativeLootLuck luck,
+        int rate,int tableRatio,(bool First,bool Second) pcDrops,Action<string> onUnsupported)
+    {
+        var monster=run.Opponent;
+        int limit=_goldLimits.AtLevel(owner.Character.Level);
+        int ratio=limit>0 ? (int)(100L*owner.State.Money/limit) : 0;
+        var context=new NativeMonsterDropContext(monster.Level,NativeDungeonKillStatistics.MonsterRole(monster.Kind),
+            run.Dungeon.BasisLevel,run.Difficulty,1,ratio,rate,tableRatio);
+        return GenerateKillDrops(run.Dungeon,monster,context,new(luck.Points,0,0),owner.State.LuckPoint,luck,false,
+            onUnsupported,false,pcDrops:pcDrops);
     }
 
     internal IReadOnlyList<WorldItem> WarDrops(NativeDungeonDefinition dungeon,WarFieldMonster mob,LoadedCharacter? target)
@@ -253,7 +269,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
 
     private IReadOnlyList<WorldItem> GenerateKillDrops(NativeDungeonDefinition dungeon,TutorialMonster monster,NativeMonsterDropContext context,
         NativeLuckContext luckContext,int? characterLuckPoint,NativeLootLuck? lootLuck,bool markCompleted,Action<string>? onUnsupportedEquipment,bool warArea,
-        bool finishedHellGroup=false)
+        bool finishedHellGroup=false,(bool First,bool Second) pcDrops=default)
     {
         var generated=new List<WorldItem>();
         ConsumeSpecialRoutes(context, monster.RandomDropCount, onUnsupportedEquipment);
@@ -324,7 +340,13 @@ internal sealed class NativeTutorialMonsterDropGenerator
         else
             GenerateMonsterSpecificItems(monster, context, markCompleted, generated, onUnsupportedEquipment);
         GenerateDungeonItem(dungeon, generated);
-        GenerateWorldItems(monster, context, generated, onUnsupportedEquipment,warArea);
+        bool warTable=warArea || monster.Level==1;
+        GenerateWorldItems(monster,context,generated,onUnsupportedEquipment,warTable ? _rules.WorldWarArea : _rules.World,
+            _worldRandom,_rules.DropRoutineForParty(context.PartyMemberCount));
+        if(pcDrops.First) GenerateWorldItems(monster,context,generated,onUnsupportedEquipment,
+            warTable ? _rules.PcRoomWarArea : _rules.PcRoomWorld,_pcWorldRandom,1);
+        if(pcDrops.Second) GenerateWorldItems(monster,context,generated,onUnsupportedEquipment,
+            warTable ? _rules.PcRoomWarArea : _rules.PcRoomWorld2,_pcWorld2Random,1);
         return generated;
     }
 
@@ -445,6 +467,19 @@ internal sealed class NativeTutorialMonsterDropGenerator
         if (item.HasValue) generated.Add(CreateObjectSpecificItem(item.Value));
     }
 
+    internal List<WorldItem> BossTowerDrops(TutorialMonster monster)
+    {
+        var script=monster.Kind==5 ? _monsterScripts.Actor(monster.Id) : _monsterScripts.Get(monster.Id);
+        if(script==null) throw new InvalidDataException($"首领塔找不到 APC {monster.Id}。");
+        // Solo CBossStage supplies monster level, member-count class 0 and party size 1.
+        // The character-level and premium fields of its drop reference are zero.
+        var context=new NativeMonsterDropContext(0,0,0,0,1,0,0);
+        var items=new List<WorldItem>();
+        foreach(var entry in script.BaseIndependentDrops)
+            GenerateIndependentItems(entry,monster.Level,context,items,reason=>throw new InvalidDataException(reason));
+        return items;
+    }
+
     private void GenerateIndependentItems(NativeIndependentDropEntry entry, int monsterLevel,
         NativeMonsterDropContext context, List<WorldItem> generated, Action<string>? onUnsupported)
     {
@@ -499,7 +534,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
     private void AddSelectedItem(int itemId, List<WorldItem> generated, Action<string>? onUnsupported, bool typeOne, int copies = 1)
     {
         var definition = _itemDefinitions.Get(itemId);
-        bool supported = typeOne && !definition.Stackable ? CanDropGear(definition) && definition.Durability>0
+        bool supported = typeOne && !definition.Stackable ? CanDropGear(definition)
             : definition.AttachType is "[free]" or "[trade]" or "[account]" or "[trade delete]"
                 && definition.InventoryCategory is 1 or 2 or 3 or 4 or 9 or 10;
         if (definition.RandomOption || !supported)
@@ -514,18 +549,16 @@ internal sealed class NativeTutorialMonsterDropGenerator
     }
 
     private void GenerateWorldItems(TutorialMonster monster, NativeMonsterDropContext context, List<WorldItem> generated,
-        Action<string>? onUnsupported,bool warArea)
+        Action<string>? onUnsupported,NativeWorldDropTableData world,NativeMonsterGeneratorRandom random,int routineCount)
     {
         if (monster.Level > 199) return;
-        var world = warArea || monster.Level == 1 ? _rules.WorldWarArea : _rules.World;
-        int routineCount = _rules.DropRoutineForParty(context.PartyMemberCount);
         var row = world.At(monster.Level);
         long threshold = (long)context.StandardDropRate * row.TotalWeight / 100;
         for (int routine = 0; routine < routineCount; routine++)
         {
-            uint chance = _worldRandom.Draw(0, 100000);
+            uint chance = random.Draw(0, 100000);
             if (chance > threshold) continue;
-            uint draw = _worldRandom.Draw(1, checked((uint)row.TotalWeight));
+            uint draw = random.Draw(1, checked((uint)row.TotalWeight));
             int? item = NativeWorldDropGenerator.Select(world, monster.Level, context.StandardDropRate, chance, draw);
             if (item.HasValue) AddSelectedItem(item.Value, generated, onUnsupported, typeOne: false);
         }

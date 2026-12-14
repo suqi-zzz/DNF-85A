@@ -10,7 +10,10 @@ internal sealed record StackableUseResult(LoadedCharacter Loaded, byte Error, bo
 {
     internal bool StartsRevivalBlessing { get; init; }
     internal bool SummonsDelilah { get; init; }
+    internal bool UsesDisguise { get; init; }
     internal long? ApcPotionUntil { get; init; }
+    internal NativeCeraWallet? UpdatedWallet { get; init; }
+    internal (int Item,int Amount)? DPointCredit { get; init; }
 }
 internal sealed record MonsterStackablePickupResult(LoadedCharacter Loaded, byte Error,
     short DestinationSlot, byte NotificationCategory);
@@ -157,7 +160,7 @@ internal sealed partial class LocalStore
             var items = loaded.State.Items.ToList();
             var slots = definition.StorageSlots(loaded.State.InventoryCapacity).ToArray();
             int existingIndex = -1;
-            foreach (int slot in slots)
+            foreach (int slot in Enumerable.Range(3,6).Concat(slots.Where(s=>s>8)))
             {
                 existingIndex = items.FindIndex(item => item.Location == "main" && item.Slot == slot
                     && item.CanStackWith(droppedItem));
@@ -257,9 +260,11 @@ internal sealed partial class LocalStore
                 // effects use the client's PVF; eligibility comes from the
                 // actual owned stack and its current native definition.
                 var item = items.SingleOrDefault(item => item.Location == "main" && item.Slot == consume.Slot);
-                if (consume.DeleteType != 0 || consume.Count <= 0 || item == null || !item.Stackable
+                if (consume.DeleteType is not (0 or 2 or 3 or 4) || consume.Count <= 0 || item == null || !item.Stackable
                     || consume.ItemId != item.ItemId || item.Count < consume.Count
-                    || !NativeItemCatalog.For(archive).Get(item.ItemId).Stackable) return null;
+                    || item.UnlockAtUtc.HasValue) return null;
+                var definition = NativeItemCatalog.For(archive).Get(item.ItemId);
+                if (!definition.Stackable || consume.DeleteType != 0 && definition.StackableType != "[material]") return null;
                 items.Remove(item);
                 if (item.Count > consume.Count) items.Add(item with { Count = item.Count - consume.Count });
             }
@@ -283,7 +288,19 @@ internal sealed partial class LocalStore
                 return new(loaded, 19, false, false, null);
             var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns,apcPotionActive);
             if (result.Error == 0)
+            {
+                if(result.DPointCredit is var (itemId,points))
+                {
+                    var wallet=ReadCeraWallet(db,transaction,accountId);
+                    if(wallet.CeraPoint>int.MaxValue-points) return new(loaded,19,false,false,null);
+                    wallet=wallet with { CeraPoint=wallet.CeraPoint+points };
+                    WriteCeraWallet(db,transaction,accountId,wallet);
+                    AddCeraLedger(db,transaction,accountId,$"dpoint:{Guid.NewGuid():N}",new(CeraPoint:points),
+                        $"event item {itemId}",now.ToUnixTimeSeconds());
+                    result=result with {UpdatedWallet=wallet};
+                }
                 SaveWorldAndItems(db, transaction, characterId, result.Loaded.State);
+            }
             transaction.Commit();
             return result;
         }
@@ -311,7 +328,9 @@ internal sealed partial class LocalStore
         if (useDefinition.IsApcPotion && apcPotionActive) return Reject(7);
         if (useDefinition.UsablePlaces.Length != 0 && !useDefinition.UsablePlaces.Contains(usablePlace))
             return Reject(19);
-        if (village && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))
+        if (useDefinition.DPoints>0 && (itemDefinition.StackableType!="[waste]" || item.UnlockAtUtc.HasValue))
+            return Reject(item.UnlockAtUtc.HasValue ? (byte)213 : (byte)19);
+        if (village && useDefinition.DPoints==0 && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))
             return Reject(19);
         if (item.Count <= 0) return Reject(23);
 
@@ -406,6 +425,8 @@ internal sealed partial class LocalStore
         return new(loaded with { State = updated }, 0, cooldownChanged, fatigueCost != 0, sessionCooldown)
             { StartsRevivalBlessing=item.ItemId is 2600020 or 2680783 or 2749063 or 2749165,
                 SummonsDelilah=item.ItemId==2600154,
+                UsesDisguise=itemDefinition.StackableType=="[disguise]",
+                DPointCredit=useDefinition.DPoints>0 ? (item.ItemId,useDefinition.DPoints) : null,
                 ApcPotionUntil=useDefinition.IsApcPotion ? nowSecond+useDefinition.CoolTimeMilliseconds/1000 : null };
     }
 
@@ -539,7 +560,9 @@ internal sealed partial class LocalStore
             while (remaining > 0)
             {
                 int stack = incomingStack == null ? -1 : items.FindIndex(item => item.Location == "main"
-                    && slots.Contains(item.Slot) && item.CanStackWith(incomingStack) && item.Count < definition.StackLimit);
+                    && (item.Slot is >=3 and <=8 || slots.Contains(item.Slot)) && item.CanStackWith(incomingStack));
+                if (incomingStack != null && remaining > definition.StackLimit - (stack < 0 ? 0 : items[stack].Count))
+                    return false;
                 WorldItem inserted; int added;
                 if (stack >= 0)
                 {
@@ -696,7 +719,7 @@ internal sealed partial class LocalStore
                 var definition = catalog.Get(item.ItemId);
                 if (location == "main")
                     return definition.StorageSlots(loaded.State.InventoryCapacity).Contains(slot)
-                        || !item.Stackable && slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
+                        || slot is >= 3 and <= 8 ? (byte)0 : (byte)21;
                 byte error = definition.EquipError(loaded.Character, slot, loaded.State, revisedLevelChannel);
                 if (error != 0) return error;
                 if (location == "equipment" && (move.SourceSpace == 0 || move.DestinationSpace == 0)

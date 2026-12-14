@@ -11,6 +11,7 @@ internal sealed class NativeDeathTowerStages
     private readonly IReadOnlyDictionary<int, string> _actors;
     private readonly IReadOnlyDictionary<int, string> _towerRules;
     private readonly Lazy<SortedDictionary<int, List<int>>> _appearanceGroups;
+    internal NativeDeathTowerRules BossRules(int dungeon)=>new(_archive,"etc/"+_towerRules[dungeon]);
 
     internal NativeDeathTowerStages(NativePvfArchive archive)
     {
@@ -44,7 +45,7 @@ internal sealed class NativeDeathTowerStages
     internal (int Experience, int WinPoints, List<WorldItem> Items) KillReward(NativeDungeonDefinition dungeon,
         TutorialMonster monster, int baseExperience)
     {
-        string rules = "etc/" + _towerRules.GetValueOrDefault(dungeon.Id, "deathtower.etc");
+        string rules = "etc/" + (dungeon.IsBossTower ? _towerRules[dungeon.Id] : _towerRules.GetValueOrDefault(dungeon.Id, "deathtower.etc"));
         var weights = _archive.Tokens(rules);
         int Weighted(int value, string tag)
         {
@@ -54,6 +55,7 @@ internal sealed class NativeDeathTowerStages
         }
         bool actor = monster.Kind == 5;
         int exp = Weighted(actor ? Weighted(baseExperience,"[apc exp weight]") : baseExperience,"[monster exp weight]");
+        if(dungeon.IsBossTower) return (exp,0,NativeTutorialMonsterDropGenerator.For(_archive).BossTowerDrops(monster));
         string path = actor ? "aicharacter/" + _actors[monster.Id] : "monster/" + _monsters[monster.Id];
         var script = _archive.Tokens(path);
         int points = 0;
@@ -67,6 +69,8 @@ internal sealed class NativeDeathTowerStages
                 if (low < 0 || high < low) throw new InvalidDataException(path);
                 points = low == high ? low : NativeLibcRandom.Shared.Range(low, high);
             }
+            // Death and Illusion tower enemy APCs have a base award even without a positive script value.
+            if(points==0 && dungeon.Id is 11000 or 11001) points=1;
         }
         var drops = new List<WorldItem>();
         int table = NativePvfSections.FindUnique(script,path,"[death tower item]",false);
@@ -114,8 +118,24 @@ internal sealed class NativeDeathTowerStages
     internal NativeDeathTowerFloor Prepare(int dungeonId, int stage, NativeLibcRandom random)
     {
         var dungeon = NativeDungeonCatalog.For(_archive).Get(dungeonId);
-        if (stage <= 0 || stage > dungeon.DeathTowerMaps.Count) throw new InvalidDataException("死亡之塔楼层越界。");
-        ushort mapId = dungeon.DeathTowerMaps[stage - 1];
+        ushort mapId;
+        if(dungeon.IsBossTower)
+        {
+            var choices=dungeon.BossTowerStages[stage];
+            int roll=random.GetRandInt(10000);
+            mapId=0;
+            foreach(var choice in choices)
+            {
+                if(roll<choice.Weight) { mapId=choice.Map; break; }
+                roll-=choice.Weight;
+            }
+            if(mapId==0) throw new InvalidDataException($"{dungeon.Resource} 第 {stage} 层的权重未选中地图。");
+        }
+        else
+        {
+            if (stage <= 0 || stage > dungeon.DeathTowerMaps.Count) throw new InvalidDataException("死亡之塔楼层越界。");
+            mapId = dungeon.DeathTowerMaps[stage - 1];
+        }
         if (!_maps.TryGetValue(mapId, out var relative)) throw new InvalidDataException($"死亡之塔缺少地图 {mapId}。");
         string path = "map/" + relative;
         var tokens = _archive.Tokens(path);
@@ -161,14 +181,15 @@ internal sealed class NativeDeathTowerStages
         AddRandomActors(actors, points, random);
         var monsters = actors.Concat(regular).ToArray();
         if (monsters.Length > byte.MaxValue) throw new InvalidDataException(path);
-        return new(checked((ushort)stage), mapId, random.GetRandInt(0), checked((ushort)nextId), firstDropId, monsters);
+        int seed=random.GetRandInt(0);
+        return new(checked((ushort)stage), mapId, dungeon.IsBossTower ? seed & ~0x40000 : seed, checked((ushort)nextId), firstDropId, monsters);
     }
 }
 
 internal sealed record NativeDeathTowerFloor(ushort Stage, ushort Map, int Seed, ushort FirstMonster,
     ushort FirstDrop, IReadOnlyList<TutorialMonster> Monsters)
 {
-    internal byte[] Packet()
+    internal byte[] Packet(bool bossTower=false)
     {
         using var w = new PacketWriter();
         w.U16(Stage); w.I32(Seed); w.U16(Map);
@@ -176,7 +197,8 @@ internal sealed record NativeDeathTowerFloor(ushort Stage, ushort Map, int Seed,
         for (int i = 0; i < Monsters.Count; i++)
         {
             var monster = Monsters[i];
-            w.I32(monster.SpawnOrder); w.U16(checked((ushort)(FirstMonster + i))); w.I32(monster.Id);
+            w.I32(monster.SpawnOrder); w.U16(checked((ushort)(FirstMonster + i)));
+            if(bossTower) w.U16(checked((ushort)monster.Id)); else w.I32(monster.Id);
             w.Byte(monster.Level); w.Byte(monster.Kind); w.Byte(0); w.Byte(0);
         }
         w.Byte(0);

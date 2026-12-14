@@ -63,6 +63,8 @@ internal sealed class NativeItemGeneratorRandomOwners
     internal NativeMonsterGeneratorRandom ObjectRandomOption { get; }
     internal NativeMonsterGeneratorRandom ObjectUpgrade { get; }
     internal NativeMonsterGeneratorRandom World { get; }
+    internal NativeMonsterGeneratorRandom PcWorld { get; private init; } = null!;
+    internal NativeMonsterGeneratorRandom PcWorld2 { get; private init; } = null!;
     internal NativeMonsterGeneratorRandom Dungeon { get; }
     internal NativeRewardRandom ClearCards { get; }
 
@@ -86,6 +88,8 @@ internal sealed class NativeItemGeneratorRandomOwners
             new NativeRewardRandom(clearRewardSeed, normalOwnerSeed))
         {
             HellItemRate = NativeMonsterDropRandomSuite.CreateOtherOwner(1, normalOwnerSeed),
+            PcWorld = NativeMonsterDropRandomSuite.CreateOtherOwner(2,unchecked(clearRewardSeed+9)),
+            PcWorld2 = NativeMonsterDropRandomSuite.CreateOtherOwner(2,unchecked(clearRewardSeed+11)),
             HellRandomOption = NativeMonsterDropRandomSuite.CreateRepeatedSeedOwner(13, normalOwnerSeed)
         };
     }

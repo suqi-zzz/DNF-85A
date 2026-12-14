@@ -67,7 +67,7 @@ internal sealed class NativeDungeonCardRound
             throw new InvalidDataException("普通翻牌必须绑定已完成副本、真实成员和已准备费用/奖励。");
         ValidateMembers(members);
         return new(members.ToArray(), [[255, 255, 255, 255], [255, 255, 255, 255]], 0, 2, null,
-            checked((nowMilliseconds ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) + 30000));
+            checked((nowMilliseconds ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) + (completedRun.Scene.Aincrad ? 2000 : 30000)));
     }
     internal byte Owner(byte type, int card) => type < 2 && card is >= 0 and < 4
         ? _owners[type][card] : throw new InvalidDataException("翻牌索引无效。");

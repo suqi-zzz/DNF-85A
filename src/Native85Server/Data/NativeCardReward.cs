@@ -8,9 +8,9 @@ internal sealed record NativeCardReward(int Gold, WorldItem? Item)
     {
         if (Gold < 0) throw new InvalidDataException("结算金币不能为负数。");
         if (Item == null) return this;
-        // CParty::_makeRewardItemInfo clears the item on preflight failure.
-        // The returned pair, including that clearing, must be kept by the
-        // eventual claim owner. This does not insert an item or credit gold.
+        // Preserve stack overflows for mail delivery at settlement, including the paid row.
+        if (Item.OverflowsStack(state,catalog)) return this;
         return LocalStore.TryInsertPreparedItems(state, [Item], catalog, out _) ? this : this with { Item = null };
     }
+
 }

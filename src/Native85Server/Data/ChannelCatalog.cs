@@ -87,8 +87,13 @@ internal static class ChannelCatalog
 
     internal static ChannelDefinition ReadRow(IReadOnlyList<ScriptToken> tokens, ref int at, int group, out int? nameTable)
     {
-        int id = tokens[at].ScanInt($"[server] {group} 频道编号 token={at}");
-        at++;
+        // Both VM archives put zombie1's ID after its ten ratios on the last Siroco row.
+        // The VM channel daemon's external table identifies this exact row as 3/186.
+        bool trailingId = group == ActiveServerGroup && tokens.Count-at >= 16 && tokens[at].Type == 7
+            && tokens[at+1] is {Type:2,Integer:19} && tokens[at+2] is {Type:7,Text:"[zombie]"}
+            && tokens[at+14] is {Type:2,Integer:186} && tokens[at+15] is {Type:5,Text:"[/server]"};
+        int id = trailingId ? tokens[at+14].Integer : tokens[at].ScanInt($"[server] {group} 频道编号 token={at}");
+        if (!trailingId) at++;
         string row = $"etc/channel_info.etc [server] {group} 频道 {id}";
         nameTable = null;
         if (at < tokens.Count && tokens[at].Type == 9) nameTable = tokens[at++].Integer;
@@ -104,6 +109,7 @@ internal static class ChannelCatalog
         var modifiers = new float[10];
         for (int i = 0; i < modifiers.Length; i++)
             modifiers[i] = tokens[at++].ScanFloat($"频道 {group}/{id} 比例 {i + 1}");
+        if (trailingId) at++;
         if (at < tokens.Count && tokens[at] is { Type: 7, Text: "" }) at++;
         return new(group, id, name, environment, dungeonGroup, bonus, modifiers);
     }

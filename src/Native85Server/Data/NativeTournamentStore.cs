@@ -51,7 +51,8 @@ internal sealed partial class LocalStore
         return (owner,0,charged);
     }
 
-    internal LoadedCharacter TournamentRound(LocalCharacter role,NativePvfResources settings,NativeTournamentRun run,bool defeated)
+    internal (LoadedCharacter Owner,NativeHuntingExperience Award) TournamentRound(LocalCharacter role,
+        NativePvfResources settings,NativeTournamentRun run,bool defeated,NativeLootLuck luck)
     {
         using var db=Open();
         using var tx=db.BeginTransaction(deferred:false);
@@ -61,12 +62,17 @@ internal sealed partial class LocalStore
         var rules=run.Dungeon.Tournament!;
         bool final=!defeated && run.Round==run.Matches.Length-1;
         if(owner.State.PendingTournament!=null) throw new InvalidDataException("武斗大会结算已开始。");
+        NativeHuntingExperience award=default;
         if(!defeated)
         {
-            var opponent=run.Matches[run.Round];
-            var monster=new TutorialMonster(opponent.Id,opponent.Level,opponent.Role,100,run.Round,0,0);
+            var monster=run.Opponent;
+            owner=owner with {State=luck.Apply(0,owner.State)};
+            award=settings.Economy.SoloMonsterExperience(run.Dungeon,run.Difficulty,monster,role.Level,MonsterRewards,
+                WeekendFatigueEvent,guildRate:NativeSkillCatalog.For(settings.Archive).GuildExperienceRate(owner.Character),
+                premiumRate:owner.Character.GrowthContract(settings.Archive,_clock.GetUtcNow().ToUnixTimeSeconds())?.ExperiencePercent ?? 0,
+                advantageRate:owner.Character.AdvantageExperience);
             var quest=NativeQuestMonsterRewards.Apply(owner,settings,run.Dungeon.Id,run.Difficulty,monster,NativeItemFactory.Standalone,_clock.GetUtcNow().ToUnixTimeSeconds());
-            owner=owner with {State=quest.State};
+            owner=NativeExperience.Add(owner with {State=quest.State},award.Total,template,settings.Archive);
             if(!final && rules.RoundFatigue>0)
                 owner=ChargeRoomFatigue(db,tx,owner,settings.Luck,settings.Fatigue,baseCost:rules.RoundFatigue).Owner;
         }
@@ -89,7 +95,7 @@ internal sealed partial class LocalStore
         bool mail=PostLevelQuestMail(db,tx,beforeLevel,owner,settings.Archive,_clock.GetUtcNow());
         tx.Commit();
         if(mail) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
-        return owner;
+        return (owner,award);
     }
 
     internal (LoadedCharacter? Owner, TournamentSettlement? Selection, bool Paid) PickTournamentCard(LocalCharacter role,
@@ -122,6 +128,7 @@ internal sealed partial class LocalStore
         var selected=pending with {Picks=picks};
         var state=owner.State with {PendingTournament=selected};
         bool pay=Enumerable.Range(0,picks.Length).All(i=>pending.Cards[i].Length==0 || picks[i]>=0);
+        bool mailed=false;
         if(pay)
         {
             int maximum=NativeGoldLimits.Load(archive).AtLevel(owner.Character.Level);
@@ -131,13 +138,27 @@ internal sealed partial class LocalStore
                 if(picks[i]<0) continue;
                 var card=pending.Cards[i][picks[i]];
                 if(card.Item==0) state=state with {Money=state.Money+Math.Min(card.Count,Math.Max(0,maximum-state.Money))};
-                else if(card.Item>0 && TryInsertNativeItems(state,[(card.Item,card.Count)],items,out var inserted)) state=inserted.State;
+                else if(card.Item>0)
+                {
+                    var reward=NativeItemFactory.Standalone.CreateDefault(items.Get(card.Item),card.Count,0);
+                    if(TryInsertPreparedItems(state,[reward],items,out var inserted))
+                    {
+                        state=inserted.State;
+                        continue;
+                    }
+                    var title=NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_250"u8,true);
+                    var now=_clock.GetUtcNow();
+                    InsertMail(db,tx,role.Id,0,NativeScriptStrings.ClientText(title.Span,20),CashShopMailText(archive),
+                        0,reward with {Location="mail"},now.ToUnixTimeSeconds(),MailExpiration(now));
+                    mailed=true;
+                }
             }
             state=state with {PendingTournament=null};
         }
         ValidateWorldState(role,state);
         SaveWorldAndItems(db,tx,role.Id,state);
         tx.Commit();
+        if(mailed) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
         return (owner with {State=state},selected,pay);
     }
 }

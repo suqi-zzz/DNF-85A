@@ -51,6 +51,8 @@ internal static class NativeSecretShopSelfTest
             cmd.Parameters.AddWithValue("$id",role.Id);
             cmd.Parameters.AddWithValue("$state",JsonSerializer.Serialize(owner.State with { Village=1, Area=town.GateArea, ClearedQuests=flags, Money=100 }));
             cmd.ExecuteNonQuery();
+            cmd.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            cmd.Parameters.AddWithValue("$account",account.Id); cmd.ExecuteNonQuery();
         }
         var layout = settings.Dungeons.Get(1);
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -68,6 +70,18 @@ internal static class NativeSecretShopSelfTest
         while(true)
         {
             await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
+            if (room[0]==desc[4] && room[1]==desc[5])
+            {
+                using var enable=new PacketWriter(); enable.Ascii("//"+settings.GameMasterCommands.StartMode);
+                await client.Send(176,enable.ToArray());
+                using var summon=new PacketWriter(); summon.Ascii("//shopnpc 1003");
+                int before=client.Seen.Count;
+                await client.Send(176,summon.ToArray()); await client.Send(439,[]); await client.ReadUntil(1,439);
+                var notices=client.Seen.Skip(before).Where(p=>p.Class==0 && p.Id is 276 or 277).ToArray();
+                if (notices.Length!=2 || notices[0].Id!=276 || BitConverter.ToInt32(notices[0].Body)!=1003 ||
+                    notices[1].Id!=277 || BitConverter.ToInt32(notices[1].Body)!=1)
+                    throw new InvalidDataException("GM merchant must publish both NPC and stock before boss death");
+            }
             for (int i=0; i<room[16]; i++)
             {
                 ushort uid=BinaryPrimitives.ReadUInt16LittleEndian(room.AsSpan(23+i*16));
@@ -183,7 +197,14 @@ internal static class NativeSecretShopSelfTest
         var maze=settings.Dungeons.Get(1).Mazes.Single(m=>m.Index==info[3]);
         var next=NativeRecruitmentSelfTest.RouteToBoss(maze,(info[4],info[5]))[(room[0],room[1])];
         var adjacent=await Move(client,next.X,next.Y);await Loaded();await Sell(false);await Clear(adjacent);
-        await Move(client,room[0],room[1]);await Loaded();await Sell(true);
+        var fatigueBeforeReturn=Load();
+        var revisit=await Move(client,room[0],room[1]);
+        byte[] cachedMap = [..room.AsSpan(0,13),0,0,255];
+        if(!revisit.AsSpan().StartsWith(GameWire.FinalizePacket(0,29,cachedMap).AsSpan(15)))
+            throw new InvalidDataException("ordinary room revisit must reuse the client map and its objects");
+        await Loaded();await Sell(true);
+        if(Load().UsedFatigue!=fatigueBeforeReturn.UsedFatigue || Load().Fatigue!=fatigueBeforeReturn.Fatigue)
+            throw new InvalidDataException("ordinary room revisit charged fatigue");
         await client.Send(42,[]);await client.ReadUntil(0,24);
         await Enter();await Loaded();await Sell(false);
         if(Load().RedeemItems.Count(r=>r.Item.ItemId==goods)!=2) throw new InvalidDataException("room buyback persistence");

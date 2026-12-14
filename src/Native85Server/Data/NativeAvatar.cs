@@ -7,6 +7,7 @@ namespace Native85Server.Data;
 internal sealed record AvatarPurchaseOption(int Days, int Gold, int WinPoints, int Cera, ushort[] Sockets);
 internal sealed record AvatarInstance(long ExpiresUtc, byte[] Sockets, uint Expansion, bool FullOverlay)
 {
+    public int ClearAvatar { get; init; }
     internal int Remaining(long now) => ExpiresUtc <= 0 ? 0 : ExpiresUtc == now ? 1 :
         (int)Math.Clamp(ExpiresUtc-now,int.MinValue,int.MaxValue);
 }
@@ -128,8 +129,15 @@ internal sealed partial class LocalStore
         byte error=Fits(left,to,move.DestinationSlot);
         if(error==0) error=Fits(right,from,move.SourceSlot);
         if(error!=0) return Reject(error);
-        if(left>=0) items[left]=items[left] with { Location=to,Slot=move.DestinationSlot };
-        if(right>=0) items[right]=items[right] with { Location=from,Slot=move.SourceSlot };
+        void Place(int incoming,int outgoing,string location,int slot)
+        {
+            var item=items[incoming];
+            int appearance=location=="equipment" && outgoing>=0 && catalog.Get(item.ItemId).Avatar!.Clone &&
+                !catalog.Get(items[outgoing].ItemId).Avatar!.Clone ? items[outgoing].ItemId : 0;
+            items[incoming]=item with { Location=location,Slot=slot,Avatar=item.Avatar! with { ClearAvatar=appearance } };
+        }
+        if(left>=0) Place(left,right,to,move.DestinationSlot);
+        if(right>=0) Place(right,left,from,move.SourceSlot);
         return new(loaded with { State=loaded.State with { Items=items.ToArray() } },0,move.DestinationSlot);
     }
 }

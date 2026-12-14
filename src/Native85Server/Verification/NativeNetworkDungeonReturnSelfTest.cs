@@ -12,6 +12,11 @@ namespace Native85Server.Verification;
 /// </summary>
 internal static class NativeNetworkDungeonReturnSelfTest
 {
+    private sealed class ClearMenuClock : TimeProvider
+    {
+        internal long OffsetMinutes;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddMinutes(Interlocked.Read(ref OffsetMinutes));
+    }
     internal static async Task Run(NativePvfArchive archive, string directory,
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel)
     {
@@ -33,6 +38,69 @@ internal static class NativeNetworkDungeonReturnSelfTest
             await Barrier(client);
             var saved = store.LoadCharacter(defaultGm.Account.Id, defaultGm.Owner.Character.Id, templates[0], archive).State;
             Check(saved.Fatigue == saved.MaximumFatigue - 8, "default GM command persists without a manual grant");
+            int pcStart=client.Seen.Count;
+            await client.Send(176,Gm("add item -1")); await Barrier(client);
+            uint baseWeight=BitConverter.ToUInt32(saved.Stats,58);
+            Check(client.Seen.Skip(pcStart).Any(p=>p.Class==0 && p.Id==2 && p.Body[0]==1 &&
+                BitConverter.ToUInt32(p.Body,71)==baseWeight+baseWeight*20/100),"GM PC room weight refresh");
+            var pcOwner=store.LoadCharacter(defaultGm.Account.Id,defaultGm.Owner.Character.Id,templates[0],archive);
+            Check(pcOwner.Character.PcRoomUntil>DateTimeOffset.UtcNow.ToUnixTimeSeconds(),"active PC room contract");
+            await client.Send(176,Gm("mailitem 3037")); await client.ReadUntil(0,99);
+            await client.Send(96,[]);
+            var delivered = (await client.ReadUntil(0,97)).Body;
+            var gmText = NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_144"u8,true);
+            string gmLetter = System.Text.Encoding.GetEncoding(950).GetString(gmText.Span);
+            Check(delivered.AsSpan().IndexOf(System.Text.Encoding.UTF8.GetBytes(gmLetter)) >= 0,
+                "system mail text reaches the client as UTF-8");
+            await client.ReadUntil(1,96);
+            await client.Send(7,[]); await client.ReadUntil(1,7);
+            int beforeReselect = client.Seen.Count;
+            await client.Select(); await Barrier(client);
+            var pcPacket=client.Seen.Skip(beforeReselect).First(p=>p.Class==0 && p.Id==2 && p.Body[0]==0);
+            var pcDisplay=new CharacterDisplayRules(false,null) {PcRoom=true};
+            var pcExpected=WorldPackets.Minimum(pcOwner,BitConverter.ToUInt16(pcPacket.Body,3),channel,defaultGm.Account,
+                NativeGameOptionPackets.CharacterBaseVisible,pcDisplay);
+            Check(pcPacket.Body.AsSpan().StartsWith(pcExpected),"reselection publishes active PC room status in the initial character record");
+            Check(!client.Seen.Skip(beforeReselect).Any(p => p.Class == 0 && p.Id == 99) &&
+                store.MailPage(defaultGm.Account.Id,defaultGm.Owner.Character.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    new NativeMailCursor(),false).Rows.Single().Item?.ItemId == 3037,
+                "reselecting with an existing attachment preserves the mail without announcing another delivery");
+            var giftName = "同账号收礼"u8.ToArray();
+            var questOwner = store.LoadCharacter(defaultGm.Account.Id, defaultGm.Owner.Character.Id, templates[0],archive);
+            var hidden = NativeQuestCatalog.Load(archive).Quests.Values.First(q=>q.Grade==4 && q.QuestType==3 &&
+                q.TriggerType=="[seeking]" && q.RewardType=="[item]" && q.Conditions.Length==2 && q.Conditions[0]>2 &&
+                q.GivenItems.Length==0 && !q.CanAccept(questOwner) && q.SelectableRewardsFor(questOwner.Character).Length==0 &&
+                !questOwner.State.Items.Any(i=>i.ItemId==q.Conditions[0]));
+            var questBytes=BitConverter.GetBytes((ushort)hidden.Id);
+            await client.Send(31,[31,0,..questBytes]);
+            Check((await client.ReadUntil(1,31)).Body[0]==0,"ordinary acceptance still enforces the quest handbook");
+            await client.Send(176,Gm(NativeGameMasterCommands.Load(archive).StartMode!));
+            await client.Send(176,Gm($"quest {hidden.Id}"));
+            Check((await client.ReadUntil(1,31)).Body[0]==1,"GM can accept a material quest outside the handbook");
+            await client.Send(176,Gm($"q {hidden.Id}")); await client.ReadUntil(1,176);
+            await client.Send(34,[34,0,..questBytes,255,255,0,0]); await Barrier(client);
+            Check(client.Seen.Any(p=>p.Class==1 && p.Id==34 && p.Body[0]==1)
+                && !store.LoadCharacter(defaultGm.Account.Id,questOwner.Character.Id,templates[0],archive).State.ActiveQuests.Any(q=>q.QuestId==hidden.Id),
+                "GM material quest completes once when the client calculates zero affordable turn-ins");
+            Check(store.Create(defaultGm.Account,giftName,templates[0])==0,"create a second local character for shop gifts");
+            var receiver = store.Characters(defaultGm.Account.Id).Single(c=>c.Name.SequenceEqual(giftName));
+            var offer = NativeCeraCatalog.For(archive).Goods[10012];
+            if (offer.Gold>0) store.PickupMonsterGold(defaultGm.Account.Id, defaultGm.Owner.Character.Id, templates[0], archive, offer.Gold);
+            if (offer.Cera>0) store.CreditCeraWallet(defaultGm.Account.Id,new(offer.Cera),"gift-wallet","local gift fixture");
+            using var gift = new PacketWriter();
+            gift.U16(0); gift.Byte(1); gift.Dstr(giftName); gift.Byte(1);
+            gift.Byte(0); gift.Byte(0); gift.U32(offer.GoodsNo); gift.Byte(0); gift.Byte(0);
+            byte[] giftFrame=client.Encode(64,gift.ToArray());
+            await client.Write(giftFrame);
+            var giftAck=(await client.ReadUntil(1,64)).Body;
+            Check(giftAck.AsSpan().StartsWith(new byte[]{1,1}),$"same-account shop gift reply {Convert.ToHexString(giftAck.AsSpan(0,4))}");
+            await client.Write(giftFrame); await client.ReadUntil(1,64);
+            var letters=store.MailPage(defaultGm.Account.Id,receiver.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new NativeMailCursor(),false);
+            Check(letters.Rows.Single().Item?.ItemId==offer.ItemId,"same-account gift arrives once after replay");
+            var giftText = NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_02"u8,true);
+            string giftBody = System.Text.Encoding.GetEncoding(950).GetString(giftText.Span).Replace("%s","DefaultGM");
+            Check(letters.Rows.Single().Text.SequenceEqual(System.Text.Encoding.UTF8.GetBytes(giftBody)),
+                "shop gift text and sender use the same client encoding");
         }
 
         for (byte job = 0; job < 12; job++)
@@ -231,11 +299,12 @@ internal static class NativeNetworkDungeonReturnSelfTest
         }
         await RunLorien(archive, directory, templates, channel, store, host, log, timeout.Token,
             Create("lorien-wire", "LorienWire", 0, true), false);
-        await using (var eventHost = new ServerHost(archive, directory, log,
+        var menuClock = new ClearMenuClock();
+        await using (var eventHost = new ServerHost(archive, directory, log, menuClock,
             snapshotTempRootForTest: Path.Combine(directory, "pvf-event-snapshots")))
         {
             await RunLorien(archive, directory, templates, channel, store, eventHost, log, timeout.Token,
-                Create("lorien-event", "LorienEvent", 0, true), true, extraExpPercent: 125);
+                Create("lorien-event", "LorienEvent", 0, true), true, extraExpPercent: 125, menuClock: menuClock);
         }
         string ticketPvf = Path.Combine(directory, "entry-ticket.pvf");
         var lorien = NativeDungeonCatalog.For(archive).Get(1);
@@ -570,6 +639,56 @@ internal static class NativeNetworkDungeonReturnSelfTest
         Check(gmItems.HelpControlRatio == 4300 && gmItems.Items.Where(i => i.ItemId == material.Id && i.Location == "main")
             .Sum(i => i.Count) == existingMaterial + Math.Min(100, material.StackLimit),
             "GM item grants the capped PVF quantity once and help ratio persists");
+        var heldCube = gmItems.Items.Single(i => i.ItemId == 3037 && i.Location == "main");
+        var beforeCredit=store.GetCeraWallet(gmRole.AccountId);
+        int winStart=retryClient.Seen.Count;
+        var medals=retryClient.Encode(176,Gm("item 2"));
+        await retryClient.Write(medals); await retryClient.Write(medals); await Barrier(retryClient);
+        int winExpected=gmItems.WinPoints+Math.Min(100,NativeItemCatalog.For(archive).Get(2).StackLimit);
+        var winState=SavedGmState();
+        Check(winState.WinPoints==winExpected && winState.Items.All(i=>i.ItemId!=2) &&
+            retryClient.Seen.Skip(winStart).Count(p=>p.Class==0 && p.Id==14 && BitConverter.ToInt16(p.Body,3)==2 &&
+                BitConverter.ToInt32(p.Body,9)==winExpected)==1,"GM medal goes to win point balance once");
+        await retryClient.Send(176,Gm("itemseed 2 10000")); await Barrier(retryClient);
+        await retryClient.Send(176,Gm("itemseed 2 1")); await Barrier(retryClient);
+        Check(SavedGmState().WinPoints==10000,"GM medal top-up retains higher balance");
+        await retryClient.Send(176,Gm("item 690000462")); await Barrier(retryClient);
+        var token=SavedGmState().Items.Single(i=>i.ItemId==690000462);
+        using var redeem=new PacketWriter();
+        redeem.U16((ushort)token.Slot);redeem.Byte(0);redeem.I32(1);redeem.I32(token.ItemId);redeem.I32(0);
+        int creditStart=retryClient.Seen.Count;
+        var creditFrame=retryClient.Encode(44,redeem.ToArray());
+        await retryClient.Write(creditFrame); await retryClient.Write(creditFrame); await Barrier(retryClient);
+        Check(SavedGmState().Items.Single(i=>i.ItemId==token.ItemId).Count==token.Count-1 &&
+            store.GetCeraWallet(gmRole.AccountId)==beforeCredit with {CeraPoint=beforeCredit.CeraPoint+10} &&
+            retryClient.Seen.Skip(creditStart).Count(p=>p.Class==0 && p.Id==53 && BitConverter.ToInt32(p.Body,9)==beforeCredit.CeraPoint+10)==1,
+            "D point consumable credits once and refreshes the account balance");
+        var topUp = retryClient.Encode(176,Gm("itemseed 3037 9999"));
+        int beforeTopUp = retryClient.Seen.Count;
+        await retryClient.Write(topUp); await retryClient.Write(topUp); await Barrier(retryClient);
+        Check(SavedGmState().Items.Single(i => i.ItemId == 3037 && i.Location == "main") == (heldCube with { Count = 9999 })
+            && retryClient.Seen.Skip(beforeTopUp).Count(p => p.Class == 0 && p.Id == 14 &&
+                BitConverter.ToInt32(p.Body,5) == 3037 && BitConverter.ToInt32(p.Body,9) == 9999) == 1,
+            "itemseed tops up the existing material slot to the requested total once");
+        await retryClient.Send(176,Gm("itemseed 3037 100"));
+        await retryClient.Send(176,Gm("itemseed 3037 2147483647"));
+        await retryClient.Send(176,Gm("itemseed 3051 50")); await Barrier(retryClient);
+        Check(SavedGmState().Items.Single(i => i.ItemId == 3037 && i.Location == "main").Count == 9999
+            && !SavedGmState().Items.Any(i => i.ItemId == 3051 && i.Location == "main"),
+            "itemseed cannot reduce, exceed the PVF limit or create absent stock");
+        foreach (ushort reason in new ushort[]{2,3,4})
+        {
+            using var use=new PacketWriter();
+            use.Byte(0); use.Byte(1); use.U16(reason); use.U16((ushort)heldCube.Slot);
+            use.I32(3037); use.I32(1); use.I32(0);
+            byte[] consumeFrame=retryClient.Encode(18,use.ToArray());
+            await retryClient.Write(consumeFrame);
+            Check((await retryClient.ReadUntil(1,18)).Body[0]==1,$"cube consumption reason {reason} accepted");
+            await retryClient.Write(consumeFrame);
+            Check((await retryClient.ReadUntil(1,18)).Body[0]==0 &&
+                SavedGmState().Items.Single(i=>i.ItemId==3037 && i.Location=="main").Count==10000-reason,
+                "replayed consumption does not debit a second cube");
+        }
         Check(gmCatalog.TryParse("npcfav 3 -5", out var favor, out _, out _,out _) && favor == NativeGmOperation.NpcFavor
             && gmCatalog.TryParse("favterm 3 10", out var term, out _, out _,out _) && term == NativeGmOperation.FavorTerm
             && !gmCatalog.TryParse("npcfav 3", out _, out _, out _,out _), "native NPC commands parse both integers");
@@ -613,12 +732,15 @@ internal static class NativeNetworkDungeonReturnSelfTest
         var mailbox = store.MailPage(gmRole.AccountId, gmRole.Id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), new NativeMailCursor(), false);
         Check(mailbox.Rows.Count(row => row.Item is {ItemId:3037, Count:1}) == 1, "GM mail persists a single real attachment");
         var equippedWeapon = SavedGmState().Items.Single(i => i.Location == "equipment" && i.Slot == 11);
-        await retryClient.Send(176, Gm("durable 11 1")); await Barrier(retryClient);
+        await retryClient.Send(176, Gm("durable 10 1")); await Barrier(retryClient);
         Check(SavedGmState().Items.Single(i => i.Location == "equipment" && i.Slot == 11).Durability ==
             Math.Max(0, equippedWeapon.Durability - 1), "GM durability changes equipped slot only");
         await retryClient.Send(176, Gm("dirty 104000023")); await Barrier(retryClient);
         Check(SavedGmState().Items.Any(i => i.Location == "main" && i.ItemId == 104000023
             && (i.AmplifyType & 0x80) != 0 && i.AmplifyValue > 0), "GM dirty item stores its sealed PVF ability");
+        await retryClient.Send(176,Gm("dirty 27500"));await Barrier(retryClient);
+        Check(SavedGmState().Items.Any(i=>i.Location=="main" && i.ItemId==27500 && (i.AmplifyType & 0x80)!=0 && i.AmplifyValue>0),
+            "GM dirty grants the level-15 Kuran sword with a sealed PVF ability");
         await retryClient.Send(176, Gm("luckpoint 765")); await Barrier(retryClient);
         Check(SavedGmState().LuckPoint == 765, "GM luck persisted");
         await retryClient.Send(176, Gm("age 35")); await Barrier(retryClient);
@@ -632,6 +754,23 @@ internal static class NativeNetworkDungeonReturnSelfTest
         await retryClient.Send(176, Gm("pvprank 8")); await Barrier(retryClient);
         Check(store.LoadCharacter(gmRole.AccountId, gmRole.Id, templates[0], archive).Character.PvpRecord.Grade == 8,
             "GM duel grade persisted in the native record");
+        var grades=new NativePvpGrades(archive);
+        var top=grades.Range(30);
+        foreach(int rank in new[]{30,31,32,33,34,35,8})
+        {
+            int mark=retryClient.Seen.Count;
+            await retryClient.Send(176,Gm($"pvprank {rank}"));await Barrier(retryClient);
+            var savedRank=store.LoadCharacter(gmRole.AccountId,gmRole.Id,templates[0],archive).Character.PvpRecord;
+            int expected=rank==35 ? 34 : rank;
+            Check(savedRank.Grade==expected && savedRank.Status==Math.Max(0,expected-29),
+                $"duel grade {rank} and ranking badge should persist, got {savedRank.Grade}/{savedRank.Status}");
+            if(rank==35) continue;
+            var packet=retryClient.Seen.Skip(mark).Single(p=>p.Class==0 && p.Id==48).Body;
+            var interval=rank>=30 ? top : grades.Range(rank);
+            Check(packet[20]==rank && packet[21]==savedRank.Status && BitConverter.ToInt32(packet,12)==interval.Current &&
+                BitConverter.ToInt32(packet,16)==interval.Next && savedRank.Points==interval.Current+1,
+                "duel grade uses a real PVF point interval and both rank bytes");
+        }
         var recipeOwner = SavedGmState();
         var bookRecipe = NativeRecipe.Read(archive, NativeItemCatalog.For(archive).Get(5003));
         await retryClient.Send(176, Gm("recipe 5003")); await Barrier(retryClient);
@@ -656,8 +795,32 @@ internal static class NativeNetworkDungeonReturnSelfTest
         await retryClient.Send(176,Gm("avatar 604580010 7 0")); await Barrier(retryClient);
         Check(SavedGmState().Items.Any(i=>i.ItemId==604580010 && i.Location=="avatar" && i.Avatar is { ExpiresUtc:>0 }),
             "GM creates a timed avatar in the separate avatar inventory");
+        foreach (int outfit in new[]{40921,41311})
+        {
+            int beforeGrant=retryClient.Seen.Count;
+            await retryClient.Send(176,Gm($"avatar {outfit} 0 0")); await Barrier(retryClient);
+            var granted=SavedGmState().Items.Single(i=>i.ItemId==outfit);
+            Check(granted.Avatar is {ExpiresUtc:0} style && new[]{0,6,12}
+                .Select(i=>BitConverter.ToUInt16(style.Sockets,i)).SequenceEqual(new ushort[]{16,4,4})
+                && retryClient.Seen.Skip(beforeGrant).Any(p=>p.Class==0 && p.Id==14 && p.Body[0]==1
+                    && BitConverter.ToInt32(p.Body,5)==outfit), "GM permanent clone outfit grants the PVF sockets and announces the slot");
+        }
+        foreach(int creature in new[]{63006,63229})
+        {
+            int beforeGrant=retryClient.Seen.Count;
+            await retryClient.Send(176,Gm($"item {creature}")); await Barrier(retryClient);
+            Check(SavedGmState().Items.Any(i=>i.ItemId==creature && i.Location=="creature")
+                && retryClient.Seen.Skip(beforeGrant).Any(p=>p.Class==0 && p.Id==14 && p.Body[0]==7
+                    && BitConverter.ToInt32(p.Body,5)==creature), "GM creature grant publishes a single updated creature slot");
+        }
         await retryClient.Send(176,Gm("empty avat")); await Barrier(retryClient);
         Check(!SavedGmState().Items.Any(i=>i.Location=="avatar"), "GM avatar clear removes the new instance");
+        await retryClient.Send(176,Gm($"itemseed 3037 {material.StackLimit}")); await Barrier(retryClient);
+        var overflowGrant=retryClient.Encode(176,Gm("item 3037"));
+        await retryClient.Write(overflowGrant);await retryClient.Write(overflowGrant);await Barrier(retryClient);
+        Check(SavedGmState().Items.Single(i=>i.Location=="main" && i.ItemId==3037).Count==material.StackLimit &&
+            store.MailPage(gmRole.AccountId,gmRole.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false)
+                .Rows.Count(row=>row.Item is {ItemId:3037,Count:100})==1,"GM item full material stack mails one grant");
         var equippedBefore = SavedGmState().Items.Where(i => i.Location != "main").ToArray();
         await retryClient.Send(176, Gm("ud 37"));
         await Barrier(retryClient);
@@ -901,7 +1064,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
         IReadOnlyDictionary<byte, CharacterTemplate> templates, ChannelDefinition channel, LocalStore store,
         ServerHost host, StringWriter log, CancellationToken cancellation,
         (string Login, LocalAccount Account, LoadedCharacter Owner) adventurer, bool freeGoldCard, bool ticketRequired = false,
-        int extraExpPercent = 0)
+        int extraExpPercent = 0, ClearMenuClock? menuClock = null)
     {
         var leveling = store.TutorialLevelUp(adventurer.Account.Id, adventurer.Owner.Character.Id, templates[0],
             archive, NativeTutorial.LevelUpMapIdFor(0));
@@ -994,6 +1157,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
             var killEconomy = NativeDungeonEconomyRules.Load(archive);
             bool testedKillRetry = false;
             int questMaterialKills = 0;
+            var visitedMaps = new HashSet<(byte X, byte Y)>();
             byte[]? previousLoad = null;
             for (int step = 0; ; step++)
             {
@@ -1077,8 +1241,11 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     Check(!client.Seen.Skip(beforeReplay).Any(p => p.Class == 0 && p.Id is 14 or 24 or 30 || p.Class == 1 && p.Id == 37),
                         "a repeated loading report neither charges the ticket nor republishes start or room completion");
                 }
-                int mapId = BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(14));
-                var monsters = scene.RoomMonsters(room.Body[0], room.Body[1], mapId);
+                bool cached = room.Body[13] == 0;
+                Check(cached == !visitedMaps.Add((room.Body[0],room.Body[1])),
+                    "only return visits in the Lorien route use the cached client room");
+                int mapId = cached ? 0 : BinaryPrimitives.ReadUInt16LittleEndian(room.Body.AsSpan(14));
+                var monsters = cached ? [] : scene.RoomMonsters(room.Body[0], room.Body[1], mapId);
                 if (ticketRequired && step == destinations.Count)
                 {
                     Check(scene.MapPassiveObjectIds[mapId].Contains(5), "the final room contains the PVF object for the ticket fixture");
@@ -1128,7 +1295,7 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     Console.WriteLine($"PASS encrypted Lorien boss cleanup, reward ordering and late kill rejection, CMD39 before CMD117={(!freeGoldCard)}");
                     break;
                 }
-                for (int i = 0; i < room.Body[16]; i++)
+                for (int i = 0; !cached && i < room.Body[16]; i++)
                 {
                     int offset = 17 + 16 * i;
                     int spawn = BinaryPrimitives.ReadInt32LittleEndian(room.Body.AsSpan(offset + 2));
@@ -1393,8 +1560,23 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     && repaired.Items.Single(item=>item.Location=="equipment" && item.Slot==11).Durability==catalog.Get(damagedWeapon.ItemId).Durability,
                     "Delilah repairs the equipped weapon and charges the bound PVF price before leaving the cleared dungeon");
                 Console.WriteLine($"PASS solo post-clear merchant repair: weapon restored, gold charged {charge}");
+                Check(store.UseEquipment(adventurer.Account.Id,leveling.Character.Id,templates[leveling.Character.Job],archive,11).Error==0,
+                    "Delilah repair-all fixture");
+                int repairStart=client.Seen.Count;
+                await client.Send(23,[0,255,255,255,255]);
+                var allReply=await client.ReadUntil(1,23);
+                var repairPackets=client.Seen.Skip(repairStart).Where(p=>p.Class==0).ToArray();
+                var afterAll=ReloadAdventurer().State;
+                Check(allReply.Body[0]==1 && !repairPackets.Any(p=>p.Id is 13 or 2) &&
+                    repairPackets.Any(p=>p.Id==14 && p.Body[0]==3 && BitConverter.ToUInt16(p.Body,3)==11 &&
+                        BitConverter.ToUInt16(p.Body,14)==catalog.Get(damagedWeapon.ItemId).Durability) &&
+                    repaired.Items.Where(i=>i.Location=="main").SequenceEqual(afterAll.Items.Where(i=>i.Location=="main")),
+                    "Delilah repair-all must preserve bag and send worn slot deltas only");
             }
             Console.WriteLine($"PASS encrypted ordinary solo score, EXP, reward preview, card selection, payout and replay (free gold card={freeGoldCard}, fee={expectedFee})");
+            await Barrier(client);
+            Check(client.Seen.Skip(started).Any(p => p.Class == 0 && p.Id == 260 && p.Body[0] == (ticketRequired ? 2 : 9)),
+                "settlement publishes the native rechallenge reason for remaining fatigue and a consumed entry ticket");
             await client.Send(33, [33,0,102,0,0]);
             Check((await client.ReadUntil(1, 33)).Body[0] == 1, "client's Lorien-clear quest event is accepted");
             int beforeChoice = client.Seen.Count;
@@ -1404,12 +1586,22 @@ internal static class NativeNetworkDungeonReturnSelfTest
             await client.Send(72, [1, 3]); await client.ReadUntil(1, 72);
             await Barrier(client);
             Check(NoReturn(client.Seen.Skip(beforeChoice)), "a menu update and command 3 leave the completed party in its room");
-            await client.Send(72, [1, 2]);
-            Check((await client.ReadUntil(1, 72)).Body.AsSpan().StartsWith(new byte[] { 1, 1, 2 }), "confirm return to town");
-            int afterChoice = client.Seen.Count;
-            await client.Send(72, [1, 2]); await client.ReadUntil(0, 24); await Barrier(client);
-            Check(!client.Seen.Skip(afterChoice).Any(packet => packet.Class == 1 && packet.Id == 72),
-                "a duplicate selection cannot restart the committed town-return timer");
+            if (menuClock == null)
+            {
+                await client.Send(72, [1, 2]);
+                Check((await client.ReadUntil(1, 72)).Body.AsSpan().StartsWith(new byte[] { 1, 1, 2 }), "confirm return to town");
+                int afterChoice = client.Seen.Count;
+                await client.Send(72, [1, 2]); await client.ReadUntil(0, 24); await Barrier(client);
+                Check(!client.Seen.Skip(afterChoice).Any(packet => packet.Class == 1 && packet.Id == 72),
+                    "a duplicate selection cannot restart the committed town-return timer");
+            }
+            else
+            {
+                int npc = BitConverter.ToInt32(client.Seen.Last(p => p.Class == 0 && p.Id == 276).Body);
+                Interlocked.Exchange(ref menuClock.OffsetMinutes, npc is 0 or 1000 ? 1 : new NativeSecretShop(archive).WaitMinutes);
+                await client.ReadUntil(0,24);
+                Console.WriteLine("PASS ordinary clear-menu deadline returns the idle player to town without CMD72 confirmation");
+            }
             await client.Send(34, [34,0,102,0,255,255,1,0]);
             Check((await client.ReadUntil(1, 34)).Body[0] == 1, "turn in the actual quest after returning to town");
             var offers = await client.ReadUntil(0, 21);

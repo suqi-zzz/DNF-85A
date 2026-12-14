@@ -20,16 +20,28 @@ internal sealed record DeathTowerStanding(byte[] Name, byte Job, byte Growth, in
         packet.I32(rank);
     }
 }
-internal sealed record DeathTowerSettlement(Guid Run, string Archive, DeathTowerReward Reward, byte[] Ranking);
+internal sealed record DeathTowerSettlement(Guid Run, string Archive, DeathTowerReward Reward, byte[] Ranking)
+{
+    public bool BossTower {get;init;}
+}
+internal sealed record TowerPayout(LoadedCharacter Owner,IReadOnlyList<(int Requested,int Credited)> CappedGold,bool CreatureInventoryChanged);
 
 internal sealed partial class LocalStore
 {
     private LoadedCharacter PrepareDeathTowerSettlement(SqliteConnection db, SqliteTransaction tx, LoadedCharacter owner,
         NativePvfResources settings, ChannelDefinition channel, CharacterManageInfo manage, DeathTowerFinish finish)
     {
-        if (owner.State.PendingDeathTower != null || !owner.State.InDeathTower)
+        var dungeon = settings.Dungeons.Get(finish.Dungeon);
+        if (owner.State.PendingDeathTower != null || !dungeon.IsBossTower && !owner.State.InDeathTower)
             throw new InvalidDataException("塔结算的角色状态无效。");
         var role = owner.Character;
+        if(dungeon.IsBossTower)
+        {
+            var prizes=DeathTowerReward.Generate(settings,owner,dungeon,finish.Stage,0,MonsterRewards.AtLevel(role.Level),
+                ClearRewardEvents,channel,manage,_clock.GetUtcNow().ToUnixTimeSeconds());
+            _pvfHistory.Preserve(settings.Archive);
+            return owner with {State=owner.State with {PendingDeathTower=new(finish.Run,settings.Archive.ContentHash,prizes,[]){BossTower=true},LuckPoint=prizes.LuckAfter}};
+        }
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.Parameters.AddWithValue("$dungeon",finish.Dungeon);
@@ -87,7 +99,6 @@ internal sealed partial class LocalStore
                 entry.Write(w,i);
             }
         }
-        var dungeon = settings.Dungeons.Get(finish.Dungeon);
         var reward = DeathTowerReward.Generate(settings,owner,dungeon,finish.Stage,bonus,MonsterRewards.AtLevel(role.Level),
             ClearRewardEvents,channel,manage,_clock.GetUtcNow().ToUnixTimeSeconds());
         _pvfHistory.Preserve(settings.Archive);
@@ -107,7 +118,7 @@ internal sealed partial class LocalStore
         return after;
     }
 
-    internal LoadedCharacter? PayDeathTower(LocalCharacter role, NativePvfResources current)
+    internal TowerPayout? PayTower(LocalCharacter role, NativePvfResources current)
     {
         using var db = Open();
         using var tx = db.BeginTransaction(deferred:false);
@@ -122,22 +133,52 @@ internal sealed partial class LocalStore
         var template = historical == null ? current.Templates[role.Job] : CharacterTemplates.Load(archive)[role.Job];
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,template,archive);
         var pending = owner.State.PendingDeathTower ?? throw new InvalidDataException("塔奖励凭据缺失。");
-        var state = owner.State;
+        // Boss tower inserts reward EXP before giving items, including gold at the new level's cap.
+        var recipient=pending.BossTower ? NativeExperience.Add(owner,pending.Reward.Experience,template,archive) : owner;
+        var state = recipient.State;
         var catalog = NativeItemCatalog.For(archive);
-        var limit = NativeGoldLimits.Load(archive).AtLevel(role.Level);
+        var limit = NativeGoldLimits.Load(archive).AtLevel(recipient.Character.Level);
+        var cappedGold=new List<(int,int)>();
+        bool mailedPrize=false;
+        bool creatureInventoryChanged=false;
         foreach (var prize in pending.Reward.Prizes)
         {
             if (prize.Id == 0)
-                state = state with { Money = state.Money + Math.Min(prize.Amount,Math.Max(0,limit-state.Money)) };
+            {
+                int credited=Math.Min(prize.Amount,Math.Max(0,limit-state.Money));
+                if(pending.BossTower && credited<prize.Amount) cappedGold.Add((prize.Amount,credited));
+                state=state with { Money=state.Money+credited };
+            }
+            else if(prize.Item!=null && catalog.Get(prize.Id).IsCreatureArtifact)
+            {
+                if(InsertCreatureArtifact(state,prize.Item,out state)>=0)
+                {
+                    creatureInventoryChanged=true;
+                    continue;
+                }
+            }
             else if (prize.Item != null && TryInsertPreparedItems(state,[prize.Item],catalog,out var inserted))
+            {
                 state = inserted.State;
+                continue;
+            }
+            if(prize.Item!=null && (pending.BossTower || prize.Item.OverflowsStack(state,catalog)))
+            {
+                var strings=NativeScriptStrings.For(archive);
+                var sender=strings.Lookup(4,"chn_game_server_msg_21"u8,false);
+                var text=strings.Lookup(4,"chn_game_server_msg_22"u8,false);
+                var now=_clock.GetUtcNow();
+                InsertMail(db,tx,role.Id,0,NativeScriptStrings.ClientText(sender.Span,29),NativeScriptStrings.ClientText(text.Span,255),
+                    0,prize.Item with {Location="mail",Slot=0},now.ToUnixTimeSeconds(),MailExpiration(now));
+                mailedPrize=true;
+            }
         }
-        var after = NativeExperience.Add(owner with { State = state with { PendingDeathTower = null } },
-            pending.Reward.Experience,template,archive);
+        var after=recipient with {State=state with {PendingDeathTower=null}};
+        if(!pending.BossTower) after=NativeExperience.Add(after,pending.Reward.Experience,template,archive);
         SaveDungeonCharacter(db,tx,after);
         bool mail = PostLevelQuestMail(db,tx,owner.Character.Level,after,archive,_clock.GetUtcNow());
         tx.Commit();
-        if (mail) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
-        return after;
+        if (mail || mailedPrize) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
+        return new(after,cappedGold,creatureInventoryChanged);
     }
 }

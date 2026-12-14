@@ -21,6 +21,14 @@ internal sealed class NativeScriptStrings
 
     internal static NativeScriptStrings For(NativePvfArchive archive) => Instances.GetValue(archive, a => new(a));
 
+    internal static byte[] ClientText(ReadOnlySpan<byte> text, int limit)
+    {
+        string decoded = Encoding.GetEncoding(950).GetString(text);
+        byte[] bytes = new byte[limit];
+        Encoding.UTF8.GetEncoder().Convert(decoded.AsSpan(), bytes, true, out _, out int written, out _);
+        return bytes[..written];
+    }
+
     internal ReadOnlyMemory<byte> Lookup(int fileIndex, ReadOnlySpan<byte> key, bool required)
     {
         if (!_index.ContainsKey(fileIndex)) throw new InvalidDataException($"PVF 缺少文本表编号 {fileIndex}。");

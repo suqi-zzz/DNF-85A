@@ -84,6 +84,7 @@ internal sealed partial class LocalStore
     {
         internal bool SkillStyle => Goods?.UnlocksSkillStyle == true;
         internal NativeCeraPackagePart[]? Package { get; init; }
+        internal NativeCeraOutput? DirectPremium {get;init;}
     }
 
     internal uint AvatarCoins(int accountId)
@@ -329,7 +330,8 @@ internal sealed partial class LocalStore
             int deliveredGifts = 0;
             if (request.Gift == 1)
             {
-                byte recipientError = CheckMailRecipient(db, transaction, characterId, request.Receiver, out giftRecipient);
+                // The standalone launcher grants GM to the entire account, including its other gift recipients.
+                byte recipientError = CheckMailRecipient(db, transaction, characterId, request.Receiver, out giftRecipient, accountId);
                 if (recipientError != 0)
                     return new(loaded, wallet, [], [], false) { RecipientError = recipientError };
             }
@@ -366,6 +368,7 @@ internal sealed partial class LocalStore
                 byte currentSlotLimit = 0;
                 NativeItemDefinition? feed = null;
                 NativeCeraPackagePart[]? packageParts=null;
+                NativeCeraOutput? directPremium=null;
                 bool packageBuy=giftRecipient==null && goods!=null && (goods.Group is 7 or 9 || edition!=null) &&
                     items.Contains(goods.ItemId) && items.Get(goods.ItemId).StackableType=="[cera package]";
                 catalog.BuyLimits.TryGetValue(selection.GoodsNo, out var limit);
@@ -496,6 +499,17 @@ internal sealed partial class LocalStore
                                     || !CanDeliverCeraItem(definition) || goods.Count > definition.StackLimit)
                                     error = 17;
                             }
+                            else if(deliveryGroup==9 && definition.StackableType=="[booster]")
+                            {
+                                var box=NativeBooster.Read(archive,definition);
+                                if(box.Pools is [{Draws:1,Rewards:[var single]}] &&
+                                    catalog.Contracts.TryGetValue(single.Item.ItemId,out var product) && product.Type==12)
+                                    directPremium=single.Item;
+                                if(goods.Expiry!=0 || goods.Count>definition.StackLimit || !box.Consume || box.Pools.Count==0 ||
+                                    directPremium==null && HasConflictingItemKind(state.Items,definition) || box.Pools.SelectMany(pool=>pool.Rewards)
+                                        .Any(row=>!catalog.Contracts.TryGetValue(row.Item.ItemId,out var term) || !term.SupportsCheckout))
+                                    error=17;
+                            }
                             else if (catalog.PremiumItems.Contains(goods.ItemId) ||
                                 !(deliveryGroup==7 && definition.StackableType=="[usable cera package]" && goods.Count<=definition.StackLimit) &&
                                 !CanDeliverCeraOrdinary(goods, definition)
@@ -508,7 +522,7 @@ internal sealed partial class LocalStore
                 else error = 17;
                 if (error == 0 && request.BuyType == 1 && goods!.PointDisallowed) error = 5003;
                 return new(goods, error, deliveryGroup, expansion, extendCharacterSlots, currentSlotLimit,
-                    feed, limit, limitPeriod, hasLimitSchedule, bindLegacyLimit) {Package=packageParts};
+                    feed, limit, limitPeriod, hasLimitSchedule, bindLegacyLimit) {Package=packageParts,DirectPremium=directPremium};
             }
 
             var offers = new CeraOffer[request.Items.Length];
@@ -611,6 +625,12 @@ internal sealed partial class LocalStore
                         gift with { Location = feed == null ? "mail" : "creature" }, checkoutUtc, 0);
                     deliveredGifts++;
                     delivered = state;
+                }
+                else if(offers[index].DirectPremium is {} premium)
+                {
+                    ActivatePackageContract(db,transaction,accountId,catalog,premium.ItemId,
+                        checked(goods.Count*premium.Count),checkoutUtc,activatedContracts);
+                    delivered=state;
                 }
                 else if (packageParts!=null)
                 {
@@ -1087,7 +1107,8 @@ internal sealed partial class LocalStore
     private static byte[] CashShopMailText(NativePvfArchive archive, byte[]? giftSender = null)
     {
         var key = giftSender == null ? "game_server_msg_104"u8 : "game_server_msg_02"u8;
-        var message = NativeScriptStrings.For(archive).Lookup(4, key, required: true).Span;
+        var source = NativeScriptStrings.For(archive).Lookup(4, key, required: true);
+        ReadOnlySpan<byte> message = Encoding.UTF8.GetBytes(Encoding.GetEncoding(950).GetString(source.Span));
         if (giftSender != null)
         {
             int at = message.IndexOf("%s"u8);

@@ -74,6 +74,31 @@ internal sealed partial class LocalStore
 {
     private (NativeMt19937 Weights, NativeMt19937 Values)? _resetStreams;
 
+    internal (byte Error,LoadedCharacter? Owner) ChangeEquipmentOption(LocalCharacter role,NativePvfResources settings,ushort slot,byte number)
+    {
+        lock (_gate)
+        {
+            using var db=Open();
+            using var tx=db.BeginTransaction(deferred:false);
+            var owner=LoadCharacter(db,tx,role.AccountId,role.Id,settings.Templates[role.Job],settings.Archive);
+            var target=owner.State.Items.SingleOrDefault(i=>i.Location=="main" && i.Slot==slot);
+            if(target?.RandomOptions is not { } options) return (17,null);
+            if(target.UnlockAtUtc.HasValue) return (213,null);
+            if(number>2 || options.First.Index==0) return (19,null);
+            if((number switch { 0=>options.First,1=>options.Second,_=>options.Third }).Index==0) return (17,null);
+            if(options.Changed.Index!=0 && (options.ChangedSeed&3)!=number) return (4,null);
+            var item=NativeItemCatalog.For(settings.Archive).Get(target.ItemId);
+            if(settings.OptionGive.ChangeCost(item) is not int price) return (17,null);
+            if(owner.State.Money<price) return (10,null);
+            if(settings.OptionGive.Generate(item,options,number) is not { } updated) return (19,null);
+            var state=owner.State with { Money=owner.State.Money-price,
+                Items=owner.State.Items.Select(i=>i==target ? i with { RandomOptions=updated } : i).ToArray() };
+            SaveWorldAndItems(db,tx,role.Id,state);
+            tx.Commit();
+            return (0,owner with {State=state});
+        }
+    }
+
     internal (byte Error, LoadedCharacter? Owner) ResetEquipmentOption(LocalCharacter role, NativePvfResources settings,
         OptionResetRequest request)
     {

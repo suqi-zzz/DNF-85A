@@ -133,6 +133,11 @@ internal sealed class NativeAltarRun
 
     internal bool CanKill(ushort uid) => Loaded && EndType < 0 && (_alive.Contains(uid) || _towers.Contains(uid));
 
+    internal void RiderDied(long sequence, long now)
+    {
+        if (Loaded && EndType < 0 && sequence > _selectedAt) Finish(1,now);
+    }
+
     internal int UpgradeGauge(long sequence)
     {
         if (!Loaded || EndType >= 0 || sequence <= _lastGaugeCommand || sequence <= _selectedAt) return 3;

@@ -12,7 +12,7 @@ internal sealed class NativeSecretShop
     private readonly SortedDictionary<int, (int Min, int Max)> _levels = [];
     private readonly Dictionary<(int Npc, bool Dungeon, int Key), Table> _tables = [];
     private readonly int _pricePercent;
-    internal int WaitSeconds { get; }
+    internal int WaitMinutes { get; }
 
     internal NativeSecretShop(NativePvfArchive archive)
     {
@@ -28,7 +28,7 @@ internal sealed class NativeSecretShop
             switch (header.Text)
             {
                 case "[price random]": _pricePercent = Read(); break;
-                case "[eplp wait time]": WaitSeconds = Read(); break;
+                case "[eplp wait time]": WaitMinutes = Read(); break;
                 case "[level section]":
                     while (Data()) _levels.TryAdd(Read(), (Read(), Read()));
                     break;
@@ -174,7 +174,7 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
         }
     }
     internal bool Shopping { get { lock (_gate) return _shopping.Count != 0; } }
-    internal int Delay => resources.SecretShop.WaitSeconds;
+    internal int ReturnWaitMinutes { get { lock (_gate) return _npc is -1 or 0 or 1000 ? 1 : resources.SecretShop.WaitMinutes; } }
     internal (LoadedCharacter? Owner, byte[] Reply) Buy(LocalStore store, LocalCharacter role, int item, int count)
     {
         lock (_gate)

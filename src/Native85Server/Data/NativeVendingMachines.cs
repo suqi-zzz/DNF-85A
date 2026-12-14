@@ -61,7 +61,8 @@ internal sealed class NativeVendingMachines
     }
 }
 
-internal sealed record VendorPurchase(byte Error,LoadedCharacter? Owner=null,byte[]? Reply=null,VendorReward? Announcement=null);
+internal sealed record VendorPurchase(byte Error,LoadedCharacter? Owner=null,byte[]? Reply=null,VendorReward? Announcement=null,
+    byte[]? QuantityMessage=null);
 internal sealed partial class LocalStore
 {
     private readonly NativeMt19937 _vendorRandom = new(unchecked((uint)Random.Shared.NextInt64()));
@@ -122,6 +123,7 @@ internal sealed partial class LocalStore
                     .Select(i=>i==ticket ? i with {Count=remaining} : i).ToArray()};
             }
             var slots=new List<(byte Space,int Slot)>();
+            bool mailed=false;
             bool Grant(VendorReward prize)
             {
                 if(prize.Item<=2)
@@ -165,7 +167,15 @@ internal sealed partial class LocalStore
                 if(item.InventoryCategory is 5 or 6 or 7 or 8 || item.RandomOption ||
                     NativeCeraSpecialIds.Contains(item.Id) || NativeCeraCatalog.For(resources.Archive).PremiumItems.Contains(item.Id)) return false;
                 var reward=NativeItemFactory.Standalone.CreateDefaultForInventoryAttempt(item,item.Stackable ? prize.Count : 1);
-                if(!TryInsertPreparedItems(state,[reward],catalog,out var grant)) return false;
+                if(!TryInsertPreparedItems(state,[reward],catalog,out var grant))
+                {
+                    if(!reward.OverflowsStack(state,catalog)) return false;
+                    var title=NativeScriptStrings.For(resources.Archive).Lookup(4,"game_server_msg_250"u8,true);
+                    InsertMail(db,tx,role.Id,0,NativeScriptStrings.ClientText(title.Span,20),CashShopMailText(resources.Archive),
+                        0,reward with {Location="mail",Slot=0},purchaseTime,MailExpiration(DateTimeOffset.FromUnixTimeSeconds(purchaseTime)));
+                    mailed=true;
+                    return true;
+                }
                 state=grant.State; slots.Add((0,grant.Changed.Single().Slot)); return true;
             }
             if(!Grant(main))
@@ -185,10 +195,24 @@ internal sealed partial class LocalStore
                 w.Byte(space); w.Bytes(data[3..]);
             }
             ValidateWorldState(role,state); SaveWorldAndItems(db,tx,role.Id,state);
-            var body=w.ToArray(); tx.Commit();
-            if(reservations.Count>0) effects.Reserve(reservations,role.Name,purchaseTime);
             bool listed=group.Normal.Concat(group.Bonus).Any(row=>row.Listed && row.Item==main.Item && row.Count==main.Count);
-            return new(0,owner with {State=state},body,listed ? null : main);
+            byte[]? message=null;
+            if(!listed && main.Count>=2)
+            {
+                // The translated 46000 expects %s,%d,%s but the client supplies name,item,count.
+                var path=catalog.Get(main.Item).Resource;
+                var tokens=resources.Archive.Tokens(path);
+                int at=NativePvfSections.FindUnique(tokens,path,"[name]")+1;
+                var itemName=NativeScriptStrings.ClientText(NativeScriptStrings.ReadText(resources.Archive,tokens,ref at,path).Span,160);
+                using var text=new PacketWriter();
+                text.U32(0);
+                text.Dstr(System.Text.Encoding.UTF8.GetBytes($"[{System.Text.Encoding.UTF8.GetString(role.Name)}] 从自动贩卖机获得了 {main.Count} 个 [{System.Text.Encoding.UTF8.GetString(itemName)}]。"));
+                message=text.ToArray();
+            }
+            var body=w.ToArray(); tx.Commit();
+            if(mailed) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
+            if(reservations.Count>0) effects.Reserve(reservations,role.Name,purchaseTime);
+            return new(0,owner with {State=state},body,listed || message!=null ? null : main,message);
         }
     }
 }

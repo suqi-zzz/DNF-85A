@@ -167,19 +167,217 @@ internal static class NativeDailyScheduleSelfTest
         Console.WriteLine("PASS event panel: selected character sees fatigue, CMD426 claims, relog restores history and excludes rainbow/cargo records");
     }
 
+    private static async Task VerifySelectionMissions(NativePvfArchive source,string directory)
+    {
+        Directory.CreateDirectory(directory);
+        using var resources=new NativePvfResources(source.Path,1);
+        var channel=resources.Channels.Single(c=>c.ChannelId==11);
+        var schedule=NativeChannelSchedule.Load(directory);
+        var morning=new DateTimeOffset(2026,11,28,schedule.ResetHour,0,0,TimeSpan.FromHours(8));
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime(morning.AddSeconds(-2).ToUnixTimeMilliseconds());
+        var template=resources.Templates[0];
+        var store=new LocalStore(Path.Combine(directory,"native85.db"),clock);
+        var account=store.Login("mission-selection",20,1);
+        if(store.Create(account,"SoloMission"u8.ToArray(),template)!=0) throw new InvalidDataException("mission selection fixture");
+        var role=store.Characters(account.Id).Single();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host=new ServerHost(source,directory,TextWriter.Null,clock);
+        async Task<NativeNetworkRecoverySelfTest.Client> Select()
+        {
+            var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await client.Login(account.Login);await client.Select();return client;
+        }
+        WorldPvpMissions VerifyNotice(NativeNetworkRecoverySelfTest.Client client,int start)
+        {
+            var saved=store.LoadCharacter(account.Id,role.Id,template,source).State.PvpMissions
+                ?? throw new InvalidDataException("选角后没有持久化决斗任务");
+            var notices=client.Seen.Skip(start).Where(p=>p.Class==0 && p.Id==320).ToArray();
+            if(notices.Length!=1 || !notices[0].Body.AsSpan().StartsWith(resources.PvpMissions.Packet(saved)))
+                throw new InvalidDataException("决斗任务通知与已提交的存档不符");
+            return saved;
+        }
+        void SetProgress(int kind,int amount)
+        {
+            var result=store.GmPvpMission(role,resources,NativeGmOperation.Mission,kind,amount);
+            if(result.Missions.Active[kind].Current!=amount) throw new InvalidDataException("设置隔离任务进度失败");
+        }
+        await using var first=await Select();
+        var initial=VerifyNotice(first,0);
+        if(!initial.Active.ContainsKey(1) || initial.Active[18].Id!=101 || initial.Active[23].Id!=106 ||
+            initial.Active.ContainsKey(6)) throw new InvalidDataException("首次选角的常规、每日或段位任务不符");
+        await first.DisposeAsync();
+        SetProgress(1,3);SetProgress(18,2);
+        await using var same=await Select();
+        var retained=VerifyNotice(same,0);
+        if(retained.Active[1].Current!=3 || retained.Active[18].Current!=2 ||
+            !retained.Active.Values.Select(m=>m.Id).Order().SequenceEqual(initial.Active.Values.Select(m=>m.Id).Order()))
+            throw new InvalidDataException("同日重登改变了任务进度或重抽了任务");
+        int mark=same.Seen.Count;
+        clock.Advance(3000);
+        await same.Send(439,[]);await same.ReadUntil(1,439);
+        var online=VerifyNotice(same,mark);
+        if(online.Active[18].Current!=0 || online.Active[1].Current!=3) throw new InvalidDataException("在线日切没有保留常规或重置每日任务");
+        await same.DisposeAsync();
+        SetProgress(18,2);
+        clock.Advance(86400000);
+        await using var offline=await Select();
+        var next=VerifyNotice(offline,0);
+        if(next.Active[18].Current!=0 || next.Active[1].Current!=3) throw new InvalidDataException("离线跨日选角未正确重置任务");
+        Console.WriteLine("PASS town mission selection: fresh character, same-day progress, online and offline fatigue-day rollover, NOTI320 and SQLite agree");
+        await offline.DisposeAsync();
+        var repeated=store.GmPvpMission(role,resources,NativeGmOperation.ClearMissionKind,8,0);
+        int repeatId=next.Active[8].Id;
+        if(!repeated.Cleared || !repeated.Missions.Cleared.Contains(repeatId) ||
+            !repeated.Missions.Active.TryGetValue(8,out var issued) || issued.Id!=repeatId || issued.Current!=0)
+            throw new InvalidDataException($"可重复任务 {repeatId} 完成后应再次发放同一段位的任务");
+        var daily=store.GmPvpMission(role,resources,NativeGmOperation.ClearMissionKind,18,0);
+        if(!daily.Cleared || daily.Missions.Active.ContainsKey(18)) throw new InvalidDataException("完成的每日任务不应当场重发");
+        var promoted=store.GmSetPvpGrade(role,resources,10);
+        await using var afterPromotion=await Select();
+        var available=VerifyNotice(afterPromotion,0);
+        if(available.Active.ContainsKey(18) || available.Active.GetValueOrDefault(30)?.Id!=60)
+            throw new InvalidDataException("10 段选角应取得尚未完成前置的跨频道任务 60，并保留当日每日任务完成状态");
+        await afterPromotion.DisposeAsync();
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString());
+        db.Open();using var cmd=db.CreateCommand();
+        cmd.CommandText="UPDATE character_world_state SET document=json_set(document,'$.PvpMissions.Active',json('{}'),'$.PvpMissions.Cleared',json('[56,101]')) WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$id",promoted.Character.Id);
+        if(cmd.ExecuteNonQuery()!=1) throw new InvalidDataException("设置只有完成位的旧角色失败");
+        await using var old=await Select();
+        var repaired=VerifyNotice(old,0);
+        if(!repaired.Active.ContainsKey(1) || repaired.Active.ContainsKey(18) || repaired.Active.ContainsKey(30) ||
+            !repaired.Cleared.SequenceEqual(new[]{56,101})) throw new InvalidDataException("旧角色补发时没有保留完成位或误发跨频道任务");
+        Console.WriteLine($"PASS repeatable mission {repeatId}, cleared daily held until reset, grade 10 mission 60 and cleared-only old save");
+    }
+
+    internal static async Task RefillStacks(NativePvfArchive source,string directory)
+    {
+        const int id=10093393;
+        var template=CharacterTemplates.Load(source)[0];
+        var item=NativeItemCatalog.For(source).Get(id);
+        string live=Path.Combine(directory,"refill.pvf"), next=Path.Combine(directory,"next.pvf");
+        void Publish(int limit)
+        {
+            NativePvfFixture.Write(source,next,new Dictionary<string,byte[]> {
+                [item.Resource]=NativePvfFixture.SetIntegerTags(source,item.Resource,new Dictionary<string,int>{{"[stack limit]",limit}})
+            });
+            File.Move(next,live,true);
+        }
+        Publish(2);
+        var clock=new Clock {Now=new DateTimeOffset(2029,12,20,7,0,0,TimeSpan.FromHours(8))};
+        var store=new LocalStore(Path.Combine(directory,"native85.db"),clock);
+        var account=store.Login("daily-stacks",20,1);
+        if(store.Create(account,"DailyStacks"u8.ToArray(),template)!=0) throw new InvalidDataException("daily stack fixture");
+        var role=store.Characters(account.Id).Single();
+        WorldItem[] Stacks()=>store.LoadCharacter(account.Id,role.Id,template,source).State.Items
+            .Where(i=>i.ItemId==id && i.Location=="main").OrderBy(i=>i.Slot).ToArray();
+        using var archive=new NativePvfArchive(live);
+        await using var host=new ServerHost(archive,directory,TextWriter.Null,clock);
+        archive.Dispose();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var channel=LocalChannelTable.Channels.Single(c=>c.ChannelId==11);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await client.Login(account.Login);await client.Select();
+        async Task Tick(int limit,params int[] expected)
+        {
+            int mark=client.Seen.Count;
+            clock.Now=clock.Now.AddDays(1);
+            await client.Send(439,[]);await client.ReadUntil(1,439);
+            var stacks=Stacks();
+            if(!stacks.Select(i=>i.Count).SequenceEqual(expected) || stacks.Any(i=>i.StackLimit!=limit))
+                throw new InvalidDataException($"daily refill at PVF limit {limit}: {string.Join(',',stacks.Select(i=>i.Count))}");
+            foreach(var stack in stacks)
+                if(!client.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id==14 && p.Body[0]==0 &&
+                    BitConverter.ToUInt16(p.Body,3)==stack.Slot && BitConverter.ToInt32(p.Body,5)==id &&
+                    BitConverter.ToInt32(p.Body,9)==stack.Count)) throw new InvalidDataException("missing refreshed daily stack slot");
+        }
+        await Tick(2,2,1);
+        await Tick(2,2,1);
+        Publish(1);await Tick(1,1,1,1);
+        Publish(4);await Tick(4,3);
+        await client.DisposeAsync();
+        await using var login=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await login.Login(account.Login);await login.Select();
+        if(Stacks() is not [{ Count:3, StackLimit:4 }]) throw new InvalidDataException("daily stack lost on relog");
+        // Only one empty quest slot for a three-item grant at a limit of two.
+        await login.DisposeAsync();
+        Publish(2);
+        using var small=new NativePvfArchive(live);
+        var saved=store.LoadCharacter(account.Id,role.Id,template,small).State;
+        var page=item.StorageSlots(saved.InventoryCapacity).ToArray();
+        var filler=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(small).Get(3080),1,0);
+        var filled=saved.Items.Where(i=>i.Location!="main" || !page.Contains(i.Slot)).Concat(
+            page.Skip(1).Select(slot=>filler with {Slot=slot})).ToArray();
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString());
+        db.Open();using var cmd=db.CreateCommand();
+        cmd.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(saved with {Items=filled}));
+        cmd.Parameters.AddWithValue("$id",role.Id);cmd.ExecuteNonQuery();
+        clock.Now=clock.Now.AddDays(1);
+        await using var full=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await full.Login(account.Login);await full.Select();
+        if(Stacks().Length!=0) throw new InvalidDataException("daily refill partially granted with one free slot");
+        Console.WriteLine("PASS daily refill: live PVF stack limits 2/1/4, slot notices, repeat day, relog and atomic full-page refusal");
+    }
+
     internal static async Task Run(NativePvfArchive source, string directory)
     {
+        await VerifySelectionMissions(source,Path.Combine(directory,"selection-missions"));
         await VerifyScriptRefill(source,Path.Combine(directory,"refill"));
         await VerifyTimedTitles(source,Path.Combine(directory,"timed-titles"));
         const string script = "etc/chn_servercheckschedule.etc";
+        var sourceSchedule=source.Tokens(script);
+        int altarRow=Enumerable.Range(0,sourceSchedule.Count-9).First(i=>
+            sourceSchedule[i].Text=="[schedule]" && sourceSchedule[i+1].Integer==0
+            && sourceSchedule[i+2].Integer==4 && sourceSchedule[i+3].Integer==10);
         string pvf = Path.Combine(directory,"schedule.pvf");
-        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>());
+        byte[] altarWindow=NativePvfFixture.ChangeToken(source,script,sourceSchedule[altarRow+8],
+            NativePvfFixture.StringIndex(source,"13:59:59"));
+        const int bossTower=3505;
+        string towerScript=NativeDungeonCatalog.For(source).Get(bossTower).Resource;
+        byte[] towerWindow=NativePvfFixture.ChangeStringAfter(source,towerScript,"[schedule]",6,"13:59:59");
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[script]=altarWindow,[towerScript]=towerWindow});
         using var archive = new NativePvfArchive(pvf);
         var clock = new Clock();
         var store = new LocalStore(Path.Combine(directory,"native85.db"));
         var template = CharacterTemplates.Load(source)[0];
         var account = store.Login("schedule",20,0);
         if (store.Create(account,"Calendar"u8.ToArray(),template) != 0) throw new InvalidDataException("Schedule fixture");
+        var role=store.Characters(account.Id).Single();
+        store.SetTutorialFlag(account.Id,role.Id,31);
+        var tower=NativeDungeonCatalog.For(source).Get(bossTower);
+        var stages=new NativeDeathTowerStages(source);
+        for(int stage=1;stage<=tower.BossTowerStages.Count;stage++)
+        {
+            uint seed=checked((uint)stage);
+            int roll=new NativeLibcRandom(seed).GetRandInt(10000);
+            int cumulative=0;
+            ushort expectedMap=tower.BossTowerStages[stage].First(candidate=>(cumulative+=candidate.Weight)>roll).Map;
+            var prepared=stages.Prepare(bossTower,stage,new NativeLibcRandom(seed));
+            if(prepared.Map!=expectedMap || prepared.Stage!=stage || prepared.Monsters.Count==0 ||
+                !NativeMapCatalog.For(source).BelongsToDungeon(prepared.Map,bossTower))
+                throw new InvalidDataException($"首领塔第 {stage} 层预期地图 {expectedMap}，实际 {prepared.Map}");
+        }
+        var ticket=tower.RequiredItem!.Value;
+        var grant=store.PickupMonsterStackable(account.Id,role.Id,template,source,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(ticket.Id),ticket.Count,0));
+        if(grant.Error!=0) throw new InvalidDataException("首领塔门票夹具发放失败");
+        var towns=NativeTownCatalog.For(source);
+        var gate=(from town in towns.Towns.Values from area in town.Areas.Values
+            where NativeWorldMapCatalog.For(source).AtArea(towns,town.Id,area.Id)?.HasDungeon(bossTower)==true
+            select (Town:town,Area:area)).First();
+        var state=grant.Loaded.State;
+        var cleared=(byte[])state.ClearedQuests.Clone();
+        foreach(int id in (gate.Town.JobPermissions.GetValueOrDefault(role.Job)??gate.Town.Permission).CompletedQuests) cleared[id]=1;
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open();using var cmd=db.CreateCommand();
+            cmd.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$id",role.Id);
+            cmd.Parameters.AddWithValue("$level",tower.MinimumRequiredLevel-1);
+            cmd.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(state with {Village=gate.Town.Id,ClearedQuests=cleared}));
+            if(cmd.ExecuteNonQuery()!=2) throw new InvalidDataException("设置首领塔入口城镇失败");
+        }
         using var log = new StringWriter();
         await using var host = new ServerHost(archive,directory,log,clock);
         archive.Dispose();
@@ -188,29 +386,293 @@ internal static class NativeDailyScheduleSelfTest
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login); await client.Select();
         await client.Send(13,[]); await client.ReadUntil(1,13);
-        static void Check(byte[] body, int state, int seconds)
+        static void CheckWindow(IEnumerable<NativePacket> packets,int kind,int id,int state,int seconds)
         {
-            var r = new PacketReader(body);
-            if (r.I32() != 4 || r.I32() != state || r.I32() != 10 || r.I32() != seconds)
-                throw new InvalidDataException("Daily schedule notice " + Convert.ToHexString(body));
+            var matches=packets.Where(p=>p.Class==0 && p.Id==554).Select(p=>
+            {
+                var r=new PacketReader(p.Body);return (Kind:r.I32(),State:r.I32(),Id:r.I32(),Seconds:r.I32());
+            }).Where(row=>row.Kind==kind && row.Id==id).ToArray();
+            if(matches.Length!=1 || matches[0].State!=state || matches[0].Seconds!=seconds)
+                throw new InvalidDataException($"Daily schedule {kind}/{id} expected {state}/{seconds}, received {string.Join(',',matches)}");
         }
-        Check(client.Seen.Single(p => p.Class == 0 && p.Id == 554).Body,2,0);
+        CheckWindow(client.Seen,4,10,2,0);
+        CheckWindow(client.Seen,0,bossTower,2,0);
+        var move=NativeTownDirectionWireSelfTest.Area((byte)gate.Area.Id,5);
+        move[0]=checked((byte)gate.Town.Id);
+        async Task OpenSelector(NativeNetworkRecoverySelfTest.Client player)
+        {
+            await player.Send(36,move);await player.Send(439,[]);await player.ReadUntil(1,439);
+            await player.Send(15,[]);await player.ReadUntil(0,27);
+        }
+        async Task ExpectTowerDenial(NativeNetworkRecoverySelfTest.Client player,int reason,int expectedTickets)
+        {
+            using var request=new PacketWriter();request.U16(bossTower);request.Byte((byte)tower.FixedDifficulty!.Value);request.Byte(0);request.Byte(0);
+            await player.Send(16,request.ToArray());
+            var denied=new PacketReader((await player.ReadUntil(1,16)).Body);
+            byte result=denied.Byte();int actualReason=denied.I32();
+            if(result!=0 || actualReason!=reason || reason==17 && denied.Byte()!=0)
+                throw new InvalidDataException($"首领塔入场预期原因 {reason}，实际 {result}/{actualReason}");
+            denied.EndWithCipherTail();
+            var loaded=store.LoadCharacter(account.Id,role.Id,template,source);
+            if(loaded.State.Items.Where(i=>i.ItemId==ticket.Id).Sum(i=>i.Count)!=expectedTickets)
+                throw new InvalidDataException("拒绝入塔后门票数量改变");
+            await player.Send(132,[]);await player.Send(439,[]);await player.ReadUntil(1,439);
+        }
+        await OpenSelector(client);
+        await ExpectTowerDenial(client,14,ticket.Count);
         async Task Tick(DateTimeOffset date)
         {
             clock.Now = date;
-            await client.Send(13,[]);
-            await client.ReadUntil(1,13);
+            await client.Send(439,[]);
+            await client.ReadUntil(1,439);
         }
+        int mark=client.Seen.Count;
         await Tick(clock.Now.AddMinutes(1));
-        Check(client.Seen.Last(p => p.Class == 0 && p.Id == 554).Body,0,0);
-        var tokens = source.Tokens(script);
-        var time = tokens.First(t => t.Type == 7 && t.Text == "13:59:59");
+        CheckWindow(client.Seen.Skip(mark),4,10,0,0);
+        CheckWindow(client.Seen.Skip(mark),0,bossTower,0,0);
+        await OpenSelector(client);
         string replacement = Path.Combine(directory,"next.pvf");
-        var extended = NativePvfFixture.ChangeToken(source,script,time,NativePvfFixture.StringIndex(source,"19:59:59"));
-        NativePvfFixture.Write(source,replacement,new Dictionary<string,byte[]> { [script] = extended });
+        byte[] extended=NativePvfFixture.ChangeToken(source,script,sourceSchedule[altarRow+8],
+            NativePvfFixture.StringIndex(source,"19:59:59"),altarWindow);
+        var reopened=NativePvfFixture.ChangeStringAfter(source,towerScript,"[schedule]",6,"19:59:59");
+        const string goldRules="etc/goldlimitbylevel.etc";
+        var goldTokens=source.Tokens(goldRules);
+        int capLevel=tower.MinimumRequiredLevel;
+        int capAt=NativePvfSections.FindUnique(goldTokens,goldRules,"[gold limit from level]")+1;
+        int limitRow=Enumerable.Range(0,100).Select(n=>capAt+2*n).Single(n=>goldTokens[n].Integer==capLevel+1);
+        int startingLimit=NativeGoldLimits.Load(source).AtLevel(capLevel),limit=startingLimit+100;
+        var newLimits=NativePvfFixture.ChangeToken(source,goldRules,goldTokens[limitRow+1],checked((uint)limit));
+        NativePvfFixture.Write(source,replacement,new Dictionary<string,byte[]> { [script] = extended,[towerScript]=reopened,[goldRules]=newLimits });
         File.Move(replacement,pvf,true);
+        mark=client.Seen.Count;
         await Tick(clock.Now.AddMinutes(1));
-        Check(client.Seen.Last(p => p.Class == 0 && p.Id == 554).Body,1,21539);
+        CheckWindow(client.Seen.Skip(mark),4,10,1,21539);
+        CheckWindow(client.Seen.Skip(mark),0,bossTower,1,21539);
+        // The clock notification follows the new archive while CMD15 still owns its closed schedule.
+        await ExpectTowerDenial(client,21,ticket.Count);
+        await OpenSelector(client);
+        await ExpectTowerDenial(client,14,ticket.Count);
+        await client.DisposeAsync();
+        using(var live=new NativePvfResources(pvf,1)) store.GmSetLevel(role,tower.MinimumRequiredLevel,live);
+        var sold=store.SellNpcItem(account.Id,role.Id,template,source,new(0,(short)grant.DestinationSlot,checked((short)ticket.Count),0));
+        if(sold.Error!=0) throw new InvalidDataException($"移除隔离角色的测试门票失败 {sold.Error}");
+        await using var qualified=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await qualified.Login(account.Login);await qualified.Select();
+        await OpenSelector(qualified);
+        await ExpectTowerDenial(qualified,17,0);
+        var newTickets=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(ticket.Id),ticket.Count*2,0);
+        if(store.PickupMonsterStackable(account.Id,role.Id,template,source,newTickets).Error!=0)
+            throw new InvalidDataException("发放两次入场所需门票失败");
+        await OpenSelector(qualified);
+        using var enter=new PacketWriter();enter.U16(bossTower);enter.Byte((byte)tower.FixedDifficulty!.Value);enter.Byte(0);enter.Byte(0);
+        var frame=qualified.Encode(16,enter.ToArray());
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open();using var fault=db.CreateCommand();
+            fault.CommandText="CREATE TRIGGER fail_boss_entry BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'isolated tower entry failure'); END";
+            fault.ExecuteNonQuery();
+            await qualified.Write(frame);
+            var failed=(await qualified.ReadUntil(1,16)).Body;
+            var afterFailure=store.LoadCharacter(account.Id,role.Id,template,source);
+            if(!failed.AsSpan().StartsWith(new byte[]{0,21}) || afterFailure.State.Items.Single(i=>i.ItemId==ticket.Id).Count!=newTickets.Count ||
+                qualified.Seen.Any(p=>p.Class==0 && p.Id is 542 or 543))
+                throw new InvalidDataException("首领塔扣票失败却开始楼层或改变库存");
+            fault.CommandText="DROP TRIGGER fail_boss_entry";fault.ExecuteNonQuery();
+        }
+        await qualified.Write(frame);await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+        var header=qualified.Seen.LastOrDefault(p=>p.Class==0 && p.Id==542)
+            ?? throw new InvalidDataException("首领塔合格单人入场缺少 NOTI542");
+        var start=new PacketReader(header.Body);
+        if(start.I32()!=bossTower || start.U16()!=8 || start.Byte()!=0 || start.Byte()!=0) throw new InvalidDataException("首领塔单人开场字段错误");
+        var floor=new PacketReader(qualified.Seen.Single(p=>p.Class==0 && p.Id==543).Body);
+        if(floor.U16()!=1 || (floor.I32() & 0x40000)!=0 || floor.U16()!=25044 || floor.Byte()!=3)
+            throw new InvalidDataException("首领塔第一层地图/种子/数量错误");
+        var monsters=new[]{64524,64530,64524};
+        var uids=new HashSet<ushort>();
+        for(int index=0;index<monsters.Length;index++)
+            if(floor.I32()!=index || !uids.Add(floor.U16()) || floor.U16()!=monsters[index] ||
+                floor.Byte()!=68 || floor.Byte()!=0 || floor.Byte()!=0 || floor.Byte()!=0)
+                throw new InvalidDataException($"首领塔第一层怪物 {index} 错误");
+        if(floor.Byte()!=0) throw new InvalidDataException("首层未配置地图物品");
+        floor.EndWithCipherTail();
+        await qualified.Write(frame);await qualified.Send(37,new byte[8]);await qualified.ReadUntil(1,37);await qualified.ReadUntil(0,30);
+        var beforeFight=store.LoadCharacter(account.Id,role.Id,template,source).State;
+        int fragmentCount=beforeFight.Items.Where(i=>i.Location=="main" && i.ItemId==2749094).Sum(i=>i.Count);
+        var moveFloor=NativeNetworkGlobalTutorialSelfTest.Move(0,0);
+        await qualified.Send(45,moveFloor);await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+        if(qualified.Seen.Count(p=>p.Class==0 && p.Id==543)!=1) throw new InvalidDataException("首领塔有怪物时提前换层");
+        foreach(ushort uid in uids)
+        {
+            int killMark=qualified.Seen.Count;
+            var deathFrame=qualified.Encode(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,suppressDrops:false));
+            if(uid==uids.First())
+            {
+                using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString());
+                db.Open();using var fault=db.CreateCommand();
+                fault.CommandText="CREATE TRIGGER fail_boss_kill BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'isolated tower kill failure'); END";
+                fault.ExecuteNonQuery();
+                await qualified.Write(deathFrame);
+                var failed=await qualified.ReadUntil(1,39);
+                if(!failed.Body.AsSpan().StartsWith(new byte[]{0,19}) || qualified.Seen.Skip(killMark).Any(p=>p.Class==0 && p.Id==38) ||
+                    store.LoadCharacter(account.Id,role.Id,template,source).State.Experience!=beforeFight.Experience)
+                    throw new InvalidDataException("首领塔击杀回滚后经验或地面物品已改变");
+                fault.CommandText="DROP TRIGGER fail_boss_kill";fault.ExecuteNonQuery();
+            }
+            await qualified.Write(deathFrame);await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+            var death=qualified.Seen.Skip(killMark).SingleOrDefault(p=>p.Class==0 && p.Id==38)
+                ?? throw new InvalidDataException("首领塔首层击杀没有返回 NOTI38");
+            var killed=new PacketReader(death.Body);
+            if(killed.U16()!=uid || killed.Byte()!=1) throw new InvalidDataException("首层怪物独立掉落数量错误");
+            ushort drop=killed.U16();
+            if(killed.I32()!=2749094) throw new InvalidDataException("首层怪物独立掉落物品错误");
+            var paid=store.LoadCharacter(account.Id,role.Id,template,source).State;
+            await qualified.Write(deathFrame);await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+            if(paid.Experience<=beforeFight.Experience || store.LoadCharacter(account.Id,role.Id,template,source).State.Experience!=paid.Experience ||
+                qualified.Seen.Skip(killMark).Count(p=>p.Class==0 && p.Id==38)!=1) throw new InvalidDataException("首领塔击杀重放改变了经验或重复发放掉落");
+            beforeFight=paid;
+            byte[] pickup=new byte[16];System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pickup,drop);
+            await qualified.Send(43,pickup);if((await qualified.ReadUntil(1,43)).Body[0]!=1) throw new InvalidDataException("首领塔碎片拾取失败");
+        }
+        await qualified.Send(45,moveFloor);
+        var second=new PacketReader((await qualified.ReadUntil(0,543)).Body);
+        if(second.U16()!=2) throw new InvalidDataException("清层后未进入第二层");
+        _=second.I32();ushort secondMap=second.U16();
+        if(!tower.BossTowerStages[2].Any(choice=>choice.Map==secondMap)) throw new InvalidDataException("第二层地图不在该层 PVF 权重表");
+        for(int stage=2;stage<=tower.BossTowerStages.Count;stage++)
+        {
+            var occupants=new List<ushort>();
+            int count=second.Byte();
+            for(int row=0;row<count;row++)
+            {
+                _=second.I32();occupants.Add(second.U16());_=second.U16();second.Bytes(4);
+            }
+            if(occupants.Count==0 || second.Byte()!=0) throw new InvalidDataException($"首领塔第 {stage} 层地图记录不符");
+            await qualified.Send(37,new byte[8]);await qualified.ReadUntil(1,37);await qualified.ReadUntil(0,30);
+            foreach(var occupant in occupants)
+            {
+                await qualified.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(occupant,suppressDrops:false));
+                var dead=await qualified.ReadUntil(0,38);
+                if(BitConverter.ToUInt16(dead.Body)!=occupant) throw new InvalidDataException("首领塔后续层怪物 UID 不符");
+            }
+            if(stage==tower.BossTowerStages.Count) break;
+            await qualified.Send(45,moveFloor);
+            second=new PacketReader((await qualified.ReadUntil(0,543)).Body);
+            if(second.U16()!=stage+1) throw new InvalidDataException("首领塔后续层号错误");
+            _=second.I32();secondMap=second.U16();
+            if(!tower.BossTowerStages[stage+1].Any(c=>c.Map==secondMap)) throw new InvalidDataException("首领塔后续层地图与 PVF 不符");
+        }
+        var finalOwner=store.LoadCharacter(account.Id,role.Id,template,source);
+        var receipt=finalOwner.State.PendingDeathTower ?? throw new InvalidDataException("首领塔末次击杀没有在同笔事务保存结算奖励");
+        if(receipt.Reward.Prizes.Length!=10 || receipt.Reward.Experience<=0) throw new InvalidDataException("首领塔末层奖励数量或经验错误");
+        clock.Now=clock.Now.AddSeconds(5);
+        await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+        var preview=new PacketReader(qualified.Seen.Single(p=>p.Class==0 && p.Id==544).Body);
+        if(preview.I32()!=receipt.Reward.Experience || preview.Byte()!=receipt.Reward.Prizes.Length) throw new InvalidDataException("首领塔奖励预览错误");
+        foreach(var prize in receipt.Reward.Prizes)
+            if(preview.I32()!=prize.Id || preview.I32()!=prize.Amount) throw new InvalidDataException("首领塔奖励预览与已提交凭据不符");
+        preview.EndWithCipherTail();
+        var settled=store.LoadCharacter(account.Id,role.Id,template,source);
+        if(qualified.Seen.Single(p=>p.Class==0 && p.Id==545).Body[0]!=1 || settled.State.PendingDeathTower!=null ||
+            settled.State.Experience!=finalOwner.State.Experience+receipt.Reward.Experience ||
+            settled.State.Money-finalOwner.State.Money!=receipt.Reward.Prizes.Where(p=>p.Id==0).Sum(p=>p.Amount))
+            throw new InvalidDataException("首领塔终局入账或再次挑战状态错误");
+        foreach(var items in receipt.Reward.Prizes.Where(p=>p.Id>0).GroupBy(p=>p.Id))
+            if(settled.State.Items.Where(i=>i.ItemId==items.Key).Sum(i=>i.Count)-finalOwner.State.Items.Where(i=>i.ItemId==items.Key).Sum(i=>i.Count)!=
+                items.Sum(p=>p.Item!.Count)) throw new InvalidDataException("首领塔预览道具未到账");
+        int returnMark=qualified.Seen.Count;
+        clock.Now=clock.Now.AddSeconds(20);
+        await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+        if(!qualified.Seen.Skip(returnMark).Any(p=>p.Class==0 && p.Id==24)) throw new InvalidDataException("结算后没有限时回城");
+        if(store.LoadCharacter(account.Id,role.Id,template,source).State.Items.Where(i=>i.Location=="main" && i.ItemId==2749094).Sum(i=>i.Count)!=fragmentCount+3)
+            throw new InvalidDataException("回城后首领塔实际掉落的三份碎片未持久化");
+        if(store.LoadCharacter(account.Id,role.Id,template,source).State.Items.Single(i=>i.ItemId==ticket.Id).Count!=ticket.Count ||
+            qualified.Seen.Count(p=>p.Class==0 && p.Id==542)!=1)
+            throw new InvalidDataException("首领塔入场重放、加载或回城重复扣票");
+        await OpenSelector(qualified);
+        await qualified.Send(16,enter.ToArray());await qualified.ReadUntil(0,543);
+        await qualified.Send(37,new byte[8]);await qualified.ReadUntil(1,37);await qualified.ReadUntil(0,30);
+        await qualified.Send(40,[1,0,2,0]);await qualified.ReadUntil(0,32);
+        var loss=store.LoadCharacter(account.Id,role.Id,template,source);
+        var pendingLoss=loss.State.PendingDeathTower ?? throw new InvalidDataException("首领塔首层死亡没有保存结算");
+        if(pendingLoss.Reward.Prizes.Length!=1) throw new InvalidDataException("首层失败奖励数未取自 PVF");
+        await qualified.DisposeAsync();
+        // Keep the real defeat receipt and add an identified equipment attachment to exercise a full-page payout deterministically.
+        var catalog=NativeItemCatalog.For(source);
+        var equipment=catalog.Get(100260012);
+        var builder=NativeItemFactory.Standalone;
+        var unclaimed=builder.CreateDefault(equipment,1,0);
+        var occupied=equipment.StorageSlots(loss.State.InventoryCapacity).Concat(Enumerable.Range(3,6)).ToHashSet();
+        var packed=loss.State.Items.Where(i=>i.Location!="main" || !occupied.Contains(i.Slot)).Concat(
+            occupied.Select(slot=>builder.CreateDefault(catalog.Get(slot<=8 ? 1055 : 100260012),1,slot))).ToArray();
+        var artifact=builder.CreateDefault(catalog.Get(64505),1,0);
+        packed=[..packed,..Enumerable.Range(140,48).Select(slot=>artifact with {Location="creature",Slot=slot})];
+        // This fixture tests the already-committed payout, independently of the probabilistic equipment draw.
+        int startingExp=NativeCharacterInitialData.LevelExperience(source,capLevel+1)-1;
+        int headroom=limit-startingLimit+3;
+        var artifactPrize=new DeathTowerPrize(artifact.ItemId,artifact.WireAddInfo,artifact);
+        var mailReceipt=pendingLoss with {Reward=pendingLoss.Reward with {Prizes=[new(0,headroom+7,null),new(0,7,null),new(unclaimed.ItemId,unclaimed.WireAddInfo,unclaimed),artifactPrize,artifactPrize]}};
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open();using var seed=db.CreateCommand();
+            seed.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            seed.Parameters.AddWithValue("$id",role.Id);
+            seed.Parameters.AddWithValue("$level",capLevel);
+            seed.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(loss.State with {Experience=startingExp,Money=startingLimit-3,Items=packed,PendingDeathTower=mailReceipt}));
+            if(seed.ExecuteNonQuery()!=2) throw new InvalidDataException("设置满页首领塔已承诺奖励失败");
+        }
+        NativePvfFixture.Write(source,replacement,new Dictionary<string,byte[]>());File.Move(replacement,pvf,true);
+        for(int loginIndex=0;loginIndex<2;loginIndex++)
+        {
+            await using var reconnect=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await reconnect.Login(account.Login);await reconnect.Select();
+            await reconnect.Send(439,[]);await reconnect.ReadUntil(1,439);
+            var warnings=reconnect.Seen.Where(p=>p.Class==0 && p.Id==51).Select(p=>new PacketReader(p.Body)).ToArray();
+            if(warnings.Length!=(loginIndex==0 ? 2 : 0)) throw new InvalidDataException($"首领塔重登 {loginIndex+1} 金币上限提示数实际 {warnings.Length}");
+            if(loginIndex==0)
+            {
+                foreach(var (packet,requested,credited) in new[]{(warnings[0],headroom+7,headroom),(warnings[1],7,0)})
+                {
+                    if(packet.Byte()!=0 || packet.I32()!=requested || packet.I32()!=credited)
+                        throw new InvalidDataException("首领塔金币提示原因、请求或实发数错误");
+                    packet.EndWithCipherTail();
+                }
+            }
+            var after=store.LoadCharacter(account.Id,role.Id,template,source).State;
+            if(after.PendingDeathTower!=null || after.Experience!=startingExp+pendingLoss.Reward.Experience ||
+                after.Money!=limit ||
+                after.Items.Any(i=>i.ItemId==ticket.Id)) throw new InvalidDataException("跨 PVF 重登补发首领塔奖励不一致");
+            var sent=store.MailPage(account.Id,role.Id,clock.Now.ToUnixTimeSeconds(),new(),false).Rows.Single(m=>m.Item?.Identity==unclaimed.Identity);
+            if(sent.Item?.ItemId!=unclaimed.ItemId || after.Items.Any(i=>i.Identity==unclaimed.Identity))
+                throw new InvalidDataException("满包首领塔奖品的实例未唯一保存在邮件中");
+            var artifactMail=store.MailPage(account.Id,role.Id,clock.Now.ToUnixTimeSeconds(),new(),false).Rows.Single(m=>m.Item?.ItemId==artifact.ItemId);
+            if(after.Items.Count(i=>i.Location=="creature" && i.ItemId==artifact.ItemId)!=49)
+                throw new InvalidDataException("首领塔宠物装备没有进入最后一个空位");
+            await reconnect.Send(95,BitConverter.GetBytes(artifactMail.Id));
+            if(!(await reconnect.ReadUntil(1,95)).Body.AsSpan().StartsWith(new byte[]{0,4}))
+                throw new InvalidDataException("满宠物装备栏领取邮件应保留附件");
+            if(loginIndex==1)
+            {
+                using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString());
+                db.Open();using var free=db.CreateCommand();
+                free.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                free.Parameters.AddWithValue("$id",role.Id);
+                free.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(after with {Items=after.Items.Where(i=>!(i.Location=="creature" && i.Slot==140)).ToArray()}));
+                free.ExecuteNonQuery();
+                int claimMark=reconnect.Seen.Count;
+                await reconnect.Send(95,BitConverter.GetBytes(artifactMail.Id));
+                if((await reconnect.ReadUntil(1,95)).Body[0]!=1 || !reconnect.Seen.Skip(claimMark).Any(p=>p.Class==0 && p.Id==14 &&
+                    p.Body[0]==7 && BitConverter.ToUInt16(p.Body,3)==140 && BitConverter.ToInt32(p.Body,5)==artifact.ItemId))
+                    throw new InvalidDataException("宠物装备邮件领取后缺少宠物栏更新");
+                await reconnect.Send(95,BitConverter.GetBytes(artifactMail.Id));
+                if((await reconnect.ReadUntil(1,95)).Body[0]!=0 || store.LoadCharacter(account.Id,role.Id,template,source).State.Items
+                    .Count(i=>i.Location=="creature" && i.ItemId==artifact.ItemId)!=49)
+                    throw new InvalidDataException("已领取宠物装备重复入库");
+            }
+        }
+        Console.WriteLine("PASS boss tower settlement: ten final slots, EXP and items paid once, 20-second return; floor-one defeat and exactly-once recovery after PVF replacement");
+        Console.WriteLine("PASS boss tower single entry: rollback and retry, 542/543 map 25044, three 16-bit monster IDs, load, replay and one ticket after return");
+        Console.WriteLine("PASS boss tower combat: kill rollback/retry, three persisted fragments, no duplicate experience, encrypted clear of all eight floors");
+        Console.WriteLine("PASS boss tower 3505: DGN schedule opens, closes and reloads; CMD16 eligibility and missing ticket preserve inventory");
         Console.WriteLine("PASS weekend altar schedule, selected-character notice, minute boundary and hot replacement of active window");
     }
 
@@ -243,12 +705,18 @@ internal static class NativeDailyScheduleSelfTest
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(1));
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,ChannelCatalog.Enabled(source).Single(c=>c.ChannelId==11),deadline.Token);
         await client.Login(account.Login);await client.Select();
+        // The legacy fixture ends these grants in 2014; the VM variants extend them to 2030.
+        // Reaching the end stops future grants and preserves quantities already delivered.
+        var initialRefills=NativeDailyItemRules.For(source).ActiveRefills(clock.Now.ToUnixTimeSeconds()).ToDictionary(r=>r.Id,r=>r.Count);
         void Counts(int first,int second)
         {
             var bag=Load().Items.Where(i=>i.Location=="main").ToArray();
             int Count(int id)=>bag.Where(i=>i.ItemId==id).Sum(i=>i.Count);
-            if(Count(helix)!=first || Count(dragon)!=second || Count(10086504)!=0 || Count(10086544)!=0)
+            if(Count(helix)!=first || Count(dragon)!=second)
                 throw new InvalidDataException($"PVF daily grants: expected {first}/{second}, found {Count(helix)}/{Count(dragon)}");
+            foreach(int id in new[]{10086504,10086544})
+                if(Count(id)!=initialRefills.GetValueOrDefault(id))
+                    throw new InvalidDataException($"PVF daily grant {id}: expected {initialRefills.GetValueOrDefault(id)}, found {Count(id)}");
         }
         Counts(3,3);
         byte[] table=NativePvfFixture.ChangeAfter(source,resource,"[refill item]",2,5);
@@ -323,12 +791,27 @@ internal static class NativeDailyScheduleSelfTest
         Directory.CreateDirectory(directory);
         const int limited=26526,longerTerm=26527,permanent=26001,sharedTitle=26076;
         var deadline=new DateTimeOffset(2026,12,12,0,0,0,TimeSpan.FromHours(8));
+        const string periodTag="[usable period]";
+        var originalItems=NativeItemCatalog.For(source);
+        var titleChanges=new Dictionary<string,byte[]>();
+        uint periodIndex=NativePvfFixture.EnsureString(source,titleChanges,periodTag);
+        void AddPeriod(int id,int days)=>titleChanges[originalItems.Get(id).Resource]=
+            NativePvfFixture.AppendIntegerSection(source.Read(originalItems.Get(id).Resource),periodIndex,days);
+        AddPeriod(limited,7);AddPeriod(longerTerm,30);AddPeriod(sharedTitle,3);
+        AddPeriod(7583,7);AddPeriod(7833,30);AddPeriod(601000000,30);
+        const string skillTicket="stackable/cash/skilltree_plusitem_event.stk";
+        foreach(string path in new[]{originalItems.Get(28).Resource,skillTicket})
+            titleChanges[path]=NativePvfFixture.SetIntegerTags(source,path,
+                new Dictionary<string,int>{{"[expiration date]",(int)deadline.ToUnixTimeSeconds()}});
+        string initial=Path.Combine(directory,"title-prototypes.pvf");
+        NativePvfFixture.Write(source,initial,titleChanges);
+        using var timedSource=new NativePvfArchive(initial);
         var clock=new Clock {Now=deadline.AddSeconds(-1)};
         string database=Path.Combine(directory,"native85.db");
         var store=new LocalStore(database,clock);
-        var template=CharacterTemplates.Load(source)[0];
-        var items=NativeItemCatalog.For(source);
-        if(items.Get(limited).PeriodDays!=7 || items.Get(longerTerm).PeriodDays!=30 ||
+        var template=CharacterTemplates.Load(timedSource)[0];
+        var items=NativeItemCatalog.For(timedSource);
+        if(items.Get(limited).PeriodDays!=7 || items.Get(longerTerm).PeriodDays!=30 || items.Get(sharedTitle).PeriodDays!=3 ||
             items.Get(permanent) is not {PeriodDays:0,ExpirationDate:0})
             throw new InvalidDataException("Timed and permanent title fixture definitions");
         var factory=new NativeItemFactory(1,42,clock);
@@ -341,7 +824,7 @@ internal static class NativeDailyScheduleSelfTest
             if(store.Create(account,System.Text.Encoding.ASCII.GetBytes(name),template)!=0) throw new InvalidDataException("title fixture creation");
         }
         var roles=store.Characters(account.Id).OrderBy(r=>r.Slot).ToArray();
-        WorldState Read(int index)=>store.LoadCharacter(account.Id,roles[index].Id,template,source).State;
+        WorldState Read(int index)=>store.LoadCharacter(account.Id,roles[index].Id,template,timedSource).State;
         var encoded=NativeItemFactory.EncodeExpiration((int)deadline.ToUnixTimeSeconds());
         using(var cargo=db.CreateCommand())
         {
@@ -350,7 +833,7 @@ internal static class NativeDailyScheduleSelfTest
         }
         foreach(var role in roles)
         {
-            var state=store.LoadCharacter(account.Id,role.Id,template,source).State;
+            var state=store.LoadCharacter(account.Id,role.Id,template,timedSource).State;
             WorldItem Timed(int slot,string location)=>Title(limited,slot,location) with {Durability=encoded};
             var bag=state.Items.Concat(new[]{Timed(42,"main"),Timed(12,"equipment"),Timed(0,"cargo"),Title(longerTerm,43,"main"),
                 Title(permanent,46,"main")}).ToArray();
@@ -373,11 +856,11 @@ internal static class NativeDailyScheduleSelfTest
         }
         using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
         string live=Path.Combine(directory,"titles.pvf");
-        NativePvfFixture.Write(source,live,new Dictionary<string,byte[]>());
+        NativePvfFixture.Write(timedSource,live,new Dictionary<string,byte[]>());
         using var startup=new NativePvfArchive(live);
         using var log=new StringWriter();await using var host=new ServerHost(startup,directory,log,clock);
         startup.Dispose();
-        var channel=ChannelCatalog.Enabled(source).Single(c=>c.ChannelId==11);
+        var channel=ChannelCatalog.Enabled(timedSource).Single(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login);await client.Select();
         void Verify(int index,bool expired)
@@ -386,7 +869,7 @@ internal static class NativeDailyScheduleSelfTest
             if(state.Items.Count(i=>i.ItemId==limited)!=(expired ? 0 : 3) || state.Items.Count(i=>i.ItemId==permanent)!=1 ||
                 state.Items.Count(i=>i.ItemId==longerTerm)!=1 ||
                 state.BookTitles.Length!=(expired ? 0 : 1) || state.RedeemItems.Length!=(expired ? 0 : 1) ||
-                state.VisibleCloneTitle(source)!=(expired ? 0 : limited))
+                state.VisibleCloneTitle(timedSource)!=(expired ? 0 : limited))
                 throw new InvalidDataException($"Title expiry role {index}, expected expired={expired}, inventory {state.Items.Count(i=>i.ItemId==limited)}, book {state.BookTitles.Length}, redeem {state.RedeemItems.Length}");
         }
         Verify(0,false);
@@ -406,14 +889,14 @@ internal static class NativeDailyScheduleSelfTest
         }
         await Deposit(44,4);await Deposit(45,5);Cargo(4,5);
         clock.Now=deadline;
-        using(var settings=new NativePvfResources(source.Path,1))
+        using(var settings=new NativePvfResources(timedSource.Path,1))
         using(var fault=db.CreateCommand())
         {
             fault.CommandText="CREATE TRIGGER fail_title_reset BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'daily title fixture'); END";
             fault.ExecuteNonQuery();
             try
             {
-                store.EnterTownOnSelection(account.Id,roles[1].Id,template,source,settings.Towns,schedule.DayStart(clock.Now),
+                store.EnterTownOnSelection(account.Id,roles[1].Id,template,timedSource,settings.Towns,schedule.DayStart(clock.Now),
                     156,settings.Blacklist,clock.Now.ToUnixTimeSeconds());
                 throw new InvalidDataException("title reset must roll back");
             }
@@ -445,11 +928,10 @@ internal static class NativeDailyScheduleSelfTest
         }
         await client.Send(7,[]);await client.ReadUntil(1,7);await client.Select(3);Verify(3,false);
         const string resource="equipment/character/common/title/imseria_cast_7.equ";
-        const string skillTicket="stackable/cash/skilltree_plusitem_event.stk";
         string replacement=Path.Combine(directory,"permanent.pvf");
-        NativePvfFixture.Write(source,replacement,new Dictionary<string,byte[]>{
-            [resource]=NativePvfFixture.ChangeAfter(source,resource,"[usable period]",1,0),
-            [skillTicket]=NativePvfFixture.ChangeAfter(source,skillTicket,"[expiration date]",1,checked((uint)clock.Now.AddDays(1).ToUnixTimeSeconds()))});
+        NativePvfFixture.Write(timedSource,replacement,new Dictionary<string,byte[]>{
+            [resource]=NativePvfFixture.ChangeAfter(timedSource,resource,periodTag,1,0),
+            [skillTicket]=NativePvfFixture.ChangeAfter(timedSource,skillTicket,"[expiration date]",1,checked((uint)clock.Now.AddDays(1).ToUnixTimeSeconds()))});
         File.Move(replacement,live,true);
         await client.Send(7,[]);await client.ReadUntil(1,7);await client.Select(2);Verify(2,false);
         using var published=new NativePvfArchive(live);

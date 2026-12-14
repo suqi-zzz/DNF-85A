@@ -10,7 +10,10 @@ internal sealed partial class LocalStore
         using var tx = db.BeginTransaction(deferred:false);
         var template = resources.Templates[role.Job];
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,template,resources.Archive);
-        var quest = NativeQuestMonsterRewards.Apply(owner,resources,dungeon,difficulty,monster,NativeItemFactory.Standalone,_clock.GetUtcNow().ToUnixTimeSeconds());
+        long now=_clock.GetUtcNow().ToUnixTimeSeconds();
+        var quest = NativeQuestMonsterRewards.Apply(owner,resources,dungeon,difficulty,monster,NativeItemFactory.Standalone,now);
+        if(points!=0 && LoadEventParameter(db,tx,39,now) is >0 and int percent)
+            points=checked((int)((long)points*percent/100));
         var after = NativeExperience.Add(owner with { State = quest.State with
             { WinPoints = checked(quest.State.WinPoints + points) } },gain,template,resources.Archive);
         if (finish != null) after = PrepareDeathTowerSettlement(db,tx,after,resources,channel,manage,finish);
@@ -20,7 +23,7 @@ internal sealed partial class LocalStore
         if (mail) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
         return (after,quest.Updates);
     }
-    internal (LoadedCharacter Owner, byte Error, short? Slot) EnterDeathTower(LocalCharacter role,
+    internal (LoadedCharacter Owner, byte Error, short? Slot) EnterTower(LocalCharacter role,
         NativePvfResources resources, NativeDungeonDefinition dungeon)
     {
         lock (_gate)
@@ -44,7 +47,7 @@ internal sealed partial class LocalStore
                     chargedSlot = checked((short)ticket.Slot);
                 }
             }
-            var updated = owner.State with { Items = items.ToArray(), InDeathTower = true };
+            var updated = owner.State with { Items = items.ToArray(), InDeathTower = !dungeon.IsBossTower };
             ValidateWorldState(owner.Character, updated);
             SaveWorldAndItems(db, tx, role.Id, updated);
             tx.Commit();

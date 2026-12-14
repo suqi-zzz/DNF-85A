@@ -37,6 +37,7 @@ internal sealed record NativeStackableUseDefinition(
     internal bool EffectTimerEnabled { get; init; }
     internal bool HasStatChange { get; init; }
     internal bool IsApcPotion { get; init; }
+    internal int DPoints { get; init; }
 }
 
 /// <summary>Reads ordinary stackable recovery effects from the current native PVF generation.</summary>
@@ -69,6 +70,17 @@ internal sealed class NativeStackableUseCatalog
             string resource = "stackable/" + relative.Replace('\\', '/');
             var tokens = _archive.Tokens(resource);
             var definition = Parse(tokens, itemId, resource);
+            // These event consumables encode their denomination only in the localized name.
+            if (itemId is 690000428 or 690000461 or 690000462 or 690000658)
+            {
+                int at=NativePvfSections.FindUnique(tokens,resource,"[name]")+1;
+                string name=System.Text.Encoding.GetEncoding(950).GetString(NativeScriptStrings.ReadText(_archive,tokens,ref at,resource).Span).TrimEnd('\0');
+                if (!name.EndsWith("D點",StringComparison.Ordinal) ||
+                    !int.TryParse(name.AsSpan(0,name.Length-2),System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture,out int amount) || amount<=0)
+                    throw new InvalidDataException($"D 点道具 {itemId} 未提供有效面额，资源 {resource}");
+                definition=definition with {DPoints=amount};
+            }
             _definitions.Add(itemId, definition);
             return definition;
         }

@@ -23,7 +23,8 @@ internal static class NativeSoloDungeon
     // solo play get_candidator_map therefore never selects the seal-door room.
     private static readonly HashSet<string> OrdinarySections = new(SupportedSections, StringComparer.Ordinal)
     {
-        "[hell dungeon]", "[hit count]", "[seal door appear rate]", "[seal door map index]", "[seal door pos]"
+        "[hell dungeon]", "[hit count]", "[seal door appear rate]", "[seal door map index]", "[seal door pos]",
+        "[randomized object creation]"
     };
     private static readonly HashSet<string> DimensionSections = new(SupportedSections,StringComparer.Ordinal)
     {

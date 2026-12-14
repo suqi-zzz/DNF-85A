@@ -48,7 +48,7 @@ internal static class NativeDespairTowerSelfTest
             db.Open(); using var cmd=db.CreateCommand();
             cmd.CommandText="UPDATE characters SET level=70 WHERE id=$id; UPDATE character_world_state SET document=$s WHERE character_id=$id";
             cmd.Parameters.AddWithValue("$id",role.Id);
-            cmd.Parameters.AddWithValue("$s",JsonSerializer.Serialize(state with { Village=gate.Town.Id,Area=gate.Town.GateArea,
+            cmd.Parameters.AddWithValue("$s",JsonSerializer.Serialize(state with { Village=gate.Town.Id,Area=gate.Town.GateArea,Money=100000,
                 ClearedQuests=flags, Despair=state.Despair with { LastFloor=testFloor-1 } }));
             cmd.ExecuteNonQuery();
         }
@@ -59,13 +59,191 @@ internal static class NativeDespairTowerSelfTest
         await using var host=new ServerHost(resources.Archive,directory,log,clock);
         var channel=resources.Channels.First(c=>c.ChannelId==11);
         byte[] selectFloor=[(byte)(resources.Tower.BaseDungeon&255),(byte)(resources.Tower.BaseDungeon>>8),0,0,0];
-        async Task ToGate(NativeNetworkRecoverySelfTest.Client client)
+        async Task ToGate(NativeNetworkRecoverySelfTest.Client client,string? login=null)
         {
-            await client.Login(account.Login);await client.Select();
+            await client.Login(login ?? account.Login);await client.Select();
             byte[] area=NativeTownDirectionWireSelfTest.Area((byte)gate.Area.Id,5);
             area[0]=(byte)gate.Town.Id;
             await client.Send(36,area);await client.Send(439,[]);await client.ReadUntil(1,439);
             await client.Send(15,[]);await client.ReadUntil(0,27);
+        }
+        if (!namedFloor)
+        {
+            byte[] selectSao=[..BitConverter.GetBytes((ushort)3600),0,0,0];
+            using var report=new PacketWriter();
+            report.Byte(0);report.U16(37);report.Byte(1);report.U16(1);report.U32(0);report.Byte(95);
+            report.Byte(95);report.I32(1);report.I32(0);report.Zeros(20);report.Byte(0);
+            async Task<NativeStoredDungeonRound> Score(NativeNetworkRecoverySelfTest.Client client,LocalCharacter player)
+            {
+                await client.Send(46,report.ToArray());await client.Send(439,[]);await client.ReadUntil(1,439);
+                var preview=client.Seen.SingleOrDefault(p=>p.Class==0 && p.Id==35);
+                if(preview==null || client.Seen.Any(p=>p.Class==0 && p.Id is 347 or 673) ||
+                    !client.Seen.Any(p=>p.Class==0 && p.Id==31) || client.Seen.Count(p=>p.Class==0 && p.Id==34)!=1)
+                    throw new InvalidDataException("SAO requires 31, 34 and 35. "+log.ToString().Split('\n').LastOrDefault(s=>s.Contains("DUNGEON_RESULT")));
+                var pending=store.PendingDungeonRounds(player.AccountId,player.Id).Single();
+                var round=store.LoadDungeonRound(pending.RunId,resources.Archive);
+                var awards=round.Document.Members[0]!;
+                int start=86+preview.Body[85]*15;
+                if(preview.Body[start]!=2 || BitConverter.ToInt32(preview.Body,start+9)!=10086505 ||
+                    awards.Normal.Item is not {ItemId:10086505,Count:>=1 and <=5} ||
+                    BitConverter.ToInt32(preview.Body,start+13)!=awards.Normal.Item.Count ||
+                    BitConverter.ToInt32(preview.Body,start+24)!=awards.PaidCost || awards.PaidCost<=0 ||
+                    awards.Paid.Item is not {ItemId:10086505,Count:>=2 and <=7} ||
+                    round.Document.Cards.StageDeadlineMilliseconds!=clock.Now.ToUnixTimeMilliseconds()+2000)
+                    throw new InvalidDataException($"SAO card preview or price {awards.PaidCost}");
+                return round;
+            }
+            await using(var noTicket=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+            {
+                await ToGate(noTicket); await noTicket.Send(16,selectSao);
+                var denied=await noTicket.ReadUntil(1,16);
+                if(denied.Body[0]!=0 || denied.Body[1]!=17)
+                    throw new InvalidDataException($"SAO missing ticket expected 17 got {Convert.ToHexString(denied.Body)}");
+            }
+            var pass=NativeItemCatalog.For(resources.Archive).Get(10086504);
+            var seeded=store.PickupMonsterStackable(account.Id,role.Id,template,resources.Archive,
+                NativeItemFactory.Standalone.CreateDefault(pass,2,0));
+            if(seeded.Error!=0) throw new InvalidDataException($"SAO ticket grant {seeded.Error}");
+            var peerAccount=store.Login("sao-peer",20,1);
+            if(store.Create(peerAccount,"OtherHero"u8.ToArray(),template)!=0) throw new InvalidDataException("SAO peer create");
+            var peerRole=store.Characters(peerAccount.Id).Single();
+            store.SetTutorialFlag(peerAccount.Id,peerRole.Id,31);
+            using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+            {
+                db.Open();using var seed=db.CreateCommand();
+                seed.CommandText="UPDATE characters SET level=70 WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                seed.Parameters.AddWithValue("$id",peerRole.Id);
+                var peerState=store.LoadCharacter(peerAccount.Id,peerRole.Id,template,resources.Archive).State;
+                seed.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(peerState with {Village=gate.Town.Id,Area=gate.Town.GateArea,ClearedQuests=flags}));
+                seed.ExecuteNonQuery();
+            }
+            if(store.PickupMonsterStackable(peerAccount.Id,peerRole.Id,template,resources.Archive,
+                NativeItemFactory.Standalone.CreateDefault(pass,2,0)).Error!=0) throw new InvalidDataException("SAO peer tickets");
+            await using var peer=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await ToGate(peer,peerAccount.Login);await peer.Send(16,selectSao);
+            var firstRoom=(await peer.ReadUntil(0,29)).Body;
+            await peer.Send(37,new byte[8]);await peer.ReadUntil(0,30);
+            await using(var climb=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+            {
+                await ToGate(climb); await climb.Send(16,selectSao);
+                var room=(await climb.ReadUntil(0,29)).Body;
+                if(BitConverter.ToUInt16(room,14)!=27000) throw new InvalidDataException("SAO first map");
+                await climb.Send(37,new byte[8]); await climb.ReadUntil(0,30);
+                await climb.Send(37,new byte[8]);
+                int coins=Reload().Coins;
+                await climb.Send(40,[1,0,2,0]);await climb.Send(439,[]);await climb.ReadUntil(1,439);
+                var death=climb.Seen.LastOrDefault(p=>p.Class==0 && p.Id==32 && p.Body[2]==0);
+                if(death==null) throw new InvalidDataException("SAO death missing");
+                var target=death.Body[..2];
+                await climb.Send(41,target);
+                if(!(await climb.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{0,17}))
+                    throw new InvalidDataException("SAO should require a stone");
+                var stone=NativeItemCatalog.For(resources.Archive).Get(10086507);
+                var given=store.PickupMonsterStackable(account.Id,role.Id,template,resources.Archive,
+                    NativeItemFactory.Standalone.CreateDefault(stone,1,0));
+                if(given.Error!=0) throw new InvalidDataException("SAO stone fixture");
+                var revive=climb.Encode(41,target);
+                await climb.Write(revive);
+                if(!(await climb.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{1,target[0],target[1],1}) ||
+                    !climb.Seen.Any(p=>p.Class==0 && p.Id==14 && BitConverter.ToInt16(p.Body,3)==given.DestinationSlot && BitConverter.ToInt32(p.Body,5)==-1))
+                    throw new InvalidDataException("SAO revival or stone slot notification");
+                await climb.Write(revive);
+                if((await climb.ReadUntil(1,41)).Body[0]!=0 || Reload().Items.Any(i=>i.ItemId==stone.Id) || Reload().Coins!=coins)
+                    throw new InvalidDataException("SAO revival replay or ordinary coin charged");
+                await climb.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(BitConverter.ToUInt16(room,23),suppressDrops:true));
+                await climb.ReadUntil(0,38);
+                var prepared=await Score(climb,role);
+                var awards=prepared.Document.Members[0]!;
+                var beforeCards=Reload();
+                if(beforeCards.Items.Any(i=>i.ItemId==10086505)) throw new InvalidDataException("SAO preview credited early");
+                await climb.Send(69,[]);await climb.ReadUntil(1,69);
+                if(store.LoadDungeonRound(prepared.Document.RunId,resources.Archive).Document.Cards.StageDeadlineMilliseconds!=clock.Now.ToUnixTimeMilliseconds()+3000)
+                    throw new InvalidDataException("SAO score scroll timer");
+                await climb.Send(70,[]);
+                if((await climb.ReadUntil(1,70)).Body[0]!=1) throw new InvalidDataException("SAO card rights");
+                var choose=climb.Encode(71,[0,0]);
+                await climb.Write(choose);await climb.ReadUntil(1,71);await climb.Write(choose);
+                var buy=climb.Encode(71,[1,1]);
+                await climb.Write(buy);await climb.ReadUntil(1,71);await climb.Write(buy);
+                await climb.Send(439,[]);await climb.ReadUntil(1,439);
+                var afterCards=Reload();
+                if(afterCards.Items.Single(i=>i.ItemId==10086505).Count!=awards.Normal.Item!.Count+awards.Paid.Item!.Count ||
+                    afterCards.Money!=beforeCards.Money-awards.PaidCost || !store.LoadDungeonRound(prepared.Document.RunId,resources.Archive).Settled)
+                    throw new InvalidDataException("SAO duplicate card charge or incorrect reward");
+                if(Reload().Items.SingleOrDefault(i=>i.ItemId==10086514)?.Count!=1)
+                    throw new InvalidDataException("SAO advancing party missing first clear reward");
+                if(!climb.Seen.Any(p=>p.Class==0 && p.Id==672 && BitConverter.ToInt32(p.Body,4)==1))
+                    throw new InvalidDataException("SAO missing floor on entry");
+            }
+            await peer.Send(439,[]);await peer.ReadUntil(1,439);
+            if(!peer.Seen.Any(p=>p.Class==0 && p.Id==672 && BitConverter.ToInt32(p.Body)==0 && BitConverter.ToInt32(p.Body,4)==2))
+                throw new InvalidDataException("SAO other party missing advance broadcast");
+            await peer.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(BitConverter.ToUInt16(firstRoom,23),suppressDrops:true));
+            await peer.ReadUntil(0,38);
+            var peerRound=await Score(peer,peerRole);
+            foreach(var (seconds,command) in new[]{(2,69),(3,70),(4,71)})
+            {
+                clock.Now=clock.Now.AddSeconds(seconds);await peer.Send(439,[]);await peer.ReadUntil(1,439);
+                await peer.ReadUntil(1,(ushort)command);
+            }
+            await peer.ReadUntil(0,14);
+            var late=store.LoadCharacter(peerAccount.Id,peerRole.Id,template,resources.Archive).State;
+            if(late.Items.Any(i=>i.ItemId==10086514) || late.Items.Single(i=>i.ItemId==10086505).Count!=peerRound.Document.Members[0]!.Normal.Item!.Count)
+                throw new InvalidDataException("SAO concurrent clear must give normal reward only");
+            if(Reload().Despair!=state.Despair || Reload().Items.Single(i=>i.ItemId==pass.Id).Count!=1)
+                throw new InvalidDataException("SAO ticket debit or crossed normal tower progress");
+            await using var next=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await ToGate(next);
+            // The paired server normalizes every configured tower ID to the current shared floor.
+            await next.Send(16,[..BitConverter.GetBytes((ushort)resources.Aincrad.Dungeon(resources.Aincrad.Top)),0,0,0]);
+            await next.Send(439,[]);await next.ReadUntil(1,439);
+            if(next.Seen.Any(p=>p.Class==1 && p.Id==16 && p.Body[0]==0))
+                throw new InvalidDataException("SAO selector must resolve non-base IDs to the current shared floor");
+            var secondRoom=next.Seen.Single(p=>p.Class==0 && p.Id==29).Body;
+            if(BitConverter.ToUInt16(secondRoom,14)!=27001)
+                throw new InvalidDataException("SAO resume second floor");
+            Console.WriteLine("PASS SAO gate, required ticket, repeated load, first floor clear and second floor after reconnect");
+            var persisted=Reload();
+            if(persisted.Aincrad is not {LastFloor:1,Entries:1} || persisted.Aincrad.LastEntryRun!=persisted.Aincrad.LastClearRun)
+                throw new InvalidDataException("SAO clear was not persisted exactly once");
+            long nextDay=persisted.Aincrad.Day+86400;
+            var daily=persisted.AtFatigueDay(nextDay,persisted.MaximumFatigue,resources.Quests);
+            if(daily.Aincrad!=(persisted.Aincrad with {Day=nextDay,Entries=0}) || resources.Aincrad.Next(daily.Aincrad)!=2)
+                throw new InvalidDataException("SAO daily reset must retain cleared floor and reset entry count");
+            var exhausted=store.LoadCharacter(account.Id,role.Id,template,resources.Archive);
+            exhausted=exhausted with {State=persisted with {Aincrad=persisted.Aincrad with {Entries=3}}};
+            if(resources.Aincrad.Admission(exhausted,resources,2,nextDay-86400,false,null)!=245 ||
+                resources.Aincrad.Admission(exhausted,resources,2,nextDay,false,null)!=0)
+                throw new InvalidDataException("SAO three entries per day and next day unlock");
+            for(int floor=1;floor<=resources.Aincrad.Top;floor++)
+            {
+                var dgn=resources.Dungeons.Get(resources.Aincrad.Dungeon(floor));
+                var maze=dgn.Mazes.Single();
+                var roomScene=NativeDungeonSceneLoader.Load(resources.Archive,0,dgn,maze,maze.Starts[0],maze.Bosses[0],resources.Maps);
+                var run=new TutorialRun(roomScene,1000,monsterDrops:NativeTutorialMonsterDropGenerator.For(resources.Archive));
+                if(run.Current.EnemiesRemaining==0 || WorldPackets.TutorialMap(roomScene,run.Current).Length<=17)
+                    throw new InvalidDataException($"SAO floor {floor} has no battle");
+                if(floor==62 && !NativeMapAiCharacters.For(resources.Archive).Contains(1682) &&
+                    run.Current.Monsters.Values.Count(m=>m.Id==1631)!=4)
+                    throw new InvalidDataException("SAO missing APC must not remove the four valid actors");
+            }
+            Console.WriteLine($"PASS SAO configured battle rooms {resources.Aincrad.Top}");
+            await next.Send(37,new byte[8]);await next.ReadUntil(0,30);
+            await next.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(BitConverter.ToUInt16(secondRoom,23),suppressDrops:true));
+            await next.ReadUntil(0,38);
+            var interrupted=await Score(next,role);
+            await next.DisposeAsync();
+            var remaining=Reload();
+            clock.Now=clock.Now.AddSeconds(9);
+            var recovery=new NativeDungeonRecovery(new LocalStore(database,clock),clock);
+            var result=recovery.RecoverDue(account.Id,role.Id);
+            var recovered=Reload();
+            if(result.Failures.Count!=0 || result.Rounds.Single(r=>r.RunId==interrupted.Document.RunId) is not {Settled:true,Transitions:3} ||
+                recovered.Items.Single(i=>i.ItemId==10086505).Count!=remaining.Items.Single(i=>i.ItemId==10086505).Count+
+                    interrupted.Document.Members[0]!.Normal.Item!.Count || recovered.Money!=remaining.Money ||
+                recovered.Items.Single(i=>i.ItemId==10086514).Count!=2 || recovery.RecoverDue(account.Id,role.Id).Rounds.Count!=0)
+                throw new InvalidDataException("SAO disconnected score must settle once without purchasing a paid card");
+            Console.WriteLine("PASS SAO paid selection, 2/3/4s timeout, two first clears, disconnect recovery and replay");
         }
         if (namedFloor)
         {

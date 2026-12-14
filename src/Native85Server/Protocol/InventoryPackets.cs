@@ -180,10 +180,15 @@ internal static class InventoryPackets
         foreach (var item in equipment)
         {
             // Native MakeEquipList(false, USERINFO 0/2): 22-byte record.
-            w.Byte(checked((byte)item.Slot)); w.I32(item.ItemId); w.I32(4); w.U32(item.Expansion);
+            w.Byte(checked((byte)item.Slot)); w.I32(!minimum && item.ClearAvatar!=0 ? item.ClearAvatar : item.ItemId);
+            w.I32(4); w.U32(item.Expansion);
             int upgrade = AppearanceAttributes(item.Slot, item.Attributes, suppressUpgrades) & 0x1f;
-            w.Byte((byte)((upgrade << 1) | (item.Amplified ? 1 : 0))); w.I32(0); w.I32(0);
+            w.Byte((byte)((upgrade << 1) | (item.Amplified ? 1 : 0))); w.I32(item.ClearAvatar); w.I32(0);
         }
-        if (minimum) { w.I32(equipment.FirstOrDefault(i=>i.Slot==8 && i.FullOverlay).ItemId); w.Byte(0); }
+        if (minimum)
+        {
+            w.I32(equipment.FirstOrDefault(i=>i.Slot==8 && i.FullOverlay).ItemId);
+            w.Byte(suppressUpgrades ? (byte)0 : equipment.FirstOrDefault(i=>i.Slot==11).Forging);
+        }
     }
 }

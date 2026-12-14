@@ -57,6 +57,54 @@ internal static class NativeLotteryPotSelfTest
         Check(saved.Items.Single(i=>i.ItemId==jar).Count==1 &&
             saved.Items.Where(i=>i.ItemId==3055).Sum(i=>i.Count)==4 && saved.Money==start+135);
         Console.WriteLine("PASS native lottery jar, live PVF stackable and gold pools, slot acknowledgement and single-use inventory");
+        short Give(int id,int quantity) => store.PickupMonsterStackable(account.Id,role.Id,template,original,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(original).Get(id),quantity,0)).DestinationSlot;
+        short boxSlot=Give(896,2);
+        short keySlot=Give(900,1);
+        Check(boxSlot>=3 && keySlot>=3);
+        int beforeBox=client.Seen.Count;
+        byte[] boxFrame=client.Encode(208,[..BitConverter.GetBytes(boxSlot),..BitConverter.GetBytes(keySlot)]);
+        await client.Write(boxFrame); await client.Send(439,[]); await client.ReadUntil(1,439);
+        var opened=client.Seen.Skip(beforeBox).SingleOrDefault(p=>p.Class==1 && p.Id==208);
+        Check(opened!=null && opened.Body[0]==1 && BitConverter.ToInt16(opened.Body,1)==boxSlot &&
+            BitConverter.ToInt16(opened.Body,3)==keySlot && BitConverter.ToUInt16(opened.Body,5)==2,"896 opens both PVF pools");
+        var updates=client.Seen.Skip(beforeBox).Where(p=>p.Class==0 && p.Id==14 && p.Body[0]==0).ToArray();
+        Check(updates.Count(p=>BitConverter.ToInt16(p.Body,3)==keySlot && BitConverter.ToInt32(p.Body,5)==-1)==1 &&
+            updates.Count(p=>BitConverter.ToInt16(p.Body,3)==boxSlot)==1,"consumed key and remaining box updated once");
+        await client.Write(boxFrame); await client.Send(439,[]); await client.ReadUntil(1,439);
+        await client.Send(208,[..BitConverter.GetBytes(boxSlot),..BitConverter.GetBytes(keySlot)]);
+        Check((await client.ReadUntil(1,208)).Body[0]==0,"second box needs another key");
+        var afterBox=store.LoadCharacter(account.Id,role.Id,template,original).State;
+        Check(afterBox.Items.Single(i=>i.ItemId==896).Count==1 && afterBox.Items.All(i=>i.ItemId!=900));
+        Console.WriteLine("PASS CMD208 locked box 896, two pools, one key, replay and missing material");
+        string boxPath=NativeItemCatalog.For(original).Get(896).Resource;
+        var boxData=original.Read(boxPath);
+        var boxTokens=original.Tokens(boxPath);
+        for(int i=0;i<boxTokens.Count;i++)
+            if(boxTokens[i].Text=="[random list]")
+            {
+                NativePvfFixture.ChangeToken(original,boxPath,boxTokens[i+5],3055,boxData);
+                NativePvfFixture.ChangeToken(original,boxPath,boxTokens[i+6],1000001,boxData);
+                NativePvfFixture.ChangeToken(original,boxPath,boxTokens[i+7],3,boxData);
+            }
+        NativePvfFixture.Write(original,next,new Dictionary<string,byte[]>{[boxPath]=boxData});
+        File.Move(next,pvf,true);
+        using(var rules=new NativePvfResources(pvf,2))
+        {
+            var material=NativeItemCatalog.For(original).Get(3055);
+            Check(store.GmTopUpMaterial(role,rules,material,material.StackLimit-3).Slot>=0);
+            short lastKey=Give(900,1);
+            var overflow=client.Encode(208,[..BitConverter.GetBytes(boxSlot),..BitConverter.GetBytes(lastKey)]);
+            await client.Write(overflow);
+            var receipt=(await client.ReadUntil(1,208)).Body;
+            await client.Write(overflow);await client.Send(439,[]);await client.ReadUntil(1,439);
+            var paid=store.LoadCharacter(account.Id,role.Id,template,original).State;
+            Check(receipt[0]==1 && BitConverter.ToUInt16(receipt,5)==1 && BitConverter.ToInt32(receipt,9)==3055 &&
+                paid.Items.Single(i=>i.ItemId==3055).Count==material.StackLimit && !paid.Items.Any(i=>i.ItemId is 896 or 900) &&
+                store.MailPage(account.Id,role.Id,clock.GetUtcNow().ToUnixTimeSeconds(),new(),false)
+                    .Rows.Count(m=>m.Item is {ItemId:3055,Count:3})==1,"896 second reward must be mailed without redrawing");
+            Console.WriteLine("PASS 896 two 3055 draws: merged one, mailed one and consumed only one key");
+        }
         var replies=new Dictionary<int,byte[]>();
         foreach(int pot in new[]{7486,7254})
         {
@@ -87,6 +135,7 @@ internal static class NativeLotteryPotSelfTest
             Check(BitConverter.ToUInt16(bytes,3)==item.Slot && BitConverter.ToInt32(bytes,5)==item.ItemId);
         }
         Console.WriteLine($"PASS real lottery pools: 7486 -> 15-day avatar {hat.ItemId}, 7254 -> sealed egg {egg.ItemId}, replay and selection persistence");
+
     }
 
     private static void Check(bool value,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression=null)

@@ -50,6 +50,18 @@ internal sealed partial class NativeWorldSessions
     {
         private byte[] _previous = [], _older = [];
         private int _count;
+        internal NativeChatMessage? Last { get; private set; }
+        internal Guid? Recipient { get; private set; }
+        internal Recruitment? Party { get; private set; }
+        internal int Guild { get; private set; }
+
+        internal void Remember(NativeChatMessage message,Guid? recipient=null,Recruitment? party=null,int guild=0)
+        {
+            Last=message;
+            Recipient=recipient;
+            Party=party;
+            Guild=guild;
+        }
 
         internal bool CanPublish(NativeTownChatRules rules, byte level, byte[] message)
         {
@@ -67,6 +79,13 @@ internal sealed partial class NativeWorldSessions
     {
         var source = sender.Member;
         if (message.Text.Length == 0 || message.Text.Contains((byte)0)) return;
+        bool repeat=!message.HasLinks && message.Text.AsSpan().SequenceEqual("/re"u8);
+        if(repeat)
+        {
+            if(history.Last is not { } previous) return;
+            message=previous with {Text=previous.Text.ToArray()};
+        }
+        var original=message with {Text=message.Text.ToArray()};
         settings.ChatEmoticons.RewriteMessage(message.Text, sender.Character.Character.Level);
         store!.FilterChat(message.Text);
         using var w = new PacketWriter();
@@ -77,7 +96,8 @@ internal sealed partial class NativeWorldSessions
         if (message.Type == 6)
         {
             int guild = sender.Character.State.GuildId;
-            if (guild == 0) return;
+            if (guild == 0 || repeat && guild!=history.Guild) return;
+            history.Remember(original,guild:guild);
             w.Byte(0); w.Dstr(sender.Character.Character.Name); w.Byte(0); message.WriteText(w);
             var guildText = w.ToArray();
             foreach (var member in _inWorld.Values)
@@ -92,7 +112,7 @@ internal sealed partial class NativeWorldSessions
             if (target == null && message.HasLinks && message.TargetName.Length != 0)
                 target = _inWorld.Values.FirstOrDefault(p => p.Member.ServerGroup == source.ServerGroup &&
                     p.Character.Character.Name.AsSpan().SequenceEqual(message.TargetName));
-            if (target == null) return;
+            if (target == null || repeat && target.Member.SelectionId!=history.Recipient) return;
             byte result = IsPartyInviteBlocked(target, sender) || IsPartyInviteBlocked(sender, target) ? (byte)77
                 : !message.HasLinks && store.GameMasterLevel(target.Account.Id).HasValue ? (byte)90 : (byte)0;
             w.Byte(result);
@@ -100,13 +120,18 @@ internal sealed partial class NativeWorldSessions
             w.Byte(0);
             message.WriteText(w);
             Notify(result == 0 ? target.Member : source, namedNotice, w.ToArray());
+            if(result==0) history.Remember(original,recipient:target.Member.SelectionId);
             return;
         }
         w.U16(source.WorldUid);
         w.Byte(checked((byte)source.ServerGroup));
         message.WriteText(w);
         if (message.Type == 2 && _partyBySelection.TryGetValue(source.SelectionId, out var party))
+        {
+            if(repeat && party!=history.Party) return;
             SendParty(party, localNotice, w.ToArray());
+            history.Remember(original,party:party);
+        }
         if ((message.Type == 3 || message.HasLinks && message.Type == 39) && !source.InDungeon && settings.Towns.Towns.TryGetValue(source.Village, out var town))
         {
             if (source.Area != town.GateArea && source.Village != 8 &&
@@ -115,6 +140,7 @@ internal sealed partial class NativeWorldSessions
                 log?.Invoke($"TOWN_CHAT limit reached character={source.CharacterId}");
                 return;
             }
+            history.Remember(original);
             var body = w.ToArray();
             foreach (var peer in _inWorld.Values.Select(v => v.Member))
                 if (!peer.InDungeon && peer.ServerGroup == source.ServerGroup && peer.ChannelId == source.ChannelId

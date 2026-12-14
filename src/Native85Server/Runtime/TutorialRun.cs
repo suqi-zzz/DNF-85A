@@ -15,6 +15,21 @@ internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
     internal int Seed { get; } = seed;
     internal bool Loaded { get; set; }
     internal bool HasDelilah { get; set; }
+    internal NativeRidable[] Ridables { get; init; }=[];
+    private readonly Dictionary<int,byte> _ridableStates=[];
+    internal bool Visible(NativeRidable item,bool regenerate)=>
+        !_ridableStates.TryGetValue(item.Id,out byte state) || state==3 && regenerate;
+    internal void Reveal(bool regenerate)
+    {
+        foreach(var item in Ridables)
+            if(Visible(item,regenerate)) _ridableStates[item.Id]=1;
+    }
+    internal bool ChangeRidable(int id,byte state)
+    {
+        if(!_ridableStates.TryGetValue(id,out var previous) || previous is not (1 or 2)) return false;
+        _ridableStates[id]=state;
+        return true;
+    }
     internal Dictionary<ushort, TutorialMonster> Monsters { get; } = monsters;
     internal TutorialMonster? GmSummon {get;init;}
     private readonly Dictionary<ushort, int> _hellGroups = CountHellGroups(monsters.Values);
@@ -79,6 +94,7 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal NativeEscortRun? Escort { get; set; }
     internal DungeonMission? Mission { get; set; }
     internal long? TowerRewardDue { get; set; }
+    internal long? ClearMenuDeadline { get; set; }
     internal byte[]? TowerRewardPacket { get; set; }
     internal bool TowerRewardSent { get; set; }
     internal Guid InstanceId { get; } = Guid.NewGuid();
@@ -108,7 +124,10 @@ internal sealed class TutorialRun : INativeDungeonRun
     private long _roomRequestSequence;
     internal long? BossResolutionDue { get; private set; }
     internal byte[]? DeferredBossConfirmation { get; set; }
-    internal bool HasBossCleanupTargets => Current.Monsters.Values.Any(actor => actor.Team != 0);
+    // Object triggers reserve UIDs before the client has an actor. A real CMD39 can still report them.
+    internal IEnumerable<ushort> BossCleanupTargets => Current.Monsters
+        .Where(pair=>pair.Value.Team!=0 && !pair.Value.SpecialObjectIndex.HasValue).Select(pair=>pair.Key);
+    internal bool HasBossCleanupTargets => BossCleanupTargets.Any();
     internal bool LastBossInOrdinaryBossRoom(TutorialMonster killed) =>
         _scene.OrdinaryDungeon && _scene.TowerFloor == 0 && (Current.X, Current.Y) == (_scene.BossX, _scene.BossY)
         && NativeDungeonKillStatistics.MonsterRole(killed.Kind) == 3 && HasBossCleanupTargets
@@ -152,7 +171,7 @@ internal sealed class TutorialRun : INativeDungeonRun
             (dungeon.CoinLimit!=-1 && ChargedRevivals>=dungeon.CoinLimit) ||
             (dungeon.PartyMemberCoinLimit!=0 && ChargedRevivals>=(long)dungeon.PartyMemberCoinLimit*members)));
     }
-    internal bool CanReportResult => Scene.TowerFloor == 0 && ClearNotificationSent
+    internal bool CanReportResult => (Scene.TowerFloor == 0 || Scene.Aincrad && TowerRewardSent) && ClearNotificationSent
         && (_conditionCounts.Length == 0 || _conditionProgress >= _conditionTarget);
     internal int SkillsUsed { get; private set; }
     internal TutorialRoom Current { get; private set; }
@@ -220,7 +239,8 @@ internal sealed class TutorialRun : INativeDungeonRun
             monsters.Add(checked((ushort)nextUid++), actor);
         if(gmSummon!=null) monsters.Add(checked((ushort)nextUid++),gmSummon);
         var room = new TutorialRoom(x, y, mapId, Random.Shared.Next(1, int.MaxValue),
-            NativeLibcRandom.Shared.GetRandInt(60000), monsters){GmSummon=gmSummon};
+            NativeLibcRandom.Shared.GetRandInt(60000), monsters){GmSummon=gmSummon,
+                Ridables=_scene.Ridables.Where(o=>o.MapX==x && o.MapY==y).ToArray()};
         bool hasObjectItemActions = _scene.SpecialPassiveItemDrops.TryGetValue(mapId, out var actions)
             && actions.Length != 0;
         if (hasObjectItemActions && _monsterDrops == null)
@@ -295,13 +315,13 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal IReadOnlyList<WorldItem> GenerateMonsterDrops(TutorialDieMonsterRequest request,
         TutorialMonster monster, int characterLevel, int characterMoney, int? characterLuckPoint,
         Action<string>? onUnsupportedEquipment = null, IReadOnlyList<int?>? partyLuck = null, NativeLootLuck? lootLuck=null, int standardDropRate=100,int tableRatio=1,
-        int growthMembers=0)
+        int growthMembers=0,(bool First,bool Second) pcDrops=default)
     {
         if (_monsterDrops == null) return [];
         return _monsterDrops.Generate(_scene, Current.MapId, monster, request.SuppressRewards,
             characterLevel, characterMoney, characterLuckPoint, onUnsupportedEquipment,
             Current.DropLimitExcluded.Contains(request.MonsterUniqueId), request.MarkCompleted != 0, partyLuck,lootLuck,standardDropRate,tableRatio,
-            Current.RemainingInHellGroup(monster) == 1,growthMembers);
+            Current.RemainingInHellGroup(monster) == 1,growthMembers,pcDrops);
     }
 
     internal bool CanKill(TutorialDieMonsterRequest request, out TutorialMonster? monster, bool bossCleanup = false)
@@ -412,8 +432,9 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal IReadOnlyList<(ushort Uid, TutorialMonster Monster, byte KeyCount)> GmKillCurrentRoom(NativeGmOperation mode=NativeGmOperation.KillRoom)
     {
         if (!Current.Loaded || ClearNotificationSent) return [];
-        var targets = Current.Monsters.Where(pair => mode==NativeGmOperation.KillAllActors || (mode==NativeGmOperation.KillEnemies
-            ? pair.Value.Team!=0 : pair.Value.Team==100)).ToArray();
+        var targets = Current.Monsters.Where(pair => !pair.Value.SpecialObjectIndex.HasValue &&
+            (mode==NativeGmOperation.KillAllActors || (mode==NativeGmOperation.KillEnemies
+                ? pair.Value.Team!=0 : pair.Value.Team==100))).ToArray();
         if (targets.Any(pair => pair.Value.Id is <= 0 or > ushort.MaxValue))
             throw new InvalidDataException("PVF monster index exceeds the native GM death field.");
         var killed = new List<(ushort, TutorialMonster, byte)>(targets.Length);
@@ -478,6 +499,7 @@ internal sealed class TutorialRun : INativeDungeonRun
         if (Current.Loaded) return false;
         if (!Clock.FinishLoading()) throw new InvalidOperationException("副本房间与加载计时器状态不一致。");
         Current.Loaded = true;
+        Current.Reveal(_scene.RegenerateRidables);
         HasEnteredDungeon = true;
         LoadingDue = null;
         return true;

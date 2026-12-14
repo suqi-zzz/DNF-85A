@@ -28,6 +28,9 @@ internal sealed partial class LocalStore
         c.Parameters.AddWithValue("$account",role.AccountId);c.Parameters.AddWithValue("$realm",ChannelCatalog.ActiveServerGroup);
         c.Parameters.AddWithValue("$now",now);c.Parameters.AddWithValue("$end",now+86400);c.ExecuteNonQuery();
         var owner=LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
+        var limit=owner.Character.TotalFatigueLimit(resources.Fatigue.Maximum(MaximumFatigueFactor,WeekendFatigueEvent));
+        owner=owner with {State=owner.State with {MaximumFatigue=limit}};
+        SaveWorldDocument(db,tx,role.Id,owner.State);
         tx.Commit();return owner;
     }
 
@@ -112,8 +115,6 @@ internal sealed partial class LocalStore
                 NativeGmOperation.Coin => state with { Coins = state.Coins - Math.Min(amount, state.OrdinaryCoins) },
                 NativeGmOperation.Luck => state with { LuckPoint = amount },
                 NativeGmOperation.UserWarPoints => state with { UserWarPoints=(ushort)Math.Min(9999,state.UserWarPoints+amount) },
-                NativeGmOperation.ExpertExp when state.ExpertJobType != 0 => resources.ExpertJobs.AwardExperience(owner.Character, state, amount, out _),
-                NativeGmOperation.ExpertExp => state,
                 NativeGmOperation.HelpRatio => state with { HelpControlRatio = checked(100 * amount) },
                 NativeGmOperation.SetFatigue => state with { Fatigue = checked((ushort)(state.MaximumFatigue - amount)) },
                 _ => throw new ArgumentOutOfRangeException(nameof(op))
@@ -123,6 +124,17 @@ internal sealed partial class LocalStore
         }
         tx.Commit();
         return owner;
+    }
+
+    internal (LoadedCharacter Owner, ExpertProgress Progress) GmExpertExperience(LocalCharacter role, NativePvfResources resources, int amount)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
+        var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+        if (owner.State.ExpertJobType == 0) return (owner, ExpertProgress.None);
+        var state = resources.ExpertJobs.AwardExperience(owner.Character, owner.State, amount, out var progress);
+        if (progress != ExpertProgress.None) SaveWorldDocument(db, tx, role.Id, state);
+        tx.Commit();
+        return (owner with { State = state }, progress);
     }
 
     internal LoadedCharacter GmChangeGrowth(LocalCharacter role, NativePvfResources rules, int kind, int value)
@@ -190,20 +202,22 @@ internal sealed partial class LocalStore
         return owner with {State=state};
     }
 
-    internal LoadedCharacter GmGiveAvatar(LocalCharacter role, NativePvfResources rules, int id, int days, int ability)
+    internal (LoadedCharacter Owner, int Slot) GmGiveAvatar(LocalCharacter role, NativePvfResources rules, int id, int days, int ability)
     {
         using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
         var owner = LoadCharacter(db, tx, role.AccountId, role.Id, rules.Templates[role.Job], rules.Archive);
         var catalog = NativeItemCatalog.For(rules.Archive);
         if (!catalog.Contains(id) || catalog.Get(id) is not { Avatar: { } avatar } def
-            || ability > byte.MaxValue || ability != 0 && !avatar.AbilityKeys.Contains((byte)ability)) return owner;
+            || ability > byte.MaxValue || ability != 0 && !avatar.AbilityKeys.Contains((byte)ability)) return (owner,-1);
         int slot = Enumerable.Range(0,105).FirstOrDefault(n => !owner.State.Items.Any(i => i.Location == "avatar" && i.Slot == n), -1);
-        if (slot < 0) return owner;
-        var option = avatar.Options.FirstOrDefault(o => o.Days == days) ?? new AvatarPurchaseOption(days,0,0,0,[]);
+        if (slot < 0) return (owner,-1);
+        // The GM command selects duration only. A PVF can offer both plain and socketed versions at that duration.
+        var option = avatar.Options.Where(o => o.Days == days || days is 0 or 365 && o.Days is 0 or 365)
+            .MaxBy(o => o.Sockets.Length) ?? new AvatarPurchaseOption(days,0,0,0,[]);
         var item = CreateAvatar(db, tx, def, role.Id, slot, (byte)ability, option, _clock.GetUtcNow().ToUnixTimeSeconds());
         var updated = owner.State with { Items = [..owner.State.Items, item] };
         SaveWorldAndItems(db, tx, role.Id, updated); tx.Commit();
-        return owner with {State=updated};
+        return (owner with {State=updated},slot);
     }
 
     internal LoadedCharacter GmDungeonEntries(LocalCharacter role, NativePvfResources rules, NativeGmOperation op, int value)
@@ -232,29 +246,38 @@ internal sealed partial class LocalStore
         return owner with { State=state };
     }
 
-    internal LoadedCharacter GmSelectPet(LocalCharacter role, NativePvfResources rules, NativeGmOperation op, int id, int level)
+    internal (LoadedCharacter Owner,int EvolvedSpecies) GmSelectPet(LocalCharacter role, NativePvfResources rules, NativeGmOperation op, int id, int level)
     {
         using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
         var owner = LoadCharacter(db, tx, role.AccountId, role.Id, rules.Templates[role.Job], rules.Archive);
         WorldState state;
         if (op == NativeGmOperation.EvolvePet)
         {
-            var evolved = NativeCreatureCatalog.For(rules.Archive).Evolve(owner.State,id,level);
-            if (evolved == null) return owner;
+            var catalog = NativeCreatureCatalog.For(rules.Archive);
+            if (id==0 && owner.State.EquippedCreature is { } equipped)
+            {
+                var script=catalog.Get(NativeItemCatalog.For(rules.Archive).Get(equipped.ItemId).CreatureSpecies);
+                var choices=script.Alternatives.Append(script.EvolutionSpecies).Where(i=>i>0).Distinct().ToArray();
+                if (choices.Length!=1) return (owner,0);
+                id=choices[0];
+                level=script.UsesGrowthItems ? script.SelectLevel : script.EvolutionLevel;
+            }
+            var evolved = catalog.Evolve(owner.State,id,level);
+            if (evolved == null) return (owner,0);
             state = evolved;
         }
         else
         {
             var choice = owner.State.Items.Where(i => i.Location == "creature" && i.ItemId == id && i.Creature is { Egg:false })
                 .MinBy(i => i.Slot);
-            if (choice == null) return owner;
+            if (choice == null) return (owner,0);
             var selected = MoveCreature(owner, new(7,(short)choice.Slot,(uint)id,1,3,23,
                 (uint)(owner.State.EquippedCreature?.ItemId ?? 0),0,0,0), rules.Archive);
-            if (selected.Error != 0) return owner;
+            if (selected.Error != 0) return (owner,0);
             state = selected.Loaded.State;
         }
         SaveWorldAndItems(db, tx, role.Id, state); tx.Commit();
-        return owner with { State=state };
+        return (owner with { State=state },op==NativeGmOperation.EvolvePet ? id : 0);
     }
 
     internal void GmClearGuildAttendance(int role)
@@ -371,6 +394,7 @@ internal sealed partial class LocalStore
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(12), previous.Points);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(8), grade == 0 ? 0 : range.Current + 1);
         System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(20), grade);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(23*sizeof(int)),NativePvpGrades.RankBadge(grade));
         cmd.CommandText = """
             INSERT INTO character_pvp_result(character_id,result) VALUES($id,$data)
             ON CONFLICT(character_id) DO UPDATE SET result=excluded.result
@@ -474,40 +498,72 @@ internal sealed partial class LocalStore
         return result;
     }
 
-    internal (LoadedCharacter Owner, byte Space, int[] Slots) GmAddItem(LocalCharacter role,
+    internal (LoadedCharacter Owner, int Slot) GmTopUpMaterial(LocalCharacter role, NativePvfResources resources,
+        NativeItemDefinition material, int requested)
+    {
+        using var db = Open(); using var tx = db.BeginTransaction(deferred:false);
+        var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
+        if(material.Id==2)
+        {
+            if(requested<=owner.State.WinPoints) return (owner,-1);
+            var credited=owner.State with {WinPoints=requested};
+            SaveWorldDocument(db,tx,role.Id,credited);
+            tx.Commit();
+            return (owner with {State=credited},2);
+        }
+        var held = owner.State.Items.Where(i => i.Location == "main" && i.ItemId == material.Id).ToArray();
+        if (held.Length != 1 || !held[0].Stackable || held[0].UnlockAtUtc.HasValue ||
+            requested <= held[0].Count || requested > material.StackLimit) return (owner,-1);
+        var replenished = held[0] with { Count = requested, StackLimit = material.StackLimit };
+        var state = owner.State with { Items = owner.State.Items.Select(i => i == held[0] ? replenished : i).ToArray() };
+        SaveWorldAndItems(db, tx, role.Id, state);
+        tx.Commit();
+        return (owner with { State = state }, replenished.Slot);
+    }
+
+    internal sealed record GmItemGrant(LoadedCharacter Owner,byte Space,int[] Slots,bool Mailed=false);
+    internal GmItemGrant GmAddItem(LocalCharacter role,
         NativePvfResources resources, int itemId, bool dirty)
     {
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: false);
         var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
         var catalog = NativeItemCatalog.For(resources.Archive);
-        if (!catalog.Contains(itemId)) return (owner, 0, []);
+        if (!catalog.Contains(itemId)) return new(owner, 0, []);
         var item = catalog.Get(itemId);
-        if (item.Avatar != null || dirty && (item.Stackable || item.InventoryCategory != 1)) return (owner, 0, []);
+        if (item.Avatar != null || dirty && (item.Stackable || item.InventoryCategory != 1)) return new(owner, 0, []);
         int count = item.Stackable ? Math.Min(100, item.StackLimit) : 1;
         var state = owner.State;
+        if(itemId==2)
+        {
+            if(state.WinPoints>int.MaxValue-count) return new(owner,0,[]);
+            state=state with {WinPoints=state.WinPoints+count};
+            SaveWorldDocument(db,tx,role.Id,state);
+            tx.Commit();
+            return new(owner with {State=state},0,[2]);
+        }
         byte space = 7;
         int[] slots;
         if (item.EquipmentSlot == 23)
         {
             int slot;
             (state, slot) = InsertRewardCreature(db, tx, state, item, role.Id, resources);
-            if (slot < 0) return (owner, space, []);
+            if (slot < 0) return new(owner, space, []);
             slots = [slot];
         }
         else if (item.IsCreatureArtifact)
         {
             int slot = Enumerable.Range(140, 49).FirstOrDefault(i => !state.Items.Any(x => x.Location == "creature" && x.Slot == i), -1);
-            if (slot < 0) return (owner, space, []);
+            if (slot < 0) return new(owner, space, []);
             var artifact = NativeItemFactory.Standalone.CreateDefault(item, 1, slot) with { Location = "creature" };
             state = state with { Items = [..state.Items, artifact] };
             slots = [slot];
         }
         else if (item.InventoryCategory == 7)
         {
-            if (!item.IsSupportedCreatureSupply) return (owner, space, []);
+            if (!item.IsSupportedCreatureSupply) return new(owner, space, []);
             var supply = NativeItemFactory.Standalone.CreateDefault(item, count, 0);
-            if (!TryInsertCreatureSupply(state, supply, item, out state, out int slot)) return (owner, space, []);
+            if (!TryInsertCreatureSupply(state, supply, item, out state, out int slot)) return new(owner, space, []);
             slots = [slot];
         }
         else
@@ -517,24 +573,29 @@ internal sealed partial class LocalStore
             if (item.RandomOption)
             {
                 var options = resources.OptionGive.Generate(item);
-                if (options == null) return (owner, space, []);
+                if (options == null) return new(owner, space, []);
                 instance = NativeItemFactory.Standalone.CreateRandomOptionEquipment(item, 0, options);
             }
             else instance = NativeItemFactory.Standalone.CreateDefault(item, count, 0);
             if (dirty)
             {
-                if (!resources.Amplification.CanInvest(item, instance, 0, NativeEquipmentUpgradeRules.For(resources.Archive, true)))
-                    return (owner, space, []);
-                instance = resources.Amplification.RollAbility(item, instance, true, Runtime.NativeLibcRandom.Shared.GetRandInt);
-                if (instance.AmplifyType == 0) return (owner, space, []);
+                if(item.EquipmentSlot is <11 or 12 or >22) return new(owner,space,[]);
+                instance = resources.Amplification.RollAbility(item, instance, true, limit => Runtime.NativeLibcRandom.Shared.Range(0, limit - 1));
+                if (instance.AmplifyType == 0) return new(owner, space, []);
             }
-            if (!TryInsertPreparedItems(state, [instance], catalog, out var result)) return (owner, space, []);
+            if (!TryInsertPreparedItems(state, [instance], catalog, out var result))
+            {
+                if(!instance.OverflowsStack(state,catalog)) return new(owner,space,[]);
+                InsertGmMail(db,tx,role,resources,instance with {Location="mail"});
+                tx.Commit();
+                return new(owner,space,[],true);
+            }
             state = result.State;
             slots = result.Changed.Select(change => change.Slot).ToArray();
         }
         SaveWorldAndItems(db, tx, role.Id, state);
         tx.Commit();
-        return (owner with { State = state }, space, slots);
+        return new(owner with { State = state }, space, slots);
     }
 
     internal IReadOnlyList<NativePremiumTime> GmExpireContracts(int account, long now)
@@ -621,10 +682,6 @@ internal sealed partial class LocalStore
         if (def.InventoryCategory is 5 or 8 || def.InventoryCategory == 7 && !def.IsSupportedCreatureSupply) return false;
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: false);
-        var strings = NativeScriptStrings.For(resources.Archive);
-        var sender = strings.Lookup(4, "game_server_msg_143"u8, false);
-        var text = strings.Lookup(4, "game_server_msg_144"u8, false);
-        var now = _clock.GetUtcNow();
         WorldItem? item = null;
         if (id != 0)
         {
@@ -637,10 +694,20 @@ internal sealed partial class LocalStore
             else item = NativeItemFactory.Standalone.CreateDefault(def, 1, 0, 1);
             item = item with { Location = def.IsSupportedCreatureSupply || def.IsCreatureArtifact ? "creature" : "mail" };
         }
-        InsertMail(db, tx, role.Id, 0, sender[..Math.Min(sender.Length, 20)].ToArray(),
-            text[..Math.Min(text.Length, 255)].ToArray(), id == 0 ? 1 : 0, item, now.ToUnixTimeSeconds(), MailExpiration(now));
+        InsertGmMail(db,tx,role,resources,item);
         tx.Commit();
         return true;
+    }
+
+    private void InsertGmMail(Microsoft.Data.Sqlite.SqliteConnection db,Microsoft.Data.Sqlite.SqliteTransaction tx,
+        LocalCharacter role,NativePvfResources resources,WorldItem? item)
+    {
+        var strings = NativeScriptStrings.For(resources.Archive);
+        var sender = strings.Lookup(4, "game_server_msg_143"u8, false);
+        var text = strings.Lookup(4, "game_server_msg_144"u8, false);
+        var now = _clock.GetUtcNow();
+        InsertMail(db, tx, role.Id, 0, NativeScriptStrings.ClientText(sender.Span, 20),
+            NativeScriptStrings.ClientText(text.Span, 255), item==null ? 1 : 0, item, now.ToUnixTimeSeconds(), MailExpiration(now));
     }
 
     internal LoadedCharacter GmSetTroublemaker(LocalCharacter role, NativePvfResources resources, bool enabled)

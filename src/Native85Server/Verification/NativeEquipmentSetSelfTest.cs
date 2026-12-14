@@ -43,6 +43,10 @@ internal static class NativeEquipmentSetSelfTest
         var original = weapon with { UnlockAtUtc = 0 };
         var alternate = weapon with { Location = "reserve_equipment", Attributes = 1 };
         var state = initial.State with { Items = [..initial.State.Items.Where(i => i != weapon), original, alternate] };
+        var catalog=NativeItemCatalog.For(archive);
+        var materials=new[]{3012,3151,3015,3156,3028,3069,3027,3176,7454};
+        state=state with {Money=2404,Items=[..state.Items,..materials.Select((id,i)=>
+            NativeItemFactory.Standalone.CreateDefault(catalog.Get(id),1,122+i))]};
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database }.ToString()))
         {
             db.Open();
@@ -59,8 +63,35 @@ internal static class NativeEquipmentSetSelfTest
         await using (var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token))
         {
             await first.Login(account.Login); await first.Select();
+            int start=first.Seen.Count;
+            await first.Send(35,[220,0,0,1,5,100,0]);
             await first.Send(439, []);
             await first.ReadUntil(1, 439);
+            void CheckBag(int mark,bool sorted)
+            {
+                var savedBag=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+                var rows=new Dictionary<int,int>();
+                foreach(var packet in first.Seen.Skip(mark).Where(p=>p.Class==0 && p.Body.Length>0 && p.Body[0]==0))
+                {
+                    if(packet.Id==13) throw new InvalidDataException("sort reset the entire main bag");
+                    if(packet.Id!=14) continue;
+                    int count=BitConverter.ToUInt16(packet.Body,1);
+                    for(int i=0;i<count;i++)
+                    {
+                        int pos=3+i*32;
+                        int slot=BitConverter.ToUInt16(packet.Body,pos),id=BitConverter.ToInt32(packet.Body,pos+2);
+                        if(slot<3 || id is 0 or 1 or 2) throw new InvalidDataException("currency mixed with inventory slots");
+                        rows[slot]=id;
+                    }
+                }
+                if(savedBag.Money!=2404 || savedBag.Items.Where(i=>i.Location=="main").Any(i=>rows.GetValueOrDefault(i.Slot)!=i.ItemId) ||
+                    sorted && (rows[121]!=3012 || rows[130]!=-1))
+                    throw new InvalidDataException("missing bag slot refresh or stale sort source");
+            }
+            CheckBag(start,false);
+            start=first.Seen.Count;
+            await first.Send(20,[0]);await first.ReadUntil(1,20);await first.ReadUntil(0,251);
+            CheckBag(start,true);
             var list = new PacketReader(first.Seen.Single(p => p.Class == 0 && p.Id == 339).Body);
             list.U16();
             if (list.Byte() != 1 || list.Byte() != 1 || list.Byte() != 11 || list.I32() != weapon.ItemId)

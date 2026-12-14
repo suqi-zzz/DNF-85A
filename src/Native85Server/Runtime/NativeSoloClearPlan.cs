@@ -13,13 +13,17 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
     internal NativeDungeonMemberPreparation GenerateMember(TutorialRun run, NativeDungeonResult result, LoadedCharacter owner,
         ChannelDefinition channel, NativePvfResources resources, NativeMonsterRewardTable monsterRewards,
         NativeClearRewardEvents events, CharacterManageInfo manage, ushort worldUid,
-        IReadOnlyList<int?>? partyLuck = null, int? shareGold = null, float globalExperience=0,bool pcRoom=false)
+        IReadOnlyList<int?>? partyLuck = null, int? shareGold = null, float globalExperience=0,bool pcRoom=false,bool samePcRoom=false)
     {
         var dungeon = resources.Dungeons.Get(result.DungeonId);
         int level = run.Scene.BasisLevel;
         int rank = resources.Ranks.RewardBonusIndex(result.GradeScore);
         var factory = NativeItemFactory.Standalone;
         int members = partyLuck?.Count ?? 1;
+        if(run.Scene.Aincrad)
+            return resources.AincradRewards.Cards(owner.Character,
+                ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience),
+                resources.ClearRewards.GoldCardCommission(level));
         var goldContext = run.Kills.GoldContext(level, members, result.Difficulty, rank);
         int gold = shareGold ?? resources.Economy.GenerateClearGold(resources.ClearRewards, goldContext, factory.Random).Single();
         var generator = resources.CreateClearRewardGenerator(NativeItemGeneratorRandomOwners.For(resources.Archive).ClearCards);
@@ -38,7 +42,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var normal = new NativeCardReward(gold, CreateItem(generator.GenerateItem(dungeon, context)));
         var paid = new NativeCardReward(0, dungeon.GoldCardDisabled ? null : CreateItem(generator.GenerateGoldCard(dungeon, context,
             events.FreeGoldCard, events.BlankGoldCardItem, factory.Random)));
-        var experience = ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience);
+        var experience = ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience,samePcRoom);
         var member = new NativeDungeonMemberPreparation(owner.Character.AccountId, owner.Character.Id,
             experience, normal, pcRoom ? new NativeCardReward(0,CreateItem(generator.PcRoomBonus(dungeon,context,events.PcRoomBlank,factory.Random))) : null,
             paid, 0, events.FreeGoldCard ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
@@ -52,7 +56,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
     }
     internal static NativeClearExperienceResult ClearExperience(TutorialRun run, LoadedCharacter owner, ChannelDefinition channel,
         NativePvfResources resources, NativeMonsterRewardTable monsterRewards, NativeClearRewardEvents events,
-        CharacterManageInfo manage,int members,int rank,float globalExperience)
+        CharacterManageInfo manage,int members,int rank,float globalExperience,bool samePcRoom=false)
     {
         var dungeon=resources.Dungeons.Get(run.Scene.DungeonId);
         int level=run.Scene.BasisLevel;
@@ -62,9 +66,9 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var rates = new NativeClearBonusRates(DeathPenalty: 0, Rank: resources.Economy.RankBonus(rank),
             Avatar: members == 1 && owner.State.HasEquippedAvatar ? 0.02f : 0, Creature: owner.State.EquippedCreature == null ? 0 : 0.05f,
             PeriodItem: NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State, run.CurrentUtcSecond),
-            SamePcRoom: 0, ReturnParty: 0, NewParty: 0, PcRoomBurning: 0,
+            SamePcRoom: samePcRoom ? resources.Economy.PcRoomPartyRate : 0, ReturnParty: 0, NewParty: 0, PcRoomBurning: 0,
             DoubleEvent: events.ExtraExperiencePercent / 100.0f, GlobalEffect: globalExperience, Reserved: 0, Channel: channel.ClearExperienceRate(dungeon.Id),
-            ServerEvent: 0, PremiumAdvantage: 0, CharacterManage: resources.CharacterManage.ClearExperienceRate(manage, owner.Character.Level),
+            ServerEvent: 0, PremiumAdvantage: owner.Character.AdvantageExperience/100f, CharacterManage: resources.CharacterManage.ClearExperienceRate(manage, owner.Character.Level),
             GrowthPower: 0, PremiumExperience: (owner.Character.GrowthContract(resources.Archive,run.CurrentUtcSecond)?.ExperiencePercent ?? 0)/100f,
             BurningFatiguePercent: events.BurningFatigue ? resources.Fatigue.BurningBonus(owner.State.UsedFatigue) : 0,
             UpperMemberExperience: 0, GuildSkillExperience: checked((uint)((long)basis *

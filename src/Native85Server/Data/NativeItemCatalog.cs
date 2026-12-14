@@ -80,6 +80,7 @@ internal sealed record NativeItemDefinition(int Id, string Resource, bool Stacka
     internal float UpgradeCostDiscount { get; init; }
     internal float UpgradeProbabilityIncrease { get; init; }
     internal bool ReinforceTicket { get; init; }
+    internal bool GoldenWax { get; init; }
     internal int ReinforceValue { get; init; }
     internal int ReinforceRate { get; init; }
     internal (int Level, int Rate)? AmplificationTicket { get; init; }
@@ -262,6 +263,7 @@ internal sealed class NativeItemCatalog
             int? statusValue = null;
             // STStackableScript::Clear supplies 9,999,999 when [stack limit]
             // is absent, including ordinary quest materials such as 3080.
+            bool goldenWax = false;
             int level = 0, durability = 0, limit = stackable ? 9999999 : 1, questItemDropRateBonus = 0, minimumPvpRank = 0;
             string typeTag = equipment ? "[equipment type]" : "[stackable type]";
             string? type = null;
@@ -556,6 +558,8 @@ internal sealed class NativeItemCatalog
                         if (at + 1 < tokens.Count && tokens[at + 1].Type == 7)
                         {
                             characterRenameCard = tokens[at + 1].Text == "[character name change]";
+                            goldenWax = tokens[at + 1].Text == "[candle golden wax]" &&
+                                at + 2 < tokens.Count && tokens[at + 2].Text == "[/action type]";
                             cargoUpgradeCard = tokens[at + 1].Text == "[upgrade cargo]";
                             if (tokens[at + 1].Text == "[add avatar socket]" && at + 2 < tokens.Count &&
                                 (at + 3 == tokens.Count || tokens[at + 3].Type == 5))
@@ -676,6 +680,7 @@ internal sealed class NativeItemCatalog
                 UpgradeCostDiscount = upgradeCostDiscount,
                 UpgradeProbabilityIncrease = upgradeProbabilityIncrease,
                 ReinforceTicket = reinforceTicket,
+                GoldenWax = goldenWax,
                 ReinforceValue = reinforceValue,
                 ReinforceRate = reinforceRate,
                 AmplificationTicket = amplificationTicket,

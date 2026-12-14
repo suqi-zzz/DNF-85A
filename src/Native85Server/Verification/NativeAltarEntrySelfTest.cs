@@ -356,6 +356,11 @@ internal static class NativeAltarEntrySelfTest
                 clock.Now=clock.Now.AddSeconds(4);
                 await Open(client,3);
                 if (!client.Seen.Any(p=>p.Class==0 && p.Id==587 && p.Body[0]==3)) throw new InvalidDataException("Altar end window");
+                int menuStart=client.Seen.Count;
+                await client.Send(72,[2,1]); await client.Send(439,[]); await client.ReadUntil(1,439);
+                if (!client.Seen.Skip(menuStart).Any(p=>p.Class==1 && p.Id==72 && p.Body.AsSpan().StartsWith(new byte[]{1,2,1}))
+                    || client.Seen.Skip(menuStart).Any(p=>p.Class==0 && p.Id==24))
+                    throw new InvalidDataException("Altar menu preview must leave the completed stage open");
                 await client.Send(132,[]); await client.ReadUntil(0,24);
                 cmd.CommandText = "SELECT id FROM native_mail WHERE receiver_id=$role AND item IS NOT NULL";
                 int postal = Convert.ToInt32(cmd.ExecuteScalar());
@@ -367,6 +372,19 @@ internal static class NativeAltarEntrySelfTest
                     throw new InvalidDataException("Altar settlement state");
                 await Open(client,0);
                 await Select(3512); await client.ReadUntil(0,583);
+                await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
+                await client.Send(647,new byte[14]); await client.ReadUntil(1,647);
+                int failureStart=client.Seen.Count;
+                var deathFrame=client.Encode(40,new byte[4]);
+                await client.Write(deathFrame); await client.Write(deathFrame);
+                await client.Send(439,[]); await client.ReadUntil(1,439);
+                clock.Now=clock.Now.AddSeconds(2);
+                await client.Send(439,[]); await client.ReadUntil(1,439);
+                if (client.Seen.Skip(failureStart).Count(p=>p.Class==0 && p.Id==587 && BitConverter.ToInt32(p.Body)==1)!=1
+                    || client.Seen.Skip(failureStart).Any(p=>p.Class==0 && p.Id==588))
+                    throw new InvalidDataException("Altar rider death must give one failure and no victory reward");
+                await client.Send(72,[1,2]); await client.ReadUntil(1,72); await client.ReadUntil(0,24);
+                Console.WriteLine("PASS altar menu preview, rider death, replay and confirmed town return");
                 Console.WriteLine("PASS altar normal clear all enemies, failed commit retry, stars, ticket, mailed reward claim and next stage entry");
                 return;
             }

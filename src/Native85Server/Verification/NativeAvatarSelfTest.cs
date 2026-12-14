@@ -8,6 +8,42 @@ namespace Native85Server.Verification;
 
 internal static class NativeAvatarSelfTest
 {
+    private static void CloneAppearance(LocalStore store, NativePvfArchive archive, string database, CharacterTemplate template)
+    {
+        const int original=601550000, clone=42601;
+        var account=store.Login("avatar-clone",20,1);
+        if(store.Create(account,"CloneHat"u8.ToArray(),template)!=0) throw new InvalidDataException("clone fixture");
+        var role=store.Characters(account.Id).Single();
+        LoadedCharacter Reload()=>store.LoadCharacter(account.Id,role.Id,template,archive);
+        var state=Reload().State;
+        var hat=new WorldItem("equipment",0,original,1,0) { AdditionalInfo=501,Avatar=new(0,new byte[30],0,false) };
+        var clear=hat with { Location="avatar", ItemId=clone, AdditionalInfo=502 };
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=database}.ToString());
+        db.Open();
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(state with {Items=[..state.Items,hat,clear]}));
+        cmd.Parameters.AddWithValue("$id",role.Id); cmd.ExecuteNonQuery();
+        void Move(InventoryMoveRequest request)
+        {
+            var result=store.MoveInventory(account.Id,role.Id,template,archive,request);
+            if(result.Error!=0) throw new InvalidDataException($"clone move {result.Error}");
+        }
+        Move(new(1,0,clone,1,3,0,original,501,0,0));
+        var loaded=Reload();
+        var detail=WorldPackets.Detail(loaded,1,archive:archive);
+        int start=16+loaded.State.Stats.Length;
+        if(detail[start]!=0 || BitConverter.ToInt32(detail,start+1)!=clone || BitConverter.ToInt32(detail,start+12)!=original)
+            throw new InvalidDataException("reloaded equipped clone lost source appearance");
+        using var roster=new PacketWriter();
+        InventoryPackets.CompactEquipment(roster,store.Characters(account.Id).Single().EquipmentView,false,false);
+        if(BitConverter.ToInt32(roster.ToArray(),2)!=original) throw new InvalidDataException("clone selection appearance");
+        Move(new(3,0,clone,1,1,1,0,0,0,0));
+        Move(new(3,0,0,0,1,1,clone,502,0,0));
+        if(BitConverter.ToInt32(WorldPackets.Detail(Reload(),1,archive:archive),start+12)!=0)
+            throw new InvalidDataException("clone retained projection after unequip");
+        Console.WriteLine("PASS clone avatar equip, persisted detail, roster and unequip");
+    }
     internal static async Task Compound(NativePvfArchive source,string directory)
     {
         const int recipe=21, first=601550000, second=601550001, target=601550095;
@@ -22,6 +58,7 @@ internal static class NativeAvatarSelfTest
         var template = CharacterTemplates.Load(archive)[0];
         string database = Path.Combine(directory,"native85.db");
         var store = new LocalStore(database);
+        CloneAppearance(store,archive,database,template);
         var account = store.Login("avatar-compound",20,1);
         if(store.Create(account,"Compound"u8.ToArray(),template)!=0) throw new InvalidDataException("avatar fixture");
         var role = store.Characters(account.Id).Single();

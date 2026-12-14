@@ -4,6 +4,7 @@ namespace Native85Server.Data;
 internal sealed class NativeSkillLearning
 {
     internal int RequiredLevel { get; private init; } = 1;
+    internal int RequiredRank { get; private init; }
     internal int LevelInterval { get; private init; } = 1;
     internal int MaximumLevel { get; private init; }
     internal bool Special { get; private init; }
@@ -75,6 +76,7 @@ internal sealed class NativeSkillLearning
         return new()
         {
             RequiredLevel = required, LevelInterval = interval, MaximumLevel = maximum, Special = special,
+            RequiredRank = Scalar("[required rank]", 0),
             GuildGoldCosts = Ints("[purchase gold]"), GuildPointCosts = Ints("[purchase gsp]"),
             GuildLevel = Scalar("[required guild level]", 1), GuildLevelInterval = Scalar("[required guild level range]", 1),
             FirstMaximum = firstMaximum, SecondMaximum = Fixed("[second growtype maximum level]", 12),

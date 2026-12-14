@@ -13,6 +13,7 @@ internal sealed class NativePvfResources : IDisposable
     internal NativePvpMatchingRules PvpMatching { get; }
     internal NativePvpArenaMaps PvpMaps { get; }
     internal NativePvpGrades PvpGrades { get; }
+    internal NativePvpMissionBook PvpMissions { get; }
     internal NativeCharacterManageRules CharacterManage { get; }
     internal NativeMercenaryRules Mercenaries { get; }
     internal NativeFatigueAcceleration Acceleration { get; }
@@ -37,6 +38,8 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeCargoTransportRules CargoTransport { get; }
     internal NativeAuctionCatalog Auction { get; }
     internal NativeAmplificationCatalog Amplification { get; }
+    internal NativeReseal Reseal { get; }
+    internal NativeForging Forging { get; }
     internal NativeMapCatalog Maps => NativeMapCatalog.For(Archive);
     internal NativeDungeonCatalog Dungeons { get; }
     internal NativeTimeSpiral? TimeSpiral { get; }
@@ -58,6 +61,8 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeQuickPartyRules QuickParties { get; }
     internal NativeUpgradeRoomRules? UpgradeRooms { get; }
     internal NativeDespairTower Tower { get; }
+    internal NativeDespairTower Aincrad { get; }
+    internal NativeAincradRewards AincradRewards { get; }
     internal NativeBlacklistRules Blacklist { get; }
     internal NativeLuckRules Luck { get; }
     internal NativeChatEmoticonCatalog ChatEmoticons { get; }
@@ -72,11 +77,13 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeMarbleBoard MarbleBoard { get; }
     internal NativeKiriCargoRules KiriCargo { get; }
     internal NativeRandomOptionGive OptionGive { get; }
+    internal NativeOptionRegeneration OptionRegeneration { get; }
     internal NativeEquipmentGradeSamples EquipmentGradeSamples { get; }
     internal NativeAvatarCompoundCatalog AvatarCompounds { get; }
     internal NativeDisjointMachineRules Machines { get; }
     internal IReadOnlySet<int> RentalEquipment { get; }
     internal NativeDimensionRental DimensionRental { get; }
+    internal NativeDimensionRental PcRoomRental { get; }
     internal NativeGuildGrowth GuildGrowth { get; }
     internal NativeGrowthEquipmentRules GrowthEquipment { get; }
     internal NativeLotteryUpgrades LotteryUpgrades { get; }
@@ -111,6 +118,7 @@ internal sealed class NativePvfResources : IDisposable
             PvpMatching = new NativePvpMatchingRules(Archive);
             PvpMaps = new NativePvpArenaMaps(Archive);
             PvpGrades = new NativePvpGrades(Archive);
+            PvpMissions = NativePvpMissionBook.For(Archive);
             CharacterManage = new NativeCharacterManageRules(Archive);
             Mercenaries = new NativeMercenaryRules(Archive);
             Acceleration = NativeFatigueAcceleration.For(Archive);
@@ -173,6 +181,8 @@ internal sealed class NativePvfResources : IDisposable
             QuickParties = new(Archive);
             UpgradeRooms = NativeUpgradeRoomRules.Load(Archive);
             Tower = NativeDespairTower.For(Archive);
+            Aincrad = new(Archive,true);
+            AincradRewards = new(Archive);
             _ = NativeBloodAdmission.For(Archive);
             BloodRewards = new(Archive);
             HellParty = new(Archive);
@@ -190,11 +200,13 @@ internal sealed class NativePvfResources : IDisposable
             MarbleBoard = new(Archive);
             KiriCargo = new(Archive);
             OptionGive = new(Archive);
+            OptionRegeneration = new(Archive);
             EquipmentGradeSamples = new(Archive);
             AvatarCompounds = new(Archive);
             Machines = new(Archive);
-            DimensionRental = new(Archive);
-            RentalEquipment = ReadRentalEquipment(Archive).Concat(DimensionRental.Items).ToHashSet();
+            DimensionRental = new(Archive,"event/dimensionactivationevent.evt");
+            PcRoomRental = new(Archive,"etc/pcbangrentalservice.etc");
+            RentalEquipment = ReadRentalEquipment(Archive).Concat(PcRoomRental.Items).Concat(DimensionRental.Items).ToHashSet();
             GuildGrowth = new(Archive);
             GrowthEquipment = new(Archive);
             LotteryUpgrades = new(Archive);
@@ -209,6 +221,8 @@ internal sealed class NativePvfResources : IDisposable
             EquipmentUpgrade = NativeEquipmentUpgradeRules.For(Archive);
             _ = NativeEquipmentUpgradeRules.For(Archive, amplified: true);
             Amplification = NativeAmplificationCatalog.For(Archive);
+            Reseal = new NativeReseal(Archive);
+            Forging = new NativeForging(Archive);
         }
         catch (FileNotFoundException error)
         {
@@ -248,9 +262,9 @@ internal sealed class NativePvfResources : IDisposable
     private static IReadOnlySet<int> ReadRentalEquipment(NativePvfArchive archive)
     {
         var equipment = new HashSet<int>();
-        foreach (string path in new[] { "etc/pcbangrentalservice.etc", "etc/tw_rentalweapon.etc" })
+        const string path="etc/tw_rentalweapon.etc";
+        if (archive.ResolveServerScript(path) != null)
         {
-            if (archive.ResolveServerScript(path) == null) continue;
             var tokens = archive.Tokens(path);
             for (int index = 0; index < tokens.Count; index++)
             {

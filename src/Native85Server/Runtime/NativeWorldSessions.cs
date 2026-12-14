@@ -54,6 +54,15 @@ internal sealed partial class NativeWorldSessions(TimeProvider? clock = null, Lo
         private bool _isPvp = initialIsPvp;
         internal NativeMatchingQueue Matching => owner.GetMatching((serverGroup, channelId));
         internal void BroadcastLottery(byte[] body) => owner.PublishChannel((serverGroup,channelId),NotificationType.ENUM_NOTIPACKET_SERVER_BROADCAST,body);
+        internal void BroadcastAincradFloor(int floor)
+        {
+            using var w=new PacketWriter();w.I32(0);w.I32(floor);
+            var body=w.ToArray();
+            foreach(var member in owner._accounts.Values)
+                if(member.ServerGroup==serverGroup)
+                    member.Queue.TryWrite(new NativeMatchingPublication(member.SelectionId,NotificationType.ENUM_NOTIPACKET_SAO_CURRENT_FLOOR,body));
+        }
+        internal void BroadcastVendingText(byte[] body) => owner.PublishChannel((serverGroup,channelId),NotificationType.ENUM_NOTIPACKET_MESSAGE,body);
         internal void PublishAltarEntryState()
         {
             foreach (var peer in owner._accounts.Values)

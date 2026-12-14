@@ -26,6 +26,20 @@ internal static class NativeDeathTowerWireSelfTest
         rows.Write((byte)2); rows.Write(10001);
         rows.Write(bytes,at,bytes.Length-at);
         var files = new Dictionary<string, byte[]> { [dgn] = changed, [mob] = drop.ToArray() };
+        if (!settlement)
+        {
+            string apc = "aicharacter/" + NativeCharacterInitialData.Index(source,"aicharacter/aicharacter.lst")[600];
+            files[apc] = NativePvfFixture.PrependIntegerList(source,apc,"[pvp win point]",[17,17]);
+        }
+        // This fixture tests the level-20 tower gate independently of the current PVF's
+        // separate daily script, which also grants the same item below level 20.
+        const string dailyItems="etc/chn_server_limititemusageinfo.etc";
+        var dailyTokens=source.Tokens(dailyItems);
+        int refill=NativePvfSections.FindUnique(dailyTokens,dailyItems,"[refill item]")+1;
+        for(int row=refill;dailyTokens[row].Type!=5;row+=3)
+            if(dailyTokens[row].Integer==LocalStore.TowerInvitationId)
+                files[dailyItems]=NativePvfFixture.ChangeToken(source,dailyItems,dailyTokens[row+2],
+                    NativePvfFixture.EnsureString(source,files,"2014-09-25 06:00:00"),files.GetValueOrDefault(dailyItems));
         if (settlement)
         {
             // Keep only the original first map, making this fixture's third monster the final kill.
@@ -129,6 +143,24 @@ internal static class NativeDeathTowerWireSelfTest
         }
         await client.Write(enter);
         await client.Send(37, new byte[8]); await client.ReadUntil(1,37); await client.ReadUntil(0,30);
+        if(!settlement)
+        {
+            using var grant=db.CreateCommand();
+            grant.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            grant.Parameters.AddWithValue("$account",account.Id);grant.ExecuteNonQuery();
+            using var mode=new PacketWriter();mode.Ascii("//"+settings.GameMasterCommands.StartMode);
+            await client.Send(176,mode.ToArray());
+            using var setHp=new PacketWriter();setHp.Ascii("//sethp 321");
+            var frame=client.Encode(176,setHp.ToArray());
+            int firstHp=client.Seen.Count;
+            await client.Write(frame);await client.Write(frame);
+            await client.Send(439,[]);await client.ReadUntil(1,439);
+            var hp=client.Seen.Skip(firstHp).Where(p=>p.Class==0 && p.Id==136).ToArray();
+            ushort expected=BitConverter.ToUInt16(client.Seen.Single(p=>p.Class==1 && p.Id==4).Body,9);
+            if(hp.Length!=1 || BitConverter.ToUInt16(hp[0].Body)!=expected || BitConverter.ToInt32(hp[0].Body,2)!=321)
+                throw new InvalidDataException("tower GM HP update missing or duplicated");
+            await client.Send(107,[0]);await client.Send(439,[]);await client.ReadUntil(1,439);
+        }
         Check(Reload().Items.Single(i => i.ItemId == ticket).Count == 1);
         int initialExperience = Reload().Experience;
         await client.Send(159,[1]);
@@ -163,6 +195,19 @@ internal static class NativeDeathTowerWireSelfTest
             Check(gold > 0 && preview.Byte() == 0 && preview.Byte() == 0 && preview.Byte() == 0);
             var before = Reload();
             await client.DisposeAsync();
+            var material=NativeItemCatalog.For(settings.Archive).Get(8474);
+            var full=NativeItemFactory.Standalone.CreateDefault(material,material.StackLimit,3);
+            var prize=NativeItemFactory.Standalone.CreateDefault(material,1,0);
+            var overflow=pending with {Reward=pending.Reward with {Prizes=[..pending.Reward.Prizes,new(8474,1,prize)]}};
+            using(var fixture=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+            {
+                fixture.Open(); using var seed=fixture.CreateCommand();
+                seed.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+                seed.Parameters.AddWithValue("$id",role.Id);
+                seed.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(before with {PendingDeathTower=overflow,
+                    Items=[..before.Items.Where(i=>i.Location!="main" || i.Slot!=3 && i.ItemId!=8474),full]}));
+                Check(seed.ExecuteNonQuery()==1);
+            }
             await using (var recovery = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token))
             {
                 await recovery.Login(account.Login); await recovery.Select();
@@ -172,6 +217,10 @@ internal static class NativeDeathTowerWireSelfTest
             }
             await using var repeat = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
             await repeat.Login(account.Login); await repeat.Select();
+            Check(Reload().Items.Single(i=>i.ItemId==8474).Count==material.StackLimit);
+            if(store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false)
+                .Rows.Count(m=>m.Item is {ItemId:8474,Count:1})!=1)
+                throw new InvalidDataException("death tower overflow lost or duplicated across recovery");
             Check(Reload().Experience == before.Experience + pending.Reward.Experience && Reload().Money == before.Money + gold);
             Seed(LocalStore.InsertNativeItems(Reload(), [(ticket,2)], NativeItemCatalog.For(settings.Archive)).State);
             await repeat.Send(36,move);
@@ -203,6 +252,55 @@ internal static class NativeDeathTowerWireSelfTest
         second.I32();
         Check(second.U16() == settings.Dungeons.Get(id).DeathTowerMaps[1]);
         Check(Reload().Items.Where(i => i.ItemId == 6500).Sum(i => i.Count) == 3);
+        Check(second.Byte()>0);
+        _=second.I32();
+        ushort apcUid=second.U16();
+        Check(second.I32()==600);
+        await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
+        await client.Send(159,[1]);
+        int beforePoints=Reload().WinPoints, beforeKill=client.Seen.Count;
+        var apcKill=client.Encode(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(apcUid));
+        await client.Write(apcKill); await client.ReadUntil(0,38);
+        Check(Reload().WinPoints==beforePoints+17 && HasStackNotice(client,beforeKill,2,beforePoints+17));
+        await client.Write(apcKill); await client.ReadUntil(1,39);
+        Check(Reload().WinPoints==beforePoints+17);
+        Console.WriteLine("PASS tower floor 2 APC 600: isolated PVF +17 win points, wallet update, replay rejection");
+        var baseline=new NativeDeathTowerStages(source);
+        var enemy=new TutorialMonster(600,20,5,100,0);
+        int balance=Reload().WinPoints;
+        void VerifyTowerPoints(int expected)
+        {
+            foreach(int towerId in new[]{11000,11001})
+            {
+                var tower=settings.Dungeons.Get(towerId);
+                int points=baseline.KillReward(tower,enemy,0).WinPoints;
+                if(points!=1 || baseline.KillReward(tower,enemy with {Team=0},0).WinPoints!=0)
+                    throw new InvalidDataException($"tower {towerId} APC default expected 1, got {points}");
+                store.AwardDeathTowerKill(role,settings,towerId,0,enemy,0,points,channel,store.CharacterManage(account.Id,settings.CharacterManage),null);
+                balance+=expected;
+                if(Reload().WinPoints!=balance) throw new InvalidDataException($"tower {towerId} expected balance {balance}");
+            }
+        }
+        VerifyTowerPoints(1);
+        Check(store.GmSetEvent(39,true,1000,0));
+        VerifyTowerPoints(10);
+        Check(store.GmSetEvent(39,false,0,0));
+        VerifyTowerPoints(1);
+        Console.WriteLine("PASS 11000/11001 default APC +1, event 39 at 1000% +10, disabled +1, allies +0");
+        using(var events=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            events.Open();using var change=events.CreateCommand();
+            change.CommandText="INSERT INTO dnf_event_log(event_type,server_id,start_time,end_time,parameter1,parameter2) VALUES(39,0,0,0,150,0)";
+            change.ExecuteNonQuery();
+            var apc=new TutorialMonster(600,20,5,100,0,0,0);
+            var manage=store.CharacterManage(account.Id,settings.CharacterManage);
+            int Award(int points)=>store.AwardDeathTowerKill(role,settings,id,0,apc,0,points,channel,manage,null).Owner.State.WinPoints;
+            if(Award(0)!=balance || Award(17)!=balance+25 || Reload().WinPoints!=balance+25)
+                throw new InvalidDataException("death tower event 39 must multiply 17 by 150% and truncate to 25");
+            change.CommandText="UPDATE dnf_event_log SET end_time=1 WHERE event_type=39";change.ExecuteNonQuery();
+            if(Award(17)!=balance+42) throw new InvalidDataException("ended event must restore base win points");
+            Console.WriteLine("PASS death tower event 39: zero stays zero, 17 to 25, end restored 17");
+        }
         await client.Send(42, []); await client.ReadUntil(0, 23);
         Check(!Reload().InDeathTower && !Reload().Items.Any(i => i.ItemId == 6500));
         Check(Reload().Fatigue == state.Fatigue);

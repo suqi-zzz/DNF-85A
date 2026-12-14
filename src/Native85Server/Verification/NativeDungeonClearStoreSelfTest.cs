@@ -217,6 +217,19 @@ internal static class NativeDungeonClearStoreSelfTest
             && BinaryPrimitives.ReadInt32LittleEndian(delayedNotice.Body.AsSpan(41)) == 1,
             "a delayed recovery publication uses the actual post-consumption quantity instead of restoring the old receipt snapshot");
 
+        var stack=Create("Overflow",1000);
+        var initial=Reload(stack);
+        SetState(stack.Path,initial,initial.State with { Items=[..initial.State.Items.Where(i=>i.ItemId!=potion.ItemId &&
+            !(i.Location=="main" && i.Slot==3)),potion with {Count=potion.StackLimit}] });
+        var rewards=Input(stack);
+        rewards[0]=rewards[0]! with { Normal=new(26,potion) };
+        Prepare(stack,rewards);Timeout(stack);
+        Check(Pay(stack).Applied && !Pay(stack).Applied,"overflow payout is committed only once");
+        var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var letters=stack.Store.MailPage(stack.Account.Id,stack.Role.Character.Id,now,new(),false).Rows
+            .Where(r=>r.Item?.ItemId==potion.ItemId).ToArray();
+        Check(letters.Length==1 && letters[0].Item!.Count==2 && Reload(stack).State.Items.Single(i=>i.ItemId==8474).Count==potion.StackLimit,
+            "full shortcut stack sends one overflow attachment instead of losing the card");
         var full = Create("Capacity", 1000); Prepare(full, Input(full));
         var fullOwner = Reload(full); var existingGear = fullOwner.State.Items.First(item => !item.Stackable);
         SetState(full.Path, fullOwner, fullOwner.State with { Items = [..fullOwner.State.Items,

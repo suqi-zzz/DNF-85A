@@ -269,7 +269,7 @@ internal sealed partial class LocalStore
         return (int)(low | (middle << 9) | (high << 18));
     }
     internal QuestActionResult ChangeQuest(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, NativeQuestCatalog catalog, QuestActionRequest request)
+        NativePvfArchive archive, NativeQuestCatalog catalog, QuestActionRequest request, bool gmAccept = false)
     {
         lock (_gate)
         {
@@ -281,7 +281,7 @@ internal sealed partial class LocalStore
             if (request.Command == 31)
             {
                 if (definition == null) return new(loaded, 1, 0);
-                result = PlanQuestAcceptance(loaded, archive, definition);
+                result = PlanQuestAcceptance(loaded, archive, definition, gmAccept);
                 if (result.Error != 0) return result;
             }
             else
@@ -305,12 +305,12 @@ internal sealed partial class LocalStore
     }
 
     private static QuestActionResult PlanQuestAcceptance(LoadedCharacter loaded, NativePvfArchive archive,
-        NativeQuestDefinition definition)
+        NativeQuestDefinition definition, bool gmAccept = false)
     {
         var state = loaded.State;
         if (state.ActiveQuests.Any(quest => quest.QuestId == definition.Id)
             || !definition.Repeatable && state.ClearedQuests[definition.Id] != 0) return new(loaded, 18, 0);
-        if (!definition.CanAccept(loaded)) return new(loaded, 1, 0);
+        if (!gmAccept && !definition.CanAccept(loaded)) return new(loaded, 1, 0);
         var items = NativeItemCatalog.For(archive);
         var pending = MissingQuestDependItems(state, definition.GivenItems, items);
         if (!TryInsertNativeItems(state, pending, items, out var inserted) || inserted.Changed.Count > byte.MaxValue)

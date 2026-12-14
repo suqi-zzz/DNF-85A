@@ -42,6 +42,8 @@ internal static class NativeInitialQuestSelfTest
             "PVF 1016 covers every class except the female slayer");
         Check(catalog.Find(4634)!.Targets.Single().Job == 11,
             "PVF 4634 is the female slayer's own opening quest");
+        Check(catalog.Find(9501) is {Event:true} && initial.ForJob(0)==1016,
+            "the event quest 9501 does not collide with the permanent opening quest 1016");
 
         var store = new LocalStore(path);
         var account = store.Login("initial-quest-regression", 20, 1);

@@ -259,10 +259,12 @@ internal sealed class NativeGameMasterCommands
                 return int.TryParse(words[length+1],NumberStyles.None,CultureInfo.InvariantCulture,out second);
             }
             int count = ArgumentCount(op);
+            if (op==NativeGmOperation.EvolvePet && words.Length==length) return true;
             if (count != words.Length - length) return false;
             var style = op is NativeGmOperation.Level or NativeGmOperation.NpcFavor or NativeGmOperation.FavorTerm
                 ? NumberStyles.AllowLeadingSign : NumberStyles.None;
             return (count == 0 || int.TryParse(words[length], style, CultureInfo.InvariantCulture, out amount))
+                && (op!=NativeGmOperation.EvolvePet || amount>0)
                 && (count < 2 || int.TryParse(words[length + 1], style, CultureInfo.InvariantCulture, out second))
                 && (count < 3 || int.TryParse(words[length + 2], style, CultureInfo.InvariantCulture, out third));
         }

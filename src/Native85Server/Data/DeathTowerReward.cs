@@ -6,7 +6,7 @@ namespace Native85Server.Data;
 internal sealed record DeathTowerPrize(int Id, int Amount, WorldItem? Item);
 internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes, int? LuckAfter)
 {
-    internal byte[] DisplayPacket()
+    internal byte[] DisplayPacket(bool bossTower=false)
     {
         using var packet = new PacketWriter();
         packet.I32(Experience);
@@ -16,7 +16,7 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
             packet.I32(prize.Id);
             packet.I32(prize.Amount);
         }
-        packet.Zeros(3); // Empty seats in a solo tower.
+        if(!bossTower) packet.Zeros(3); // Death tower includes the other three seats.
         return packet.ToArray();
     }
 
@@ -24,7 +24,7 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
         NativeDungeonDefinition dungeon, int stage, int recordBonus, uint levelReward,
         NativeClearRewardEvents events, ChannelDefinition channel, CharacterManageInfo manage, long now)
     {
-        var rules = resources.DeathTowerRules;
+        var rules = dungeon.IsBossTower ? resources.DeathTowerStages.BossRules(dungeon.Id) : resources.DeathTowerRules;
         byte level = owner.Character.Level;
         int count = rules.CardCount(dungeon, stage, recordBonus);
         var thresholds = rules.ProbabilityThresholds(stage);
@@ -66,10 +66,16 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
                 luck = target-current == 100000 ? 100000 : Math.Clamp(target,0,99999);
             }
         }
+        // CBossPlay passes a zero-initialized bonus parameter. Guild skill EXP is added separately by CParty.
+        if(dungeon.IsBossTower)
+        {
+            long guildBonus=(long)basis*NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character)/100;
+            return new(checked((int)Math.Min(cap,basis+guildBonus)),prizes,luck);
+        }
         var rates = new NativeClearBonusRates(DeathPenalty:0, Rank:0, Avatar:owner.State.HasEquippedAvatar ? 0.02f : 0, Creature:owner.State.EquippedCreature == null ? 0 : 0.05f,
             PeriodItem:NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State,now),
             SamePcRoom:0, ReturnParty:0, NewParty:0, PcRoomBurning:0, DoubleEvent:events.ExtraExperiencePercent/100f,
-            GlobalEffect:0, Reserved:0, Channel:channel.ClearExperienceRate(dungeon.Id), ServerEvent:0, PremiumAdvantage:0,
+            GlobalEffect:0, Reserved:0, Channel:channel.ClearExperienceRate(dungeon.Id), ServerEvent:0, PremiumAdvantage:owner.Character.AdvantageExperience/100f,
             CharacterManage:resources.CharacterManage.ClearExperienceRate(manage,level), GrowthPower:0,
             PremiumExperience:(owner.Character.GrowthContract(resources.Archive,now)?.ExperiencePercent ?? 0)/100f,
             BurningFatiguePercent:events.BurningFatigue ? resources.Fatigue.BurningBonus(owner.State.UsedFatigue) : 0,

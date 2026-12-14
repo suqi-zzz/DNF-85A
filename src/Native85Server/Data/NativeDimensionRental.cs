@@ -21,9 +21,8 @@ internal sealed class NativeDimensionRental
     private readonly Dictionary<(int Job,int Key),List<RentalPiece[]>> _selection=[];
     private readonly Dictionary<(int Job,int Growth),List<RentalPiece[]>> _gifts=[];
     internal readonly HashSet<int> Items=[];
-    internal NativeDimensionRental(NativePvfArchive archive)
+    internal NativeDimensionRental(NativePvfArchive archive,string path)
     {
-        const string path="event/dimensionactivationevent.evt";
         var tokens=archive.Tokens(path); int at=0,job=-1;
         List<RentalPiece[]>? packages=null;
         bool giving=false;
@@ -45,7 +44,7 @@ internal sealed class NativeDimensionRental
                         _sections.Add((key,minimum));
                     }
                     End("[/section]"); break;
-                case "[select group]":
+                case "[group]": case "[select group]":
                     giving=false; job=NativeJobIds.FromItemTag(Word());
                     packages=[]; _selection.TryAdd((job,Number()),packages); break;
                 case "[give group]": giving=true; job=NativeJobIds.FromItemTag(Word()); break;
@@ -63,7 +62,7 @@ internal sealed class NativeDimensionRental
                         entries.Add(new(item,(byte)upgrade)); Items.Add(item);
                     }
                     End("[/package selection]"); packages.Add(entries.ToArray()); break;
-                case "[/select group]": case "[/grow type]": packages=null; break;
+                case "[/group]": case "[/select group]": case "[/grow type]": packages=null; break;
                 case "[/give group]": packages=null;giving=false;break;
             }
         }
@@ -78,9 +77,9 @@ internal sealed class NativeDimensionRental
         "asura" or "grappler" or "spitfire" or "witch" or "avenger"=>4,
         _=>ushort.MaxValue };
 
-    internal RentalPiece[]? Resolve(LocalCharacter role,RentalSelection selection)
+    internal RentalPiece[]? Resolve(LocalCharacter role,RentalSelection selection,int grade)
     {
-        int row=_sections.FindLastIndex(s=>s.Minimum<=role.PvpRecord.Grade);
+        int row=_sections.FindLastIndex(s=>s.Minimum<=grade);
         if(row<0) return null;
         int key=_sections[row].Key;
         if(!_selection.TryGetValue((role.Job,key),out var groups) || selection.Section>=groups.Count ||
@@ -91,19 +90,30 @@ internal sealed class NativeDimensionRental
     }
 }
 
-internal sealed record RentalReceipt(byte Error,LoadedCharacter? Owner=null,byte[]? Reply=null,byte[]? Update=null,bool Equipment=false);
+internal sealed record RentalReceipt(byte Error,LoadedCharacter? Owner=null,byte[]? Reply=null,byte[]? Update=null,bool Equipment=false,bool Reserve=false);
 
 internal sealed partial class LocalStore
 {
-    internal RentalReceipt RentDimensionItems(LocalCharacter role,NativePvfResources settings,RentalSelection selection,int channelType)
+    private static WorldState ReturnExpiredPcGear(LocalCharacter role,WorldState state,bool realmPcRoom)
+    {
+        if(realmPcRoom || role.PcRoomUntil!=0 || !state.Items.Any(i=>i.RentalType==1)) return state;
+        return state with {Items=state.Items.Where(i=>i.RentalType!=1).ToArray()};
+    }
+
+    internal RentalReceipt RentItems(LocalCharacter role,NativePvfResources settings,RentalSelection selection,int channelType,bool realmPcRoom)
     {
         using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
-        if(selection.Type!=2 || !LoadEventParameter(db,tx,94,_clock.GetUtcNow().ToUnixTimeSeconds()).HasValue) return new(8);
-        if(channelType is 15 or 16) return new(7);
+        long now=_clock.GetUtcNow().ToUnixTimeSeconds();
+        if(selection.Type is not (1 or 2) || selection.Type==2 && !LoadEventParameter(db,tx,94,now).HasValue) return new(8);
         var owner=LoadCharacter(db,tx,role.AccountId,role.Id,settings.Templates[role.Job],settings.Archive);
-        if(owner.Character.Level<=64) return new(14);
-        if(owner.Character.FirstGrowType==0) return new(254);
-        var pieces=settings.DimensionRental.Resolve(owner.Character,selection);
+        if(selection.Type==1 && !realmPcRoom && owner.Character.PcRoomUntil<=now) return new(8);
+        if(channelType is 15 or 16) return new(7);
+        if(selection.Type==2 && owner.Character.Level<=64) return new(14);
+        if(selection.Type==2 && owner.Character.FirstGrowType==0) return new(254);
+        int grade=owner.Character.PvpRecord.Grade;
+        if(selection.Type==1 && ActiveContracts(db,tx,role.AccountId,now).Any(c=>c.Type==22)) grade+=5;
+        var table=selection.Type==1 ? settings.PcRoomRental : settings.DimensionRental;
+        var pieces=table.Resolve(owner.Character,selection,grade);
         if(pieces==null || pieces.Length>11) return new(1);
         var catalog=NativeItemCatalog.For(settings.Archive);
         var rewards=new List<WorldItem>();
@@ -113,20 +123,22 @@ internal sealed partial class LocalStore
             var item=catalog.Get(piece.Item);
             if(item.Stackable || item.InventoryCategory!=1) return new(1);
             var made=NativeItemFactory.Standalone.CreateDefault(item,1,0);
-            rewards.Add(made with { Attributes=(byte)((made.Attributes&0xe0)|piece.Upgrade),RentalType=2 });
+            rewards.Add(made with { Attributes=(byte)((made.Attributes&0xe0)|piece.Upgrade),RentalType=selection.Type });
         }
         if(!TryInsertPreparedItems(owner.State,rewards,catalog,out _)) return new(203);
-        var previous=owner.State.Items.Where(i=>i.RentalType==2 && i.Location is "main" or "equipment").ToArray();
+        var previous=owner.State.Items.Where(i=>i.RentalType==selection.Type && i.Location is "main" or "equipment" or "reserve_equipment").ToArray();
         var state=owner.State with { Items=owner.State.Items.Except(previous).ToArray() };
         if(!TryInsertPreparedItems(state,rewards,catalog,out var inserted)) return new(203);
-        using var reply=new PacketWriter(); reply.Byte(1); reply.Byte(checked((byte)previous.Length));
-        foreach(var old in previous)
+        // CMD491 identifies only bag and worn slots. The second set has its own NOTI339 list.
+        var visible=previous.Where(i=>i.Location!="reserve_equipment").ToArray();
+        using var reply=new PacketWriter(); reply.Byte(1); reply.Byte(checked((byte)visible.Length));
+        foreach(var old in visible)
         { reply.Byte(old.Location=="equipment" ? (byte)3 : (byte)0); reply.U16(checked((ushort)old.Slot)); }
         using var update=new PacketWriter(); update.Byte(0); update.U16(checked((ushort)inserted.Changed.Count));
         foreach(var change in inserted.Changed)
             update.Bytes(InventoryPackets.UpdatedSlot(inserted.State,new(0,checked((short)change.Slot),0))[3..]);
         ValidateWorldState(role,inserted.State); SaveWorldAndItems(db,tx,role.Id,inserted.State);
         tx.Commit();
-        return new(0,owner with {State=inserted.State},reply.ToArray(),update.ToArray(),previous.Any(i=>i.Location=="equipment"));
+        return new(0,owner with {State=inserted.State},reply.ToArray(),update.ToArray(),visible.Any(i=>i.Location=="equipment"),visible.Length!=previous.Length);
     }
 }

@@ -12,7 +12,7 @@ internal sealed record LocalAccount(int Id, string Login, byte Age, byte Sex, by
     internal int SchoolId { get; init; }
 }
 internal readonly record struct EquipmentAppearance(int Slot, int ItemId, byte Attributes, bool Amplified = false,
-    uint Expansion = 0, bool FullOverlay = false);
+    uint Expansion = 0, bool FullOverlay = false, byte Forging = 0, int ClearAvatar = 0);
 internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Name, byte Job, byte GrowType, byte Level)
 {
     internal IReadOnlyList<EquipmentAppearance> EquipmentView { get; init; } = [];
@@ -28,6 +28,10 @@ internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Na
     internal int ContractSkillLevels { get; init; }
     internal long GrowthContractUntil { get; init; }
     internal long PcRoomUntil {get;init;}
+    internal int AdvantageExperience { get; init; }
+    internal int InventoryPercent { get; init; }
+    internal int FatiguePercent { get; init; }
+    internal ushort TotalFatigueLimit(ushort basis)=>checked((ushort)(basis+(long)basis*FatiguePercent/100));
     internal NativePremiumProduct? GrowthContract(NativePvfArchive archive,long now) =>
         GrowthContractUntil>now ? NativeCeraCatalog.For(archive).GrowthContract : null;
     internal IReadOnlyDictionary<string,int>? ContractEquipmentLevels { get; init; }
@@ -49,7 +53,13 @@ internal sealed partial class LocalStore
     private readonly HashSet<string> _mailWords = new(StringComparer.Ordinal);
     internal NativeMonsterRewardTable MonsterRewards { get; }
     private sealed record EventSettings(NativeClearRewardEvents Clear, bool Weekend, bool Unlimited, bool Monster,
-        int TableRatio, bool SecretShop, int MaxFatigue, int? School, int? Cera);
+        int TableRatio, bool SecretShop, int MaxFatigue, int? School, int? Cera,
+        (int First,int Second)? PcDrop,bool PcDrop2);
+    internal (bool First,bool Second) PcDropEvents(bool pcRoom)
+    {
+        var events=_eventSettings;
+        return (pcRoom ? events.PcDrop.HasValue : events.PcDrop is (1,0), pcRoom && events.PcDrop2);
+    }
     private volatile EventSettings _eventSettings;
     internal NativeClearRewardEvents ClearRewardEvents => _eventSettings.Clear;
     internal bool WeekendFatigueEvent => _eventSettings.Weekend;
@@ -66,7 +76,7 @@ internal sealed partial class LocalStore
         var cera = Param(17);
         return new(new(Param(16).HasValue,Param(19).HasValue,Param(3) ?? 0,Param(15).HasValue,Param(29).HasValue),
             Param(87).HasValue,Param(1).HasValue,Param(36).HasValue,Param(7) ?? 1,Param(58).HasValue,
-            Param(2) ?? 100,Param(9),cera is > 1000 ? 0 : cera);
+            Param(2) ?? 100,Param(9),cera is > 1000 ? 0 : cera,LoadEventWords(db,tx,22,now),Param(48).HasValue);
     }
     internal LocalStore(string path, TimeProvider? clock = null, NativeChannelSchedule? schedule = null)
     {
@@ -492,7 +502,8 @@ internal sealed partial class LocalStore
                    COALESCE(i.slot,e.value->>'Slot') AS equip_slot,COALESCE(i.item_id,e.value->>'ItemId'),
                    COALESCE(v.grow_avatar_visible,0),COALESCE(m.mercenary_finish_time,0),COALESCE(e.value->>'Attributes',0),
                    COALESCE(e.value->>'AmplifyType',0)<>0, r.character_id IS NOT NULL, COALESCE(link.partner,0),
-                   COALESCE(e.value->>'$.Avatar.Expansion',0),COALESCE(e.value->>'$.Avatar.FullOverlay',0)
+                   COALESCE(e.value->>'$.Avatar.Expansion',0),COALESCE(e.value->>'$.Avatar.FullOverlay',0),
+                   COALESCE(e.value->>'Forging',0),COALESCE(e.value->>'$.Avatar.ClearAvatar',0)
             FROM characters c
             LEFT JOIN character_pending_rename r ON r.character_id=c.id
             LEFT JOIN character_links link ON link.character_id=c.id
@@ -523,7 +534,7 @@ internal sealed partial class LocalStore
                         MercenaryFinishTime = reader.GetInt64(10), RenamePending = reader.GetBoolean(13), LinkedCharacter = reader.GetInt32(14) });
             }
             if (!reader.IsDBNull(7)) appearance.Add(new(reader.GetInt32(7), reader.GetInt32(8), reader.GetByte(11), reader.GetBoolean(12),
-                checked((uint)reader.GetInt64(15)),reader.GetBoolean(16)));
+                checked((uint)reader.GetInt64(15)),reader.GetBoolean(16),reader.GetByte(17),reader.GetInt32(18)));
         }
         return result;
     }

@@ -65,6 +65,7 @@ internal sealed record BoosterUseResult(byte Error, LoadedCharacter? Owner = nul
     byte[]? Reply = null, bool Mail = false, WorldCoolTimeItem? SessionCooldown = null)
 {
     internal IReadOnlyList<NativePremiumTime> ActivatedContracts { get; init; } = [];
+    internal List<int> CreatureSlots { get; init; } = [];
 }
 
 internal sealed partial class LocalStore
@@ -115,6 +116,7 @@ internal sealed partial class LocalStore
                     continue;
                 }
                 if (candidate.StackableType is "[booster]" or "[booster selection]") continue;
+                if (candidate is { EquipmentSlot:23, CreatureSubtype:>0 }) continue;
                 if (!candidate.Stackable && candidate.InventoryCategory == 1 && !cera.PremiumItems.Contains(candidate.Id)
                     && !NativeCeraSpecialIds.Contains(candidate.Id)) continue;
                 if (!CanDeliverCeraItem(candidate) || cera.PremiumItems.Contains(candidate.Id) ||
@@ -135,10 +137,23 @@ internal sealed partial class LocalStore
             var changes = new Dictionary<int,ItemGrant>();
             var output = new List<NativeCeraOutput>();
             var contracts = new List<NativePremiumTime>();
+            var creatureSlots = new List<int>();
             bool mail = false;
             foreach (var reward in picked?.Select(p=>new NativeCeraOutput(p.Item,p.Count)) ?? booster.Draw())
             {
                 var choice=picked?.First(p=>p.Item==reward.ItemId);
+                if (reward.ItemId!=1 && items.Get(reward.ItemId) is { EquipmentSlot:23, CreatureSubtype:>0 } egg)
+                {
+                    for (int n=0;n<reward.Count;n++)
+                    {
+                        var (next,petSlot)=InsertRewardCreature(db,tx,state,egg,role.Id,resources);
+                        if (petSlot<0) return new(203);
+                        state=next;
+                        creatureSlots.Add(petSlot);
+                        output.Add(new(egg.Id,1));
+                    }
+                    continue;
+                }
                 if (cera.Contracts.TryGetValue(reward.ItemId,out var contract))
                 {
                     if (!contract.SupportsCheckout) return new(19);
@@ -213,7 +228,7 @@ internal sealed partial class LocalStore
             SaveWorldAndItems(db, tx, role.Id, state);
             tx.Commit();
             return new(0, loaded with { State = state }, changedSlots.Distinct().ToArray(), response.ToArray(), mail, overflow)
-                { ActivatedContracts = contracts };
+                { ActivatedContracts = contracts, CreatureSlots = creatureSlots };
         }
     }
 }

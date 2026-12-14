@@ -111,9 +111,7 @@ internal static class NativeTownEconomyPackets
         var reader = new PacketReader(body);
         byte mode = reader.Byte(); short targetSlot = unchecked((short)reader.U16()); uint targetItemId = reader.U32();
         short materialSlot = unchecked((short)reader.U16()); ushort ticketSlot = reader.U16();
-        uint nameLength = reader.U32();
-        if (nameLength > 32) throw new InvalidDataException("强化装备显示名称过长。");
-        byte[] name = reader.Bytes((int)nameLength); reader.EndWithCipherTail();
+        byte[] name = reader.Dstr(128); reader.EndWithCipherTail();
         return new(mode, targetSlot, targetItemId, materialSlot, ticketSlot, name);
     }
 

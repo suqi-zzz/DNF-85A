@@ -53,13 +53,19 @@ internal static class NativeMailPackets
     // letter count/rows. Item Chronicle dword occurs exactly once.
     internal static byte[] List(NativeMailPage page, long now)
     {
+        static byte[] DisplayText(NativeMailRow row, byte[] bytes, int limit)
+        {
+            // Existing system letters may retain PVF bytes, while auctions already store UTF-8.
+            if (row.SenderId != 0 || System.Text.Unicode.Utf8.IsValid(bytes)) return bytes;
+            return NativeScriptStrings.ClientText(bytes,limit);
+        }
         using var w = new PacketWriter();
         var packages = page.Rows.Where(row => LocalStore.MailAttachmentAvailable(row, now)).ToArray();
         w.Byte(checked((byte)packages.Length)); w.Byte(page.Incremental ? (byte)1 : (byte)0);
         foreach (var row in packages)
         {
             var item = row.Item;
-            w.I32(row.Id); w.Dstr(row.SenderName); w.I32(row.Money); w.I32(item?.ItemId ?? 0);
+            w.I32(row.Id); w.Dstr(DisplayText(row,row.SenderName,29)); w.I32(row.Money); w.I32(item?.ItemId ?? 0);
             w.Byte(item?.SealState is > 0 ? (byte)1 : (byte)0); w.I32(item?.Avatar?.Remaining(now) ?? item?.WireAddInfo ?? 0);
             w.U16(checked((ushort)(item?.Durability ?? 0))); w.Byte(item?.Attributes ?? 0);
             w.I32(item?.Enchantment ?? 0); w.Byte(item?.DisplayAmplifyType ?? 0); w.U16(item?.DisplayAmplifyValue ?? 0);
@@ -76,7 +82,7 @@ internal static class NativeMailPackets
         w.U16(checked((ushort)letters.Length));
         foreach (var row in letters)
         {
-            w.I32(row.Id); w.I32(row.SenderId); w.Dstr(row.SenderName); w.Dstr(row.Text);
+            w.I32(row.Id); w.I32(row.SenderId); w.Dstr(DisplayText(row,row.SenderName,29)); w.Dstr(DisplayText(row,row.Text,511));
             w.I32(row.ExpiresUtc == 0 ? 0 : row.CreatedUtc); w.U16(row.LetterState);
         }
         return w.ToArray();

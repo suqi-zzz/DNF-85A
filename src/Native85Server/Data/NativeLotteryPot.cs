@@ -38,7 +38,10 @@ internal sealed class NativeLotteryPot
 }
 
 internal sealed record LotteryOutcome(byte Error, LoadedCharacter? Owner = null, byte[]? Packet = null, bool Charged = false,
-    byte[]? Broadcast = null);
+    byte[]? Broadcast = null)
+{
+    internal (string Location,int Slot)[] BoxChanges { get; init; } = [];
+}
 
 internal sealed partial class LocalStore
 {
@@ -83,6 +86,22 @@ internal sealed partial class LocalStore
                     announce.I32(source.ItemId); announce.I32(draw.Count); broadcast=announce.ToArray();
                 }
             }
+            else if (catalog.Contains(draw.ItemId) && catalog.Get(draw.ItemId) is { Avatar: { } avatar } outfit)
+            {
+                destination=Enumerable.Range(0,105).FirstOrDefault(s=>!state.Items.Any(i=>i.Location=="avatar" && i.Slot==s),-1);
+                if (destination<0) return new(4);
+                reward=CreateAvatar(db,tx,outfit,role.Id,destination,0,new(outfit.PeriodDays,0,0,0,[]),
+                    _clock.GetUtcNow().ToUnixTimeSeconds());
+                state=Debit(state);
+                state=state with {Items=[..state.Items,reward], Money=state.Money-cost};
+            }
+            else if (catalog.Contains(draw.ItemId) && catalog.Get(draw.ItemId) is { EquipmentSlot:23, CreatureSubtype:>0 } egg)
+            {
+                (state,destination)=InsertRewardCreature(db,tx,state,egg,role.Id,settings);
+                if (destination<0) return new(4);
+                reward=state.Items.Single(i=>i.Location=="creature" && i.Slot==destination);
+                state=Debit(state) with {Money=state.Money-cost};
+            }
             else
             {
                 if (!catalog.Contains(draw.ItemId)) return new(17);
@@ -116,8 +135,11 @@ internal sealed partial class LocalStore
                 }
             }
             using var w=new PacketWriter(); w.Byte(1); w.U16(slot); w.U16(checked((ushort)destination)); w.I32(reward.ItemId);
-            w.I32(reward.WireAddInfo); w.U16((ushort)reward.Durability); w.Byte(reward.Attributes);
-            w.Byte(reward.DisplayAmplifyType); w.U16(reward.DisplayAmplifyValue); WorldPackets.ItemTail(w,reward);
+            w.I32(reward.Avatar?.Remaining(_clock.GetUtcNow().ToUnixTimeSeconds()) ?? reward.WireAddInfo);
+            w.U16((ushort)reward.Durability); w.Byte(reward.Attributes);
+            w.Byte(reward.DisplayAmplifyType); w.U16(reward.DisplayAmplifyValue);
+            if (reward.Avatar is {} appearance) WorldPackets.WriteAvatarData(w,appearance);
+            WorldPackets.ItemTail(w,reward);
             ValidateWorldState(role,state); SaveWorldAndItems(db,tx,role.Id,state); tx.Commit();
             return new(0,owner with {State=state},w.ToArray(),draw.ItemId!=0 && cost>0,broadcast);
         }

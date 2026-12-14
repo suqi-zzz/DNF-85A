@@ -18,6 +18,7 @@ internal sealed class NativeBloodRun
     private bool _bossMap, _revisit;
     internal bool EntryCommitted { get; private set; }
     private readonly HashSet<ushort> _alive = [];
+    internal bool CanKill(ushort uid)=>_alive.Contains(uid);
     private int[] _firstUid=[];
     private byte[] _variants=[];
     private int _roundOffset;

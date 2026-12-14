@@ -1357,7 +1357,8 @@ internal static class NativeProtocolSelfTest
             await Send(31, Tail([31, 0, 0x1A, 0x12], 12)); await ReadUntil(1, 31);
             await Send(33, Tail([33, 0, 0x1A, 0x12, 0], 11)); await ReadUntil(1, 33);
             int rewardOwner = store.Characters(account.Id)[1].Id;
-            string beforeFailedReward = JsonSerializer.Serialize(store.LoadCharacter(account.Id, rewardOwner, templates[11], archive));
+            var beforeReward=store.LoadCharacter(account.Id,rewardOwner,templates[11],archive);
+            string beforeFailedReward = JsonSerializer.Serialize(beforeReward);
             questTime.Advance(1001);
             using (var failureDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(directory, "native85.db") }.ToString()))
             {
@@ -1378,13 +1379,26 @@ internal static class NativeProtocolSelfTest
             }
             await Send(34, Tail([34, 0, 0x1A, 0x12, 255, 255, 1, 0], 8));
             var finishAck = await ReadUntil(1, 34);
-            Check(finishAck.Body[0] == 1 && finishAck.Body[3] == 4 && finishAck.Body[9] == 3,
-                "actual CMD34 awards the real first-quest equipment and two stackables");
-            var rewardedBoots = store.LoadCharacter(account.Id, store.Characters(account.Id)[1].Id, templates[11], archive)
-                .State.Items.Single(item => item.ItemId == 100260012);
-            Check(rewardedBoots.Identity != null
-                && BinaryPrimitives.ReadInt32LittleEndian(finishAck.Body.AsSpan(10 + 2 * 17 + 6)) == rewardedBoots.AdditionalInfo,
-                "encrypted quest dispatch publishes the real newly created equipment seed and persists its identity");
+            Check(finishAck.Body[0]==1 && finishAck.Body[3]==4 && finishAck.Body[8]==0,"actual CMD34 returns the meet-NPC item reward");
+            var earned=NativeQuestCatalog.Load(archive).Find(4634)!.RewardItems.Where(r=>r.Matches(beforeReward.Character))
+                .GroupBy(r=>r.ItemId).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Count));
+            var afterReward=store.LoadCharacter(account.Id,rewardOwner,templates[11],archive);
+            var reported=new Dictionary<int,int>();
+            var rewardRows=new PacketReader(finishAck.Body[9..]);
+            int rowCount=rewardRows.Byte();
+            for(int row=0;row<rowCount;row++)
+            {
+                int slot=rewardRows.U16(),id=rewardRows.I32(),value=rewardRows.I32();
+                var owned=afterReward.State.Items.Single(i=>i.Location=="main" && i.Slot==slot && i.ItemId==id);
+                if(!owned.Stackable) Check(owned.Identity!=null && value==owned.AdditionalInfo,"quest equipment seed and persisted identity");
+                reported[id]=reported.GetValueOrDefault(id)+(owned.Stackable ? value : 1);
+                rewardRows.Bytes(7);
+            }
+            rewardRows.EndWithCipherTail();
+            Check(earned.Count==reported.Count && earned.All(p=>reported.GetValueOrDefault(p.Key)==p.Value &&
+                afterReward.State.Items.Where(i=>i.Location=="main" && i.ItemId==p.Key).Sum(i=>i.Count)-
+                beforeReward.State.Items.Where(i=>i.Location=="main" && i.ItemId==p.Key).Sum(i=>i.Count)==p.Value),
+                "all first-quest PVF rewards match CMD34 quantities and committed inventory deltas");
             Check(store.LoadCharacter(account.Id, store.Characters(account.Id)[1].Id, templates[11], archive).State.ClearedQuests[4634] == 1,
                 "wire quest completion survives the production persistence path");
             string completedQuestState = JsonSerializer.Serialize(store.LoadCharacter(account.Id, rewardOwner, templates[11], archive));

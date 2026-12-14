@@ -8,10 +8,29 @@ namespace Native85Server.Verification;
 
 internal static class NativeTournamentSelfTest
 {
-    internal static async Task Wire(NativePvfArchive archive,string directory)
+    internal static async Task Wire(NativePvfArchive source,string directory)
+    {
+        await VerifyRounds(source,directory,false,120,75,17100);
+        const string path="etc/itemdropinfo_monseter.etc";
+        var tokens=source.Tokens(path);
+        var raw=source.Read(path);
+        for(int i=NativePvfSections.FindUnique(tokens,path,"[drop prob]")+1;tokens[i].Type!=5;i+=7)
+            NativePvfFixture.ChangeToken(source,path,tokens[i+2],10000,raw);
+        string pvf=Path.Combine(directory,"round-gold.pvf");
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[path]=raw});
+        using var fixture=new NativePvfArchive(pvf);
+        string isolated=Path.Combine(directory,"round-gold");
+        Directory.CreateDirectory(isolated);
+        await VerifyRounds(fixture,isolated,true,120,75,17100);
+        string blue=Path.Combine(directory,"blue-dragon");
+        Directory.CreateDirectory(blue);
+        await VerifyRounds(fixture,blue,true,121,80,17101);
+    }
+
+    private static async Task VerifyRounds(NativePvfArchive archive,string directory,bool checkGold,byte id,byte level,ushort mapId)
     {
         using var resources=new NativePvfResources(archive.Path,1);
-        var dungeon=resources.Dungeons.Get(120);
+        var dungeon=resources.Dungeons.Get(id);
         var template=resources.Templates[11];
         string database=Path.Combine(directory,"native85.db");
         var store=new LocalStore(database);
@@ -31,7 +50,8 @@ internal static class NativeTournamentSelfTest
         var gear=LocalStore.InsertNativeItems(state,[(ticket,1)],NativeItemCatalog.For(archive));
         using var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=database}.ToString());
         db.Open(); using var cmd=db.CreateCommand();
-        cmd.CommandText="UPDATE characters SET level=75 WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$level",level);
         cmd.Parameters.AddWithValue("$id",role.Id);
         cmd.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(gear.State with { Village=gate.town.Id,Area=gate.area.Id,ClearedQuests=cleared }));
         cmd.ExecuteNonQuery();
@@ -44,19 +64,36 @@ internal static class NativeTournamentSelfTest
         var move=NativeTownDirectionWireSelfTest.Area((byte)gate.area.Id,5); move[0]=(byte)gate.town.Id;
         await client.Send(36,move); await client.Send(439,[]); await client.ReadUntil(1,439);
         await client.Send(15,[]); await client.ReadUntil(0,27);
-        await client.Send(16,[120,0,2,0,0]);
+        await client.Send(16,[id,0,2,0,0]);
         var info=new PacketReader((await client.ReadUntil(0,386)).Body);
-        Check(info.U16()==120 && info.Byte()==2 && info.Byte()==1);
+        Check(info.U16()==id && info.Byte()==2 && info.Byte()==1);
         for(int i=0;i<4;i++){ Check(info.Byte()==i+1); _=info.Bytes(7*info.Byte()); }
         var ids=new List<ushort>();
         for(int i=0;i<4;i++){ Check(info.Byte()==i+1); ids.Add(info.U16()); _=info.Bytes(6); }
         var map=new PacketReader((await client.ReadUntil(0,387)).Body);
-        _=map.Bytes(8); Check(map.U16()==17100);
+        _=map.Bytes(8); Check(map.U16()==mapId);
         await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
         foreach(ushort uid in ids)
         {
             await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,false));
-            Check(new PacketReader((await client.ReadUntil(0,38)).Body).U16()==uid);
+            var death=new PacketReader((await client.ReadUntil(0,38)).Body);
+            Check(death.U16()==uid);
+            if(checkGold && uid==ids[0])
+            {
+                Check(death.Byte()>0);
+                ushort drop=death.U16();
+                Check(death.I32()==0 && death.Byte()==0);
+                int amount=death.I32();
+                var killed=Reload();
+                Check(killed.Experience>state.Experience && amount>0);
+                using var pickup=new PacketWriter(); pickup.U16(drop); pickup.Zeros(14);
+                await client.Send(43,pickup.ToArray());Check((await client.ReadUntil(1,43)).Body[0]==1);
+                await client.Send(43,pickup.ToArray());Check((await client.ReadUntil(1,43)).Body[0]==0);
+                await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,false));
+                Check((await client.ReadUntil(1,39)).Body[0]==0);
+                Check(Reload().Money==killed.Money+amount && Reload().Experience==killed.Experience);
+                Console.WriteLine($"PASS tournament first round EXP and single gold pickup, PVF {archive.ContentHash}");
+            }
         }
         var reward=new PacketReader((await client.ReadUntil(0,388)).Body);
         Check(reward.Byte()==4 && reward.I32()>0 && reward.Byte()==0);
@@ -72,7 +109,27 @@ internal static class NativeTournamentSelfTest
             Check(after.Items.Where(i=>i.ItemId==row.Key).Sum(i=>i.Count)==
                 before.Items.Where(i=>i.ItemId==row.Key).Sum(i=>i.Count)+row.Sum(p=>p.Count));
         Check(after.Money==before.Money+pending.Cards.Select(group=>group[0]).Where(p=>p.Item==0).Sum(p=>p.Count));
-        Console.WriteLine("PASS Yellow Dragon: entry ticket, four reported kills, round fatigue, clear EXP, both selected reward cards and committed payout");
+        Console.WriteLine($"PASS tournament {id}: entry ticket, four reported kills, round fatigue, clear EXP, both selected reward cards and committed payout");
+        var prize = NativeItemCatalog.For(archive).Get(3329);
+        var maxStack = NativeItemFactory.Standalone.CreateDefault(prize,prize.StackLimit,3);
+        var overflowing = pending with { Cards=[[new(3329,2)],[]], Picks=[-1,-1] };
+        var full = after with { PendingTournament=overflowing, Items=[..after.Items.Where(i=>i.ItemId!=3329 &&
+            !(i.Location=="main" && i.Slot==3)),maxStack] };
+        cmd.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+        cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(full);
+        cmd.ExecuteNonQuery();
+        var paid = store.PickTournamentCard(role,resources,0,0,true);
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Check(paid.Paid && Reload().Items.Single(i=>i.ItemId==3329).Count==prize.StackLimit);
+        Check(!store.PickTournamentCard(role,resources,0,0,true).Paid);
+        var overflow = store.MailPage(account.Id,role.Id,now,new(),false).Rows.Single(r=>r.Item?.ItemId==3329);
+        Check(overflow.Item?.Count==2 && store.ClaimMail(account.Id,role.Id,template,archive,(uint)overflow.Id,now).Error==4);
+        cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(Reload() with {Items=full.Items.Where(i=>i.ItemId!=3329).ToArray()});
+        cmd.ExecuteNonQuery();
+        Check(store.ClaimMail(account.Id,role.Id,template,archive,(uint)overflow.Id,now).Error==0 &&
+            Reload().Items.Single(i=>i.ItemId==3329).Count==2 &&
+            store.ClaimMail(account.Id,role.Id,template,archive,(uint)overflow.Id,now).Error==21);
+        Console.WriteLine("PASS tournament full stack in quickbar: no duplicate stack, one overflow letter, claim after making space");
     }
 
     internal static async Task EscortCargo(NativePvfArchive source,string directory,bool finish=false)

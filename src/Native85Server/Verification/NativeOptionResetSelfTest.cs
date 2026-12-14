@@ -189,6 +189,47 @@ internal static class NativeOptionResetSelfTest
         Check(stored.RandomOptions == (options with { First = new(1,77,77), Changed = new(2,77,77) }));
         Check(WorldPackets.Inventory(after).AsSpan().IndexOf(expected) >= 0);
         Check(NativeTradePackets.Offer(1, stored, 1).AsSpan().IndexOf(expected) >= 0);
+        byte[] Change(byte index)
+        {
+            using var w=new PacketWriter(); w.U16((ushort)slot); w.U16((ushort)material); w.Byte(index); return w.ToArray();
+        }
+        await client.Send(435,Change(1)); await client.Send(13,[]); await client.ReadUntil(1,13);
+        Check(client.Seen.Any(p=>p.Class==1 && p.Id==435 && p.Body[0]==0 && p.Body[1]==4));
+        command.Transaction=null;
+        command.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Money',199) WHERE character_id=$id";
+        command.ExecuteNonQuery();
+        await client.Send(435,Change(0)); Check((await client.ReadUntil(1,435)).Body[1]==10);
+        command.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Money',500) WHERE character_id=$id";
+        command.ExecuteNonQuery();
+        var swap=client.Encode(435,Change(0)); await client.Write(swap);
+        Check((await client.ReadUntil(1,435)).Body[0]==1);
+        await client.Write(swap); await client.Send(13,[]); await client.ReadUntil(1,13);
+        var modified=Reload();
+        var overlay=modified.Items.Single(i=>i.Identity==weapon.Identity).RandomOptions!;
+        Check(modified.Money==300 && modified.Items.Single(i=>i.ItemId==15).Count==1);
+        Check(overlay.Changed.Index is not (0 or 41) && (overlay.ChangedSeed&3)==0 && overlay.Second==options.Second);
+        Console.WriteLine("PASS magic seal option change, fixed selector, PVF gold price, untouched material and replay");
+        int other=gear.StorageSlots(modified.InventoryCapacity).First(s=>modified.Items.All(i=>i.Location!="main" || i.Slot!=s));
+        var secondGear=weapon with { Slot=other,Identity=new(1,5500,2),Attributes=96,SealState=1 };
+        command.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+        command.Parameters["$state"].Value=JsonSerializer.Serialize(modified with {Items=[..modified.Items,secondGear]});
+        command.ExecuteNonQuery();
+        byte[] Combine(int right)
+        {
+            using var w=new PacketWriter(); w.U16((ushort)slot); w.U16((ushort)right); w.U16(2); w.U16(101); return w.ToArray();
+        }
+        await client.Send(404,Combine(slot)); await client.Send(13,[]); await client.ReadUntil(1,13);
+        Check(client.Seen.Any(p=>p.Class==1 && p.Id==404 && p.Body[0]==0 && BitConverter.ToInt32(p.Body,1)==17));
+        var combine=client.Encode(404,Combine(other));
+        await client.Write(combine); var receipt=(await client.ReadUntil(1,404)).Body;
+        Check(receipt[0]==1);
+        await client.Write(combine); await client.Send(13,[]); await client.ReadUntil(1,13);
+        var combined=Reload();
+        var reward=combined.Items.Single(i=>i.Location=="main" && i.Slot==BitConverter.ToUInt16(receipt,1));
+        Check(combined.Money==50 && !combined.Items.Any(i=>i.Identity==weapon.Identity || i.Identity==secondGear.Identity));
+        Check(reward.RandomOptions?.First.Index>0 && reward.Attributes>>5==2 && reward.SealState==0 &&
+            catalog.Get(reward.ItemId).OptionPart is "automatic" or "bowgun" or "musket" or "revolver" or "hcannon");
+        Console.WriteLine("PASS combine two magic seal items, gunner pool, mode 101, gold, reseals and replay");
         Console.WriteLine("PASS option reset, PVF bands, gradeless denial, pending option overlay, inventory snapshot, material debit and replay");
     }
 

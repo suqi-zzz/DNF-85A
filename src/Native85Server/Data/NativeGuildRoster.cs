@@ -39,6 +39,31 @@ internal sealed partial class LocalStore
         w.Byte(selected.Job);w.Byte(selected.Growth);w.Byte(selected.Level);w.Byte(selected.Sex);w.Byte(selected.Grade);
         return w.ToArray();
     }
+    internal byte[] GuildSummaries(int[] keys)
+    {
+        if(keys.Contains(0)) return [0,34];
+        using var db=Open();
+        using var tx=db.BeginTransaction(deferred:true);
+        using var cmd=db.CreateCommand(); cmd.Transaction=tx;
+        cmd.CommandText="""
+            SELECT g.name,COALESCE(f.level,1) FROM native_guild g
+            LEFT JOIN native_guild_finance f ON f.guild_id=g.id WHERE g.id=$guild
+            """;
+        var key=cmd.Parameters.Add("$guild",Microsoft.Data.Sqlite.SqliteType.Integer);
+        using var rows=new PacketWriter();
+        byte count=0;
+        foreach(int guild in keys)
+        {
+            key.Value=guild;
+            using var row=cmd.ExecuteReader();
+            if(!row.Read()) continue;
+            byte level=row.GetByte(1);
+            rows.I32(guild);rows.Byte(level);rows.Byte(level>=1 ? (byte)3 : (byte)1);
+            rows.Dstr((byte[])row[0]);count++;
+        }
+        return [1,count,..rows.ToArray()];
+    }
+
     internal byte[]? GuildInfo(int characterId)
     {
         using var db = Open();

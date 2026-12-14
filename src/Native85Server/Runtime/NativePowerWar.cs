@@ -28,10 +28,11 @@ internal sealed partial class NativeWorldSessions
 
     internal sealed partial class Selection
     {
-        internal bool PcRoomActive(LocalCharacter role)
+        internal bool RealmPcRoom
         {
-            lock(owner._worldGate) return owner._pcRoomSessions.Contains(SelectionId) || role.PcRoomUntil>owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
+            get { lock(owner._worldGate) return owner._pcRoomRealms.Contains(serverGroup) || owner._pcRoomSessions.Contains(SelectionId); }
         }
+        internal bool PcRoomActive(LocalCharacter role)=>RealmPcRoom || role.PcRoomUntil>owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
 
         internal void GmRealmPcRoom(bool on,NativePvfResources resources)
         {

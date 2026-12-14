@@ -99,9 +99,136 @@ internal static class NativeComboSkillSelfTest
         }
         record[20]=9;cmd.Parameters["$rec"].Value=record;
         cmd.CommandText="UPDATE character_pvp_result SET result=$rec WHERE character_id=$id";cmd.ExecuteNonQuery();
-        await using var again=await Login();
-        await again.Send(489,[0]);Check((await again.ReadUntil(1,489)).Body[1]==12 && Saved().First.Sp==7654);
+        const int fairRune=2660295;
+        var rune=NativeItemCatalog.For(settings.Archive).Get(fairRune);
+        Check(store.PickupMonsterStackable(account.Id,role.Id,template,settings.Archive,
+            NativeItemFactory.Standalone.CreateDefault(rune,3,0)).Error==0);
+        static byte[] Refund(int item,byte skill)
+        {
+            using var w=new PacketWriter();w.I32(item);w.Byte(0);w.Byte(skill);w.Byte(1);return w.ToArray();
+        }
+        static async Task ExpectRefundError(Client client,byte expected)
+        {
+            var reply=new PacketReader((await client.ReadUntil(1,424)).Body);
+            byte ok=reply.Byte(), error=reply.Byte();
+            if(ok!=0 || error!=expected)
+                throw new InvalidDataException($"公平技能退款应答预期 0/{expected}，实际 {ok}/{error}");
+            reply.EndWithCipherTail();
+        }
+        var baseline=Saved();
+        var catalog=NativeSkillCatalog.For(settings.Archive);
+        var free=NativeFairSkillRules.For(settings.Archive).FreeLevels(role)!;
+        var basic=baseline.First.Skills.First(s=>s.Level>0 && free.GetValueOrDefault(s.Id)==s.Level &&
+            catalog.Get(role.Job,s.Id).Learning.Cost(s.Level,s.Level+1,role.FirstGrowType,role.SecondGrowType)>0);
+        var trained=basic with {Level=checked((byte)(basic.Level+1))};
+        var special=Enumerable.Range(0,256).Select(i=>catalog.Find(role.Job,(byte)i)).OfType<NativeSkillDefinition>()
+            .First(s=>s.Group is >=0 and <=3 && s.Learning.Special && free.GetValueOrDefault(s.Id)==0 &&
+                s.Learning.Cost(0,1,role.FirstGrowType,role.SecondGrowType)>0 &&
+                !s.Learning.Prerequisites.Any(p=>p.Skill==basic.Id && p.Level>basic.Level));
+        var specialSlot=new WorldSkill(checked((byte)special.FindFreeSlot(role.Job,new HashSet<int>{basic.Slot})),special.Id,1);
+        cmd.CommandText="UPDATE native_fair_pvp_skill SET document=$doc WHERE character_id=$id";
+        cmd.Parameters.AddWithValue("$doc",System.Text.Json.JsonSerializer.Serialize(baseline with
+            { First=baseline.First with {Skills=[trained,specialSlot]} }));
+        Check(cmd.ExecuteNonQuery()==1);
+        await using(var again=await Login())
+        {
+            await again.Send(489,[0]);Check((await again.ReadUntil(1,489)).Body[1]==12 && Saved().First.Sp==7654);
+            await again.Send(424,Refund(2660294,basic.Id));
+            await ExpectRefundError(again,22);
+            await again.Send(424,Refund(fairRune,basic.Id));
+            await ExpectRefundError(again,7);
+        }
         Console.WriteLine("PASS fair skill storage: real channel selection, grade 11 reset to PVF 7654 SP, dungeon skills preserved, grade 9 refusal on relog");
+        record[20]=11;cmd.Parameters["$rec"].Value=record;
+        cmd.CommandText="UPDATE character_pvp_result SET result=$rec WHERE character_id=$id";cmd.ExecuteNonQuery();
+        int expectedSp=baseline.First.Sp+catalog.Get(role.Job,basic.Id).Learning.Cost(basic.Level,trained.Level,role.FirstGrowType,role.SecondGrowType);
+        int expectedSfp=baseline.First.Sfp+special.Learning.Cost(0,1,role.FirstGrowType,role.SecondGrowType);
+        await using(var client=await Login())
+        {
+            var frame=client.Encode(424,Refund(fairRune,basic.Id));
+            await client.Write(frame);
+            var paid=(await client.ReadUntil(1,424)).Body;
+            Check(paid[0]==1 && paid[1]==0 && BitConverter.ToUInt16(paid,3)==expectedSp && paid[7]==basic.Level);
+            await client.ReadUntil(0,13);
+            await client.Write(frame);await ExpectRefundError(client,19);
+            await client.Send(424,Refund(fairRune,basic.Id));
+            await ExpectRefundError(client,7);
+            await client.Send(424,Refund(fairRune,special.Id));
+            paid=(await client.ReadUntil(1,424)).Body;
+            Check(paid[0]==1 && paid[1]==1 && BitConverter.ToUInt16(paid,3)==expectedSfp && paid[7]==0);
+            await client.ReadUntil(0,13);
+        }
+        await using var relog=await Login();
+        var persisted=Saved();
+        Check(persisted.First.Sp==expectedSp && persisted.First.Sfp==expectedSfp && persisted.First.Skills.SequenceEqual(new[]{basic}));
+        Check(persisted.Second.Sp==baseline.Second.Sp && persisted.Second.Sfp==baseline.Second.Sfp &&
+            persisted.Second.Skills.SequenceEqual(baseline.Second.Skills));
+        var ordinary=store.LoadCharacter(account.Id,role.Id,template,settings.Archive);
+        Check(ordinary.State.Items.Single(i=>i.ItemId==fairRune).Count==1 && ordinary.State.Sp==normal.Sp &&
+            ordinary.State.Sfp==normal.Sfp && ordinary.State.Skills.SequenceEqual(normal.Skills));
+        Check(relog.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(
+            ordinary with {State=persisted.Apply(ordinary.State)},catalog)));
+        Console.WriteLine($"PASS fair rune refunds on relog: SP {expectedSp}, SFP {expectedSfp}, free rank {basic.Level}, one remaining rune");
+        await relog.DisposeAsync();
+        var lobby=settings.Channels.Single(c=>c.ChannelId==52);
+        Check(lobby.IsPvp && !lobby.IsPvpSkillTreeChannel);
+        const int ordinaryRune=2660294;
+        Check(store.PickupMonsterStackable(account.Id,role.Id,template,settings.Archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(settings.Archive).Get(ordinaryRune),1,0)).Error==0);
+        cmd.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Sp',600) WHERE character_id=$id";
+        Check(cmd.ExecuteNonQuery()==1);
+        await using var town=await Client.Connect(host,lobby,deadline.Token);
+        await town.Login(account.Login);await town.Select();
+        byte[] learn=[0,1,basic.Id,0,1];
+        await town.Send(29,learn);
+        var purchase=(await town.ReadUntil(1,29)).Body;
+        Check(purchase[0]==1 && BitConverter.ToUInt16(purchase,2)<600);
+        await town.Send(424,Refund(fairRune,basic.Id));await ExpectRefundError(town,22);
+        await town.Send(424,Refund(ordinaryRune,basic.Id));
+        var ordinaryAck=(await town.ReadUntil(1,424)).Body;
+        Check(ordinaryAck[0]==1 && ordinaryAck[1]==0 && BitConverter.ToUInt16(ordinaryAck,3)==600);
+        await town.ReadUntil(0,13);
+        var afterTown=store.LoadCharacter(account.Id,role.Id,template,settings.Archive).State;
+        Check(afterTown.Sp==600 && afterTown.Items.All(i=>i.ItemId!=ordinaryRune) &&
+            afterTown.Items.Single(i=>i.ItemId==fairRune).Count==1 && afterTown.Skills.SequenceEqual(ordinary.State.Skills));
+        Check(Saved().First.Sp==expectedSp && Saved().First.Sfp==expectedSfp);
+        Console.WriteLine("PASS ordinary PvP lobby channel 52: dungeon-tree refund, 600 SP and only the ordinary rune consumed");
+        await town.DisposeAsync();
+        await using var beforeRank=await Login();
+        string next=Path.Combine(directory,"rank.pvf"), skillPath=catalog.Get(role.Job,basic.Id).Resource;
+        var changes=new Dictionary<string,byte[]>();
+        var levelRules=NativePvfFixture.SetIntegerTags(fixtureArchive,skillPath,new Dictionary<string,int> {
+            ["[required level]"]=69,["[required level range]"]=1
+        });
+        changes[skillPath]=NativePvfFixture.AppendIntegerSection(levelRules,
+            NativePvfFixture.EnsureString(fixtureArchive,changes,"[required rank]"),12);
+        NativePvfFixture.Write(fixtureArchive,next,changes);
+        fixtureArchive.Dispose();
+        settings.Dispose();
+        File.Move(next,path,true);
+        await beforeRank.Send(29,learn);
+        Check((await beforeRank.ReadUntil(1,29)).Body.AsSpan(0,3).SequenceEqual(new byte[]{0,18,basic.Id}) &&
+            Saved().First.Sp==expectedSp);
+        await beforeRank.DisposeAsync();
+        record[20]=12;cmd.Parameters["$rec"].Value=record;
+        cmd.CommandText="UPDATE character_pvp_result SET result=$rec WHERE character_id=$id";cmd.ExecuteNonQuery();
+        await using var qualified=await Login();
+        await qualified.Send(29,learn);
+        var ack=(await qualified.ReadUntil(1,29)).Body;
+        Check(ack[0]==1 && BitConverter.ToUInt16(ack,2)==baseline.First.Sp && Saved().First.Skills.Contains(trained));
+        await qualified.Send(29,learn);
+        Check((await qualified.ReadUntil(1,29)).Body.AsSpan(0,3).SequenceEqual(new byte[]{0,18,basic.Id}));
+        await qualified.DisposeAsync();
+        await using var rankedRelog=await Login();
+        var savedAfterBuy=Saved();
+        using var revised=new NativePvfArchive(path);
+        var dungeonAfterBuy=store.LoadCharacter(account.Id,role.Id,template,revised);
+        Check(savedAfterBuy.First.Sp==baseline.First.Sp && savedAfterBuy.First.Skills.Contains(trained) &&
+            savedAfterBuy.First.Sfp==expectedSfp && dungeonAfterBuy.State.Sp==600 &&
+            dungeonAfterBuy.State.Skills.SequenceEqual(afterTown.Skills));
+        Check(rankedRelog.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(
+            dungeonAfterBuy with {State=savedAfterBuy.Apply(dungeonAfterBuy.State)},NativeSkillCatalog.For(revised))));
+        Console.WriteLine("PASS fair CMD29: PVF rank 12 after reload, level 70 revision, paid rank survives relog");
     }
 
     internal static async Task Reset(NativePvfArchive archive,string directory)

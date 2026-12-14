@@ -20,7 +20,13 @@ internal sealed class NativeDailySchedules
 
     internal NativeDailySchedules(NativePvfArchive archive)
     {
-        const string path = "etc/chn_servercheckschedule.etc";
+        Read(archive,"etc/chn_servercheckschedule.etc",null);
+        foreach(var (id,file) in NativeDungeonCatalog.For(archive).Index)
+            Read(archive,"dungeon/"+file,new(0,id));
+    }
+
+    private void Read(NativePvfArchive archive,string path,NativeScheduleKey? dungeon)
+    {
         var tokens = archive.Tokens(path);
         int i = 0;
         string Str() => i < tokens.Count && tokens[i++] is { Type: 7, Text: { } value } ? value : throw new InvalidDataException(path);
@@ -33,12 +39,13 @@ internal sealed class NativeDailySchedules
             if (tokens[i++].Text != "[schedule]") continue;
             while (i < tokens.Count && tokens[i].Type != 5)
             {
-                if (tokens.Count - i < 8) throw new InvalidDataException(path);
-                int repeat = tokens[i++].ScanInt(path), kind = tokens[i++].ScanInt(path), id = tokens[i++].ScanInt(path);
+                if (tokens.Count - i < (dungeon.HasValue ? 6 : 8)) throw new InvalidDataException($"{path} 日程行截断。");
+                int repeat = tokens[i++].ScanInt(path);
+                var key=dungeon ?? new NativeScheduleKey(tokens[i++].ScanInt(path),tokens[i++].ScanInt(path));
                 var start = Date(); var end = Date();
                 int weekday = Str() switch { "SUN" => 0, "MON" => 1, "TUE" => 2, "WED" => 3, "THU" => 4,
                     "FRI" => 5, "SAT" => 6, "ALL" => 7, _ => throw new InvalidDataException(path) };
-                _windows.Add(new(new(kind,id),repeat,start,end,weekday,Time(),Time()));
+                _windows.Add(new(key,repeat,start,end,weekday,Time(),Time()));
             }
         }
     }

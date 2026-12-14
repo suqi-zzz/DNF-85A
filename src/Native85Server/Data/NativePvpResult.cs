@@ -155,7 +155,8 @@ internal sealed partial class LocalStore
         bool lossEvent = award.RatingDelta < 0 && before.Grade is > 9 and <= 19 && LoadEventParameter(db, tx, 54, now).HasValue;
         int delta = award.Rules.PaysWinPoints ? award.Rules.RevisedRating(award.RatingDelta, before.Grade, lossEvent) : 0;
         int rating = Math.Max(0, checked(before.Points + delta));
-        int grade = award.Rules.Grades.GradeAt(rating);
+        // CUser::update_pvp_point only recalculates ordinary grades through 29.
+        int grade = before.Grade<=29 ? award.Rules.Grades.GradeAt(rating) : before.Grade;
         if (delta != 0 && grade > 0 && grade < before.Grade && before.Grade is > 9 and <= 15)
         {
             grade = before.Grade;

@@ -64,6 +64,19 @@ internal static class NativeEquipmentUpgradeWireSelfTest
             var ampRules = NativeEquipmentUpgradeRules.For(archive, amplified: true);
             var ampStep = ampRules.Steps[0];
             var ampMaterial = Stock(ampStep.MaterialItemId, ampStep.MaterialCount + 1);
+            var accessories = job == 0 ? new[] { 20013, 22010, 24012, 440000, 450000 }.Select(id => Stock(id, 1)).ToArray() : [];
+            if (job == 0)
+            {
+                var options = new NativeEquipmentOptions(new(1,5,8), new(41,4,2), default, 95, default, 0);
+                seeded.Add(NativeItemFactory.Standalone.CreateRandomOptionEquipment(catalog.Get(2200103), 47, options));
+                var necklace = NativeItemFactory.Standalone.CreateDefault(catalog.Get(20016),1,45);
+                seeded.Add(necklace with { SealState=0, Attributes=35 });
+                seeded.Add(necklace with { Slot=46, SealState=0, Attributes=227 });
+                Stock(14,8);
+                Stock(2660238,1);
+                Stock(2660835,1);
+                Stock(3326,100);
+            }
             var before = initial.State with
             {
                 Money = 2_000_000,
@@ -210,6 +223,94 @@ internal static class NativeEquipmentUpgradeWireSelfTest
                 final.Money == after.Money && final.Items.All(i => i.ItemId != normalTicket.ItemId && i.ItemId != ampTicket.ItemId) &&
                 final.Items.Single(i => i.Location == "main" && i.Slot == rare.Slot) is { AmplifyType: 2, AmplifyValue: 5, Attributes: 3 },
                 "the two PVF fixed-level tickets spend one item and no gold, set their own exact level and report ticket mode");
+            if (job == 0)
+            {
+                using var named = new PacketWriter();
+                named.Byte(0); named.U16(47); named.U32(2200103); named.U16((ushort)materialSlot); named.U16(ushort.MaxValue);
+                named.Dstr(System.Text.Encoding.UTF8.GetBytes(new string('魔',42)+"AB"));
+                int begin = client.Seen.Count;
+                await client.Send(80,named.ToArray()); await Barrier(client);
+                var responses = client.Seen.Skip(begin).Where(p => p.Class == 1 && p.Id == 80).ToArray();
+                var errors = new List<string>();
+                if (responses.Length != 1 || responses[0].Body[0] != 1) errors.Add("128-byte option name");
+                var tooLong = named.ToArray();
+                tooLong[11] = 129;
+                await client.Send(80,[..tooLong,65]);
+                Check((await client.ReadUntil(1,80)).Body.AsSpan().StartsWith(NativeTownEconomyPackets.UpgradeUnavailable(19)),
+                    "an oversized name releases the upgrade dialog before another operation");
+                foreach (var accessory in accessories)
+                {
+                    byte[] ack = await Upgrade(0,accessory,material);
+                    if (ack[0] != 1) errors.Add($"{accessory.ItemId} error={BitConverter.ToUInt16(ack,2)}");
+                }
+                Check(errors.Count == 0, string.Join(", ",errors));
+                var reloaded = store.LoadCharacter(account.Id, role.Id, templates[job], archive).State;
+                Check(reloaded.Items.Single(i => i.Location == "main" && i.Slot == 47) is { Attributes:1, RandomOptions.Second.Index:41 }
+                    && accessories.All(a => reloaded.Items.Single(i => i.Location == "main" && i.Slot == a.Slot)
+                        is { Durability:0, Attributes:1 }), "accessory, support, magic stone and long-name reinforcement persisted");
+                async Task<byte[]> Wax(ushort slot,int wax)
+                {
+                    using var w=new PacketWriter();
+                    w.U16(slot); w.I32(20016); w.U16((ushort)seeded.Single(i=>i.ItemId==wax).Slot);
+                    int from=client.Seen.Count;
+                    await client.Send(81,w.ToArray()); await Barrier(client);
+                    var ack=client.Seen.Skip(from).SingleOrDefault(p=>p.Class==1 && p.Id==81);
+                    if (ack==null) throw new InvalidDataException("CMD81 did not acknowledge wax");
+                    if (ack.Body[0]==1) Check(client.Seen.Skip(from).Any(p=>p.Class==0 && p.Id==14 &&
+                        BitConverter.ToUInt16(p.Body,3)==slot && p.Body[16]==1),"resealed equipment slot update");
+                    return ack.Body;
+                }
+                Check((await Wax(45,2660835))[1]==22 && (await Wax(46,14))[1]==13, "wax quantity and seven-use limit");
+                using var waxDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource=database }.ToString());
+                waxDb.Open();
+                using var fault = waxDb.CreateCommand();
+                fault.CommandText = "CREATE TRIGGER wax_fault BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'wax fault'); END";
+                fault.ExecuteNonQuery();
+                try
+                {
+                    Check((await Wax(45,14))[0]==0,"wax write fault must fail");
+                    var rolledBack = store.LoadCharacter(account.Id,role.Id,templates[job],archive).State;
+                    Check(rolledBack.Items.Single(i=>i.ItemId==14).Count==8
+                        && rolledBack.Items.Single(i=>i.Location=="main" && i.Slot==45).SealState==0,
+                        "wax and seal roll back together");
+                }
+                finally { fault.CommandText="DROP TRIGGER wax_fault"; fault.ExecuteNonQuery(); }
+                var waxReply=await Wax(45,14);
+                Check(waxReply[0]==1 && BitConverter.ToInt32(waxReply,3)==1 && BitConverter.ToUInt16(waxReply,7)==1,
+                    "grade 19 rare equipment on second seal consumes seven wax");
+                Check((await Wax(45,2660238))[1]==18 && (await Wax(46,2660238))[0]==1,
+                    "one-shot wax refuses sealed equipment and can seal after seven normal uses");
+                var sealedItems=store.LoadCharacter(account.Id,role.Id,templates[job],archive).State.Items;
+                Check(sealedItems.Single(i=>i.Location=="main" && i.Slot==45) is { SealState:1, Attributes:67 }
+                    && sealedItems.Single(i=>i.Location=="main" && i.Slot==46) is { SealState:1, Attributes:227 }
+                    && sealedItems.All(i=>i.ItemId!=2660238) && sealedItems.Single(i=>i.ItemId==14).Count==1,
+                    "wax charges and equipment state survive reload with reinforcement intact");
+                Console.WriteLine("PASS CMD81 wax cost, rollback, retry, seven-seal limit, one-shot wax and persistent equipment update");
+                var ore=seeded.Single(i=>i.ItemId==3326);
+                using var forge=new PacketWriter();
+                forge.U16((ushort)targetSlot); forge.I32(target.ItemId); forge.U16((ushort)ore.Slot); forge.Ascii("");
+                int forgeStart=client.Seen.Count;
+                byte[] forgeFrame=client.Encode(436,forge.ToArray());
+                await client.Write(forgeFrame); await Barrier(client);
+                var result=client.Seen.Skip(forgeStart).SingleOrDefault(p=>p.Class==1 && p.Id==436);
+                Check(result!=null && result.Body[0]==1 && BitConverter.ToUInt16(result.Body,1)==ore.Slot &&
+                    BitConverter.ToInt32(result.Body,3)==99 && result.Body[7]==0 && result.Body[8]==0 &&
+                    result.Body[9]==1 && BitConverter.ToUInt16(result.Body,10)==targetSlot,"first weapon forging receipt");
+                await client.Write(forgeFrame); await Barrier(client);
+                var forged=store.LoadCharacter(account.Id,role.Id,templates[job],archive).State;
+                var forgedWeapon=forged.Items.Single(i=>i.Location=="main" && i.Slot==targetSlot);
+                Check(forged.Items.Single(i=>i.ItemId==3326).Count==99 && (forgedWeapon.Attributes & 31)==7 &&
+                    InventoryPackets.UpdatedSlot(forged,new(0,targetSlot,0))[30]==1,"forging persists independently of reinforcement and rejects replay");
+                using var resources = new NativePvfResources(archive.Path,1);
+                var forgeRequest=new ForgeRequest((ushort)targetSlot,(uint)target.ItemId,(ushort)ore.Slot);
+                var unlucky=store.ForgeWeapon(role,resources,forgeRequest,_=>100000);
+                Check(unlucky.Reply[8]==1 && unlucky.Reply[9]==1 && BitConverter.ToInt32(unlucky.Reply,3)==98,
+                    "a missed forging roll consumes ore but preserves the previous level");
+                var boundary=store.ForgeWeapon(role,resources,forgeRequest,_=>50000);
+                Check(boundary.Reply[8]==0 && boundary.Reply[9]==2 && BitConverter.ToInt32(boundary.Reply,3)==97,
+                    "forging succeeds on the inclusive PVF probability boundary");
+                Console.WriteLine("PASS CMD436 weapon forging, material debit, failure, success boundary, replay and SQLite reload");
+            }
         }
         Console.WriteLine("PASS all 12 jobs: encrypted CMD204 purification/removal, CMD205 invest/reinvest/random book and CMD80 reinforcement/amplification");
         Console.WriteLine("PASS all 12 jobs: native equipment lock, unlock wait, cancellation, protected transactions and durable expiry");

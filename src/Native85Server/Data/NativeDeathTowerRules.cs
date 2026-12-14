@@ -14,12 +14,12 @@ internal sealed class NativeDeathTowerRules
     internal int CardCount(NativeDungeonDefinition dungeon, int stage, int recordBonus)
     {
         if (recordBonus < 0) throw new ArgumentOutOfRangeException(nameof(recordBonus));
-        var cards = dungeon.LimitsTowerConsumables ? RewardCards : IllusionCards;
+        var cards = dungeon.IsBossTower || dungeon.LimitsTowerConsumables ? RewardCards : IllusionCards;
         return (int)Math.Min(Math.Min(10, dungeon.TowerMaxRewardCards), (long)AtStage(cards,stage) + recordBonus);
     }
 
     internal float ExperienceWeight(NativeDungeonDefinition dungeon, int stage) =>
-        AtStage(dungeon.LimitsTowerConsumables ? RewardExperience : IllusionExperience, stage);
+        AtStage(dungeon.IsBossTower || dungeon.LimitsTowerConsumables ? RewardExperience : IllusionExperience, stage);
 
     internal uint BaseClearExperience(NativeDungeonDefinition dungeon, int stage, uint levelReward)
     {
@@ -37,9 +37,8 @@ internal sealed class NativeDeathTowerRules
     private static T AtStage<T>(T[] table, int stage) =>
         stage > 0 && stage <= table.Length ? table[stage - 1] : throw new InvalidDataException($"塔奖励缺少第 {stage} 层。");
 
-    internal NativeDeathTowerRules(NativePvfArchive archive)
+    internal NativeDeathTowerRules(NativePvfArchive archive,string file="etc/deathtower.etc")
     {
-        const string file = "etc/deathtower.etc";
         var tokens = archive.Tokens(file);
 
         int Find(string tag)
@@ -87,9 +86,9 @@ internal sealed class NativeDeathTowerRules
         ItemProbability = [first, first+second, first+second+third];
         GoldWeight = Scalar("[reward gold weight]");
         RewardExperience = Floats("[reward exp weight]");
-        IllusionExperience = Floats("[illusion reward exp weight]");
+        IllusionExperience = file=="etc/deathtower.etc" ? Floats("[illusion reward exp weight]") : [];
         RewardCards = Integers("[reward card num]");
-        IllusionCards = Integers("[illusion reward card num]");
+        IllusionCards = file=="etc/deathtower.etc" ? Integers("[illusion reward card num]") : [];
         ApcExperienceWeight = Scalar("[apc exp weight]");
         MonsterExperienceWeight = Scalar("[monster exp weight]");
     }

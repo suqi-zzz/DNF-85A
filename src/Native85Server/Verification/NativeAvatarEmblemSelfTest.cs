@@ -180,6 +180,52 @@ internal static class NativeAvatarEmblemSelfTest
         await client.Send(201,duplicate.ToArray());
         Check((await client.ReadUntil(1,201)).Body.AsSpan().StartsWith(new byte[]{0,17}));
         Console.WriteLine("PASS emblem socket type mask, PVF replacement, inventory reply, replay and duplicate-target rejection");
+        var stone=NativeItemCatalog.For(archive).Get(2675899);
+        var grant=store.PickupMonsterStackable(account.Id,role.Id,template,archive,
+            NativeItemFactory.Standalone.CreateDefault(stone,10,0));
+        Check(grant.Error==0);
+        var recharge=client.Encode(660,[..BitConverter.GetBytes(grant.DestinationSlot),0,0]);
+        int mark=client.Seen.Count;
+        await client.Write(recharge); await client.Send(439,[]); await client.ReadUntil(1,439);
+        var ack=client.Seen.Skip(mark).SingleOrDefault(p=>p.Class==1 && p.Id==660);
+        Check(ack!=null && ack.Body[0]==1 && BitConverter.ToInt32(ack.Body,1)==30 && BitConverter.ToInt32(ack.Body,5)==30);
+        await client.Write(recharge); await client.Send(439,[]); await client.ReadUntil(1,439);
+        var charged=Reload();
+        Check(charged.Items.Single(i=>i.ItemId==avatarId).Durability==30 &&
+            charged.Items.Single(i=>i.ItemId==stone.Id).Count==9);
+        int maximum=Enumerable.Range(0,5).TakeWhile(n=>BitConverter.ToUInt16(sockets,n*6)!=0).Count()*50;
+        for (int current=30;current<maximum;current+=30)
+        {
+            await client.Send(660,[..BitConverter.GetBytes(grant.DestinationSlot),0,0]);
+            var reply=new PacketReader((await client.ReadUntil(1,660)).Body);
+            Check(reply.Byte()==1 && reply.I32()==Math.Min(maximum,current+30) && reply.I32()==Math.Min(30,maximum-current));
+        }
+        await client.Send(660,[..BitConverter.GetBytes(grant.DestinationSlot),0,0]);
+        Check((await client.ReadUntil(1,660)).Body[1]==216 && Reload().Items.Single(i=>i.ItemId==stone.Id).Count==10-(maximum+29)/30);
+        Console.WriteLine("PASS avatar recharge 2675899, debit, persisted charge and replay");
+        const int freed=2675850;
+        var red=store.PickupMonsterStackable(account.Id,role.Id,template,archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(freed),1,0));
+        Check(red.Error==0);
+        using (var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open(); using var reset=db.CreateCommand();
+            var state=Reload();
+            reset.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            reset.Parameters.AddWithValue("$id",role.Id);
+            reset.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(state with {
+                Items=state.Items.Select(i=>i.ItemId==avatarId ? i with {Durability=0} : i).ToArray()}));
+            Check(reset.ExecuteNonQuery()==1);
+        }
+        using var overclock=new PacketWriter();
+        overclock.U16(0); overclock.I32(avatarId); overclock.Byte(1);
+        overclock.U16((ushort)red.DestinationSlot); overclock.I32(freed); overclock.Byte(0);
+        var inlayFrame=client.Encode(201,overclock.ToArray());
+        await client.Write(inlayFrame);
+        Check((await client.ReadUntil(1,201)).Body[0]==1 && Reload().Items.Single(i=>i.ItemId==avatarId).Durability==50);
+        await client.Write(inlayFrame);
+        Check((await client.ReadUntil(1,201)).Body[0]==0 && Reload().Items.Single(i=>i.ItemId==avatarId).Durability==50);
+        Console.WriteLine("PASS grade-six emblem 2675850 inlay adds 50 once and preserves socket ownership");
     }
     private static void Check(bool ok,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(ok))] string? expr=null)
     {if(!ok)throw new InvalidDataException("Emblem test failed: "+expr);}

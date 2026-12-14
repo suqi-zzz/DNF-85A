@@ -34,6 +34,8 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
 {
     public int AdditionalInfo { get; init; }
     public byte Attributes { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public byte Forging { get; init; }
     public byte SealState { get; init; }
     public int Enchantment { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -82,6 +84,13 @@ internal sealed record WorldItem(string Location, int Slot, int ItemId, int Coun
 
     // Slots, quantities and the configured capacity can differ between stacks.
     // Any other difference would discard an owned item's metadata on merge.
+    internal bool OverflowsStack(WorldState state,NativeItemCatalog catalog)
+    {
+        if(!Stackable) return false;
+        int limit=catalog.Get(ItemId).StackLimit;
+        return Count<=limit && state.Items.Any(i=>i.Location=="main" && i.CanStackWith(this) && Count>limit-i.Count);
+    }
+
     internal bool CanStackWith(WorldItem other) => Stackable && other.Stackable
         && Identity == null && other.Identity == null
         && ItemId == other.ItemId && Durability == other.Durability
@@ -181,15 +190,16 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public long? FatigueDayStartUtc { get; init; }
     internal WorldState AtFatigueDay(long dayStart, ushort maximum, NativeQuestCatalog quests)
     {
-        var tower = Despair.Day < dayStart && Despair.Entries != 0
-            ? Despair with { Day = dayStart, Entries = 0 } : Despair;
+        DespairProgress ResetEntries(DespairProgress progress)=>progress.Day<dayStart && progress.Entries!=0
+            ? progress with {Day=dayStart,Entries=0} : progress;
+        var daily=this with { MaximumFatigue=maximum,Despair=ResetEntries(Despair),Aincrad=ResetEntries(Aincrad) };
         return FatigueDayStartUtc switch
         {
-            null => this with { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Despair = tower },
-            long previous when previous < dayStart => this with
-                { FatigueDayStartUtc = dayStart, MaximumFatigue = maximum, Fatigue = 0, UsedFatigue = 0,
-                    ClearedQuests = quests.ResetDailyCompletions(ClearedQuests), Despair = tower, UsedDungeonEntries = [] },
-            _ => this with { MaximumFatigue = maximum, Despair = tower }
+            null => daily with { FatigueDayStartUtc = dayStart },
+            long previous when previous < dayStart => daily with
+                { FatigueDayStartUtc = dayStart, Fatigue = 0, UsedFatigue = 0,
+                    ClearedQuests = quests.ResetDailyCompletions(ClearedQuests), UsedDungeonEntries = [] },
+            _ => daily
         };
     }
     public int ExpertJobType { get; init; }
@@ -255,6 +265,8 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public Dictionary<int, NpcRelationship> NpcRelationships { get; init; } = [];
     public Dictionary<byte,CollectionBoxState> CollectionBoxes { get; init; } = [];
     public DespairProgress Despair { get; init; } = new();
+    public DespairProgress Aincrad { get; init; } = new();
+    public long AincradAdvance {get;init;}
 }
 internal sealed record LoadedCharacter(LocalCharacter Character, WorldState State);
 
@@ -280,14 +292,16 @@ internal sealed partial class LocalStore
             SELECT c.id,c.account_id,c.slot,c.name,c.job,c.grow_type,c.level,c.start_town,c.initial_stats,c.created_utc,
                    COALESCE(v.grow_avatar_visible,0),MAX(0,COALESCE(b.black_point-b.offset_point,0)),COALESCE(b.problem_child_time,0),r.result,
                    COALESCE((SELECT s.level FROM native_guild_roles m JOIN native_guild_skill s ON s.guild_id=m.guild_id
-                       WHERE m.character_id=c.id AND m.grade<>0 AND s.skill_id=201),0)
+                       WHERE m.character_id=c.id AND m.grade<>0 AND s.skill_id=201),0),
+                   COALESCE((SELECT COALESCE(f.level,1) FROM native_guild_member m
+                       LEFT JOIN native_guild_finance f ON f.guild_id=m.guild_id WHERE m.character_id=c.id),0)
             FROM characters c LEFT JOIN character_view_options v ON v.character_id=c.id
             LEFT JOIN charac_black_info b ON b.charac_no=c.id
             LEFT JOIN character_pvp_result r ON r.character_id=c.id
             WHERE c.id=$id AND c.account_id=$account AND c.slot>=0
             """;
         command.Parameters.AddWithValue("$id", characterId); command.Parameters.AddWithValue("$account", accountId);
-        LocalCharacter character; int town; long created; Dictionary<string,float> initial;
+        LocalCharacter character; int town; long created; byte guildLevel; Dictionary<string,float> initial;
         using (var row = command.ExecuteReader())
         {
             if (!row.Read()) throw new InvalidDataException("选角不存在或不属于当前账号。");
@@ -308,6 +322,7 @@ internal sealed partial class LocalStore
                 throw new InvalidDataException($"角色 {characterId} 的初始属性 JSON 无效。", error);
             }
             created = row.GetInt64(9);
+            guildLevel = row.GetByte(15);
         }
         if (character.Job != template.Job) throw new InvalidDataException("选角职业模板归属不符。");
         character = ApplyContractLevels(db,transaction,character,archive);
@@ -317,7 +332,7 @@ internal sealed partial class LocalStore
         {
             if (row.Read())
             {
-                state = ReadWorldState(row, characterId, accountId);
+                state = ReadWorldState(row, characterId, accountId) with { GuildLevel=guildLevel };
                 if (state.InactiveSkillTree == null)
                 {
                     // Previous versions published the same saved ranks in both trees.
@@ -516,7 +531,7 @@ internal sealed partial class LocalStore
                     && NativeItemDefinition.StorageSlots(4, state.InventoryCapacity).Contains(x.Slot))
                 || (!x.Stackable && x.Count!=1) || (x.Stackable && x.Location=="equipment")
                 || !ValidAmplification(x)
-                || x.Stackable && x.RandomOptions != null
+                || x.Stackable && (x.RandomOptions != null || x.Forging != 0)
                 || (x.GrowthProgress != 0 || x.GrowthFatigue != 0) && (x.Stackable || x.Identity == null)
                 || x.UnlockAtUtc is < 0 || x.UnlockAtUtc.HasValue && x.Stackable
                 || x.Creature != null && (!(x.Location == "creature" && x.Slot is >= 0 and < 140

@@ -40,6 +40,8 @@ internal sealed record NativeDungeonPairPayout(int RequestedGold, int GoldDelta,
     WorldItem? DiscardedItem)
 {
     public int MoneyAfter { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int OverflowMailId { get; init; }
     public WorldItem[] ItemsAfter { get; init; } = [];
 }
 internal sealed record NativeDungeonMemberReceipt(int AccountId, int CharacterId, IReadOnlyList<NativeDungeonPairPayout> Pairs);
@@ -140,7 +142,7 @@ internal sealed partial class LocalStore
                 credits.Add(new(member.CharacterId, gained, before.State.Experience, upgraded.State.Experience,
                     before.Character.Level, upgraded.Character.Level)); loaded.Add(upgraded);
             }
-            // Start the native first30-second wait after archive preservation,
+            // Start the native reward timer after archive preservation,
             // EXP/quest work and all reward preflight, not before that I/O.
             var cards = NativeDungeonCardRound.AfterRewardPreparation(run, cardMembers, nowMilliseconds);
             var document = new NativeDungeonClearDocument(run.InstanceId, result.DungeonId, archive.ContentHash,
@@ -204,7 +206,14 @@ internal sealed partial class LocalStore
                     _ => throw new InvalidDataException("未知的原生翻牌状态请求。")
                 };
             }
-            var document = stored.Document with { Cards = change.Round.Snapshot() };
+            var snapshot=change.Round.Snapshot();
+            if(round.Phase==2 && snapshot.Phase==3 && NativeDungeonCatalog.For(archive).Get(stored.Document.DungeonId)
+                .DeclaredTags.Contains("[tower of despair sao]"))
+            {
+                snapshot=snapshot with {StageDeadlineMilliseconds=checked(nowMilliseconds+3000)};
+                change=change with {Round=NativeDungeonCardRound.Restore(snapshot)};
+            }
+            var document = stored.Document with { Cards = snapshot };
             if (JsonSerializer.Serialize(document) == JsonSerializer.Serialize(stored.Document))
             { transaction.Commit(); return new(stored, change); }
             if (stored.Settled) throw new InvalidDataException("已发放的结算不能再修改卡片状态。");
@@ -224,6 +233,7 @@ internal sealed partial class LocalStore
             var stored = ReadDungeonRound(db, transaction, runId, archive, expectedVersion) ?? throw new InvalidDataException("副本没有已准备奖励。");
             if (stored.Document.Cards.Phase != 5) throw new InvalidDataException("普通翻牌尚未完成，不能提前发放奖励。");
             var receipts = new List<NativeDungeonMemberReceipt>(); var loaded = new List<LoadedCharacter>();
+            var mailed=new List<LocalCharacter>();
             var catalog = NativeItemCatalog.For(archive); var limits = NativeGoldLimits.Load(archive);
             for (int seat = 0; seat < 4; seat++)
             {
@@ -252,19 +262,29 @@ internal sealed partial class LocalStore
                         state = state with { Money = state.Money + Math.Min(pair.Gold,
                             Math.Max(0, limits.AtLevel(owner.Character.Level) - state.Money)) };
                     IReadOnlyList<ItemGrant> granted = []; WorldItem? discarded = null;
+                    int mailId=0;
                     if (pair.Item != null)
                     {
                         if (TryInsertPreparedItems(state, [pair.Item], catalog, out var inserted))
                         { state = inserted.State; granted = inserted.Changed; }
+                        else if(pair.Item.OverflowsStack(state,catalog))
+                        {
+                            var title=NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_250"u8,true);
+                            var now=_clock.GetUtcNow();
+                            mailId=InsertMail(db,transaction,member.CharacterId,0,NativeScriptStrings.ClientText(title.Span,20),
+                                CashShopMailText(archive),0,pair.Item with {Location="mail"},now.ToUnixTimeSeconds(),MailExpiration(now));
+                        }
                         else discarded = pair.Item; // native no-mail capacity failure still credits its money pair
                     }
                     payouts.Add(new(pair.Gold, state.Money - moneyBefore, granted, discarded)
                     {
                         MoneyAfter = state.Money,
+                        OverflowMailId=mailId,
                         ItemsAfter = granted.Select(grant => state.Items.Single(item => item.Location == "main" && item.Slot == grant.Slot)).ToArray()
                     });
                 }
                 var updated = owner with { State = state }; SaveDungeonCharacter(db, transaction, updated); loaded.Add(updated);
+                if(payouts.Any(p=>p.OverflowMailId>0)) mailed.Add(owner.Character);
                 var record = new NativeDungeonMemberReceipt(member.AccountId, member.CharacterId, payouts); receipts.Add(record);
                 using var insert = db.CreateCommand(); insert.Transaction = transaction;
                 insert.CommandText = "INSERT INTO native_dungeon_reward_receipts(run_id,character_id,document,created_utc) VALUES($run,$character,$document,$time)";
@@ -274,7 +294,9 @@ internal sealed partial class LocalStore
                 if (insert.ExecuteNonQuery() != 1) throw new InvalidDataException("结算奖励回执写入失败。");
             }
             var result = stored.Settled ? stored : WriteDungeonRound(db, transaction, stored, stored.Document, true);
-            transaction.Commit(); return new(result, loaded, receipts, !stored.Settled);
+            transaction.Commit();
+            foreach(var recipient in mailed) QuestMailDelivered?.Invoke(recipient.AccountId,recipient.Id);
+            return new(result, loaded, receipts, !stored.Settled);
         }
     }
 
@@ -297,7 +319,8 @@ internal sealed partial class LocalStore
             if (pair == null || pair.RequestedGold != reward.Gold || pair.GoldDelta < 0
                 || pair.GoldDelta > pair.RequestedGold || pair.MoneyAfter < pair.GoldDelta
                 || pair.Granted == null || pair.ItemsAfter == null || pair.Granted.Count != pair.ItemsAfter.Length
-                || pair.DiscardedItem != null && pair.DiscardedItem != reward.Item)
+                || pair.DiscardedItem != null && pair.DiscardedItem != reward.Item
+                || pair.OverflowMailId<0 || pair.OverflowMailId>0 && (pair.DiscardedItem!=null || reward.Item is not {Stackable:true}))
                 throw new InvalidDataException($"{context}的第 {index + 1} 条记录无效。");
             long grantedCount = 0;
             var affectedSlots = new HashSet<int>();
@@ -311,7 +334,7 @@ internal sealed partial class LocalStore
                     throw new InvalidDataException($"{context}的第 {index + 1} 条物品快照无效。");
                 grantedCount += grant.Count;
             }
-            if (grantedCount != (pair.DiscardedItem == null ? reward.Item?.Count ?? 0 : 0))
+            if (grantedCount != (pair.DiscardedItem == null && pair.OverflowMailId==0 ? reward.Item?.Count ?? 0 : 0))
                 throw new InvalidDataException($"{context}的第 {index + 1} 条物品数量不符。");
         }
         return receipt;

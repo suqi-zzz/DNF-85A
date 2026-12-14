@@ -61,6 +61,21 @@ internal static class NativeProfessionSelfTest
         var active=store.LoadCharacter(account.Id,role.Id,template,archive);
         if (active.State.ExpertJobType!=2 || active.State.ClearedQuests[quest]!=1 ||
             !active.State.Skills.Any(s=>s.Id==193)) throw new InvalidDataException("副职业状态不一致。");
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource=dbPath }.ToString()))
+        {
+            db.Open(); using var grant=db.CreateCommand();
+            grant.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($gm,1)";
+            grant.Parameters.AddWithValue("$gm",account.Id); grant.ExecuteNonQuery();
+        }
+        using var startMode=new PacketWriter(); startMode.Ascii("//"+resources.GameMasterCommands.StartMode);
+        await client.Send(176,startMode.ToArray()); await client.Send(439,[]); await client.ReadUntil(1,439);
+        int beforeExpert=client.Seen.Count;
+        using var grantExp=new PacketWriter(); grantExp.Ascii("//expert exp 5");
+        await client.Send(176,grantExp.ToArray()); await client.Send(439,[]); await client.ReadUntil(1,439);
+        var updated=store.LoadCharacter(account.Id,role.Id,template,archive);
+        if(updated.State.ExpertJobExperience!=active.State.ExpertJobExperience+5 ||
+            !client.Seen.Skip(beforeExpert).Any(p=>p.Class==0 && p.Id==2 && p.Body[0]==0))
+            throw new InvalidDataException("GM expert exp must publish updated basic profession information immediately");
         int Give(int item,int quantity) => store.PickupMonsterStackable(account.Id,role.Id,template,archive,
             new WorldItem("ground",0,item,quantity,0,true,NativeItemCatalog.For(archive).Get(item).StackLimit)).DestinationSlot;
         const int bookId=2600149;

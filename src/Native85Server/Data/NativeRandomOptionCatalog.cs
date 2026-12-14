@@ -122,7 +122,7 @@ internal sealed class NativeRandomOptionCatalog
     internal static NativeRandomOptionCatalog For(NativePvfArchive archive)
         => Catalogs.GetValue(archive, value => new NativeRandomOptionCatalog(value));
 
-    internal IReadOnlyDictionary<string, int> ItemGroupNames => _data.Value.ItemGroupNames;
+    internal IReadOnlyDictionary<string, int> ItemGroupNames { get; }
     internal IReadOnlyDictionary<NativeRandomOptionChanceKey, NativeRandomOptionChance> Applications
         => _data.Value.Applications;
     internal IReadOnlyDictionary<NativeRandomOptionChanceKey, NativeRandomOptionLevelLimit> LevelLimits
@@ -138,6 +138,7 @@ internal sealed class NativeRandomOptionCatalog
     private NativeRandomOptionCatalog(NativePvfArchive archive)
     {
         _archive = archive;
+        ItemGroupNames = ReadItemGroupNames();
         _data = new Lazy<NativeRandomOptionData>(Load, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -282,7 +283,7 @@ internal sealed class NativeRandomOptionCatalog
 
     private NativeRandomOptionData Load()
     {
-        var itemGroupNames = ReadItemGroupNames();
+        var itemGroupNames = ItemGroupNames;
         var applications = new Dictionary<NativeRandomOptionChanceKey, NativeRandomOptionChance>();
         var levelLimits = new Dictionary<NativeRandomOptionChanceKey, NativeRandomOptionLevelLimit>();
         var partBuilders = new Dictionary<int, List<NativeRandomOptionPartField>>();
@@ -301,7 +302,7 @@ internal sealed class NativeRandomOptionCatalog
         var partSelections = partBuilders.ToDictionary(pair => pair.Key,
             pair => new NativeRandomOptionPartTable(pair.Value.ToArray(), partTotals[pair.Key]));
         var baseItems = ReadBaseItems(itemGroupNames);
-        return new NativeRandomOptionData(itemGroupNames, applications, levelLimits,
+        return new NativeRandomOptionData(applications, levelLimits,
             partSelections, baseSelections, baseItems, loadedFiles.ToArray());
     }
 
@@ -519,7 +520,6 @@ internal sealed class NativeRandomOptionCatalog
         => new($"Duplicate native random-option row {path} {tag} key={key}.");
 
     private sealed record NativeRandomOptionData(
-        IReadOnlyDictionary<string, int> ItemGroupNames,
         IReadOnlyDictionary<NativeRandomOptionChanceKey, NativeRandomOptionChance> Applications,
         IReadOnlyDictionary<NativeRandomOptionChanceKey, NativeRandomOptionLevelLimit> LevelLimits,
         IReadOnlyDictionary<int, NativeRandomOptionPartTable> PartSelections,

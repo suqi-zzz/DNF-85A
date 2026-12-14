@@ -10,6 +10,53 @@ namespace Native85Server.Verification;
 
 internal static class NativeChannelReadinessSelfTest
 {
+    internal static async Task Zombie(NativePvfArchive archive,string directory)
+    {
+        using var resources=new NativePvfResources(archive.Path,1);
+        var channel=resources.Channels.SingleOrDefault(c=>c.ChannelId==186)
+            ?? throw new InvalidDataException("VM 启用的 186 生化禁区没有列入频道目录");
+        Check(channel.ServerGroup==3 && channel.Environment==19 && channel.NameKey=="channel_info_cname_171" &&
+            channel.DungeonGroup=="[zombie]" && channel.BonusDungeons.SetEquals(new[]{3100,3101}),"zombie channel VM directory row");
+        var template=resources.Templates[0];
+        var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        var account=store.Login("zombie-channel",20,1);
+        Check(store.Create(account,"ZombieEntry"u8.ToArray(),template)==0,"create isolated zombie channel character");
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        await using var host=new ServerHost(archive,directory,TextWriter.Null);
+        var listeners=new ConcurrentDictionary<int,TcpListener>();
+        Task serving=host.Run(timeout.Token,port=>listeners[port]=new TcpListener(IPAddress.Loopback,0));
+        try
+        {
+            while(!listeners.TryGetValue(host.ChannelPort,out var discovery) || Port(discovery)==0)
+            {
+                if(serving.IsCompleted) await serving;
+                await Task.Delay(10,timeout.Token);
+            }
+            int directoryPort=Port(listeners[host.ChannelPort]);
+            var advertised=await ReadPopulation(directoryPort,timeout.Token);
+            Check(advertised[186]==(100,0) && !advertised.ContainsKey(187) && !advertised.ContainsKey(188) &&
+                listeners.ContainsKey(30186),"186 listener, native capacity and initial population");
+            string script=System.Text.Encoding.ASCII.GetString(await ReadDirectory(directoryPort,9,timeout.Token));
+            Check(script.Contains("186\t`<4::channel_info_cname_171>`\t19\t`[zombie]`") &&
+                script.Contains("`[zombie]`\n`<4::channel_info_dname_18>`\n3100\n3101\n"),"directory serves both native zombie rows");
+            await using(var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+            {
+                await client.Login(account.Login);await client.Select();
+                await client.Send(439,[]);await client.ReadUntil(1,439);
+                Check((await ReadPopulation(directoryPort,timeout.Token))[186]==(100,1),"selected zombie channel counts player");
+                Check(client.Seen.Any(p=>p.Class==0 && p.Id==19),"selected zombie channel sends character skills");
+            }
+            Check((await ReadPopulation(directoryPort,timeout.Token))[186]==(100,0),"zombie channel releases population on logout");
+            Console.WriteLine("PASS VM Siroco 186: directory and listener 30186, encrypted login/selection, population 0/1/0");
+        }
+        finally
+        {
+            timeout.Cancel();
+            try { await serving; }
+            catch(OperationCanceledException) when(timeout.IsCancellationRequested) { } // Run observes the test's shutdown token.
+        }
+    }
+
     internal static async Task Run(NativePvfArchive source, string directory)
     {
         Directory.CreateDirectory(directory);
@@ -177,10 +224,10 @@ internal static class NativeChannelReadinessSelfTest
             var originalScript = await ReadDirectory(discoveryPort, 9, deadline.Token);
             var originalList = await ReadDirectory(discoveryPort, 1, deadline.Token);
             var originalListeners = listeners.ToArray();
-            int[] expectedIds = [1, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 52, 53, 54, 55, 56];
+            int[] expectedIds = [1, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 52, 53, 54, 55, 56, 186];
             Check((await ReadPopulation(discoveryPort, deadline.Token)).Keys.SequenceEqual(expectedIds)
                 && listeners.Keys.Order().SequenceEqual(expectedIds.Select(id => 30000 + id).Append(host.ChannelPort).Order()),
-                "the directory binds and advertises exactly the 21 installed channels");
+                "the directory binds and advertises the fixed Siroco channels including the VM event channel");
             File.Move(staged, live, true);
             await WaitForLog("PVF_ACTIVE generation=2 ");
             var updatedList = await ReadDirectory(discoveryPort, 1, deadline.Token);

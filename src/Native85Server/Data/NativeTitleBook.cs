@@ -124,6 +124,8 @@ internal sealed partial class LocalStore
         using var db = Open();
         using var tx = db.BeginTransaction(deferred:false);
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,settings.Templates[role.Job],settings.Archive);
+        if (item != 0 && (owner.State.CloneTitle == item ||
+            owner.State.Items.Any(i=>i.Location=="equipment" && i.Slot==12 && i.ItemId==item))) return null;
         var state = owner.State with { CloneTitle = item };
         if (item != 0 && state.VisibleCloneTitle(settings.Archive) != item) return null;
         SaveWorldDocument(db,tx,role.Id,state);

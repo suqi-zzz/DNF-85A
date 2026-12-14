@@ -138,36 +138,39 @@ internal static class NativeQuestSelfTest
             "unmet quest condition cannot award any items or experience");
         store.UpdateQuestTrigger(account.Id, role.Id, templates[11], archive, catalog, new(33, 4634));
         var beforeFirstReward = store.LoadCharacter(account.Id, role.Id, templates[11], archive);
+        var expectedRewards=catalog.Find(4634)!.RewardsFor(beforeFirstReward).Where(r=>r.ItemId>0).ToArray();
+        var rewardEquipment=expectedRewards.Select(r=>NativeItemCatalog.For(archive).Get(r.ItemId)).Single(d=>!d.Stackable);
         PersistRepeatState(role.Id, beforeFirstReward.State with { Stamina = 25 });
         var finished = store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4634));
         Check(finished.Error == 0 && finished.Experience == 156 && finished.Loaded.State.Stamina == 25
             && finished.Loaded.State.ClearedQuests[4634] == 1
-            && finished.Loaded.State.ActiveQuests.Length == 0 && finished.Loaded.State.Items.Count(item => item.ItemId == 100260012) == 1
-            && finished.Loaded.State.Items.Single(item => item.ItemId == 1055).Count == 3
-            && finished.Loaded.State.Items.Single(item => item.ItemId == 1004).Count == 3,
+            && finished.Loaded.State.ActiveQuests.Length == 0 && expectedRewards.All(r=>
+                finished.Loaded.State.Items.Where(i=>i.Location=="main" && i.ItemId==r.ItemId).Sum(i=>i.Count)-
+                beforeFirstReward.State.Items.Where(i=>i.Location=="main" && i.ItemId==r.ItemId).Sum(i=>i.Count)==r.Count),
             "first quest awards the actual PVF items and EXP in the same completion transaction");
         Check(ReadAcceptable(QuestPackets.AcceptableList(finished.Loaded, catalog)).Contains(4635),
             "finishing the NPC quest publishes its newly unlocked PVF successor");
         byte[] finishAck = QuestPackets.FinishResult(4634, finished);
-        var actualBoots = finished.Loaded.State.Items.Single(item => item.ItemId == 100260012);
-        int bootsGrant = finished.Granted.Select((item, at) => (item, at)).Single(pair => pair.item.ItemId == 100260012).at;
-        Check(actualBoots.Identity != null
-            && BinaryPrimitives.ReadInt32LittleEndian(finishAck.AsSpan(10 + bootsGrant * 17 + 6)) == actualBoots.AdditionalInfo
-            && new LocalStore(path).LoadCharacter(account.Id, role.Id, templates[11], archive).State.Items.Single(item => item.ItemId == 100260012) == actualBoots,
+        var actualEquipment = finished.Loaded.State.Items.Single(item => item.ItemId == rewardEquipment.Id);
+        int equipmentGrant = finished.Granted.Select((item, at) => (item, at)).Single(pair => pair.item.ItemId == rewardEquipment.Id).at;
+        Check(actualEquipment.Identity != null
+            && BinaryPrimitives.ReadInt32LittleEndian(finishAck.AsSpan(10 + equipmentGrant * 17 + 6)) == actualEquipment.AdditionalInfo
+            && new LocalStore(path).LoadCharacter(account.Id, role.Id, templates[11], archive).State.Items.Single(item => item.ItemId == rewardEquipment.Id) == actualEquipment,
             "real quest equipment creation, callback seed and committed/reloaded intrinsic data agree");
         Check(finishAck[0] == 1 && finishAck[3] == 4 && BinaryPrimitives.ReadInt32LittleEndian(finishAck.AsSpan(4)) == 156
-            && finishAck[8] == 0 && finishAck[9] == 3,
+            && finishAck[8] == 0 && finishAck[9] == finished.Granted.Count,
             "finish ACK uses native trigger, EXP, reward type and complete item records");
         var replay = store.FinishQuest(account.Id, role.Id, templates[11], archive, catalog, rules, new(34, 4634));
         Check(replay.Error == 22 && replay.Loaded.State.Experience == finished.Loaded.State.Experience
             && replay.Loaded.State.Items.SequenceEqual(finished.Loaded.State.Items), "finished quest cannot grant its reward twice");
-        int targetBoots = finished.Loaded.State.Items.SingleOrDefault(item => item.Location == "equipment" && item.Slot == 16)?.ItemId ?? 0;
+        short equipSlot=checked((short)rewardEquipment.EquipmentSlot);
+        int targetItem = finished.Loaded.State.Items.SingleOrDefault(item => item.Location == "equipment" && item.Slot == equipSlot)?.ItemId ?? 0;
         var worn = store.MoveInventory(account.Id, role.Id, templates[11], archive,
-            new(0, (short)actualBoots.Slot, (uint)actualBoots.ItemId, 0, 3, 16, (uint)targetBoots, 0, 0, 0));
-        var wornBoots = store.LoadCharacter(account.Id, role.Id, templates[11], archive).State.Items
-            .Single(item => item.Location == "equipment" && item.Slot == 16);
-        Check(worn.Error == 0 && wornBoots.Identity == actualBoots.Identity && wornBoots.AdditionalInfo == actualBoots.AdditionalInfo
-            && wornBoots.SealState == 0,
+            new(0, (short)actualEquipment.Slot, (uint)actualEquipment.ItemId, 0, 3, equipSlot, (uint)targetItem, 0, 0, 0));
+        var equipped = store.LoadCharacter(account.Id, role.Id, templates[11], archive).State.Items
+            .Single(item => item.Location == "equipment" && item.Slot == equipSlot);
+        Check(worn.Error == 0 && equipped.Identity == actualEquipment.Identity && equipped.AdditionalInfo == actualEquipment.AdditionalInfo
+            && equipped.SealState == 0,
             "equipping actual quest-created equipment preserves its persisted seed and identity through the native swap owner");
         Check(Change(31, 4635).Error == 0, "first completion actually unlocks the PVF prerequisite of the next quest");
         store.UpdateQuestTrigger(account.Id, role.Id, templates[11], archive, catalog, new(33, 4635));
@@ -487,9 +490,10 @@ internal static class NativeQuestSelfTest
                     $"profession-{job} can accept the offered dungeon quest");
             }
         }
-        int[] urgentPrerequisites = catalog.Quests.Values.Where(quest => quest.Grade == 8)
+        var urgentDefinitions=catalog.Quests.Values.Where(quest=>quest.Grade==8).ToArray();
+        int[] urgentPrerequisites = urgentDefinitions
             .SelectMany(quest => quest.Prerequisites).SelectMany(group => group).Distinct().ToArray();
-        if (urgentPrerequisites.Length == 0 || urgentPrerequisites.Any(id => id is <= 0 or >= 30000))
+        if (urgentPrerequisites.Any(id => id is <= 0 or >= 30000))
             throw new InvalidDataException("PVF urgent quests do not expose a valid prerequisite set for the isolated regression.");
 
         var urgentAccount = store.Login("urgent-regression", 20, 1);
@@ -501,6 +505,16 @@ internal static class NativeQuestSelfTest
                 $"create isolated profession-{job} urgent-quest requester");
             var urgentRole = store.Characters(urgentAccount.Id).Last();
             var initialRole = store.LoadCharacter(urgentAccount.Id, urgentRole.Id, template, archive);
+            if(urgentDefinitions.Length==0)
+            {
+                var eligible=NativeExperience.Add(initialRole,NativeCharacterInitialData.LevelExperience(archive,35),template,archive);
+                eligible=WithUrgentPrerequisites(eligible,catalog.Quests.Values.Where(q=>q.Grade==0).Select(q=>q.Id).ToArray());
+                PersistUrgentProgress(path,urgentRole.Id,eligible);
+                var empty=store.RequestUrgentQuest(urgentAccount.Id,urgentRole.Id,template,archive,catalog);
+                Check(empty.Error==4 && empty.QuestId==null && store.LoadCharacter(urgentAccount.Id,urgentRole.Id,template,archive).State.UrgentQuestIndex==null,
+                    $"profession-{job} gets no urgent assignment when the current archive registers none");
+                continue;
+            }
 
             LoadedCharacter? blockerProgress = null;
             for (int level = 27; level < 85; level++)
@@ -607,7 +621,8 @@ internal static class NativeQuestSelfTest
             if (job == 0)
                 VerifyInvalidUrgentMarker(archive, directory, path, store, template, urgentAccepted.Loaded, catalog.Find(selectedUrgentId)!);
         }
-        Console.WriteLine($"PASS PVF CMD451 urgent selection, epic blocker, persistence, NOTI21 and CMD31 acceptance for all 12 professions; first eligible level={firstUrgentLevel}");
+        Console.WriteLine(urgentDefinitions.Length==0 ? "PASS CMD451 empty PVF urgent pool for all 12 professions" :
+            $"PASS PVF CMD451 urgent selection, epic blocker, persistence, NOTI21 and CMD31 acceptance for all 12 professions; first eligible level={firstUrgentLevel}");
         Console.WriteLine("PASS actual PVF opening-quest accept/trigger/reward transaction for all 12 professions");
         var boosted = NativeExperience.Add(initial, NativeCharacterInitialData.LevelExperience(archive, 50), templates[11], archive);
         Check(boosted.Character.Level == 50 && boosted.State.Sfp == 1
@@ -724,23 +739,39 @@ internal static class NativeQuestSelfTest
             var rewardCatalog = rewardResources?.Quests ?? catalog;
             byte slot = id == 650 || rewardResources != null ? (byte)22 : (byte)21;
             byte mask = slot == 22 ? (byte)2 : (byte)3;
+            var requiredConditions=LocalStore.NativeItemPairs(def.Conditions);
+            var requiredMaterials=requiredConditions.Where(p=>p.ItemId>0).ToArray();
             QuestFinishResult Finish() => store.FinishQuest(account.Id, role.Id, rewardTemplate, rewardArchive,
                 rewardCatalog, rewardResources?.QuestRewards ?? rules, new(34, id));
-            var denied = Finish();
-            Check(denied.Error == 17 && denied.Loaded.State.Money == triggered.Loaded.State.Money
-                && denied.Loaded.State.ExpandedEquipmentSlots == triggered.Loaded.State.ExpandedEquipmentSlots, "missing quest materials preserve gold and slots");
-            foreach (var material in LocalStore.NativeItemPairs(def.Conditions).Where(p => p.ItemId > 0))
+            if(requiredMaterials.Length==0)
             {
-                var stack = NativeItemFactory.Standalone.CreateDefault(items.Get(material.ItemId), material.Count, 0);
-                Check(store.PickupMonsterStackable(account.Id, role.Id, template, archive, stack).Error == 0, "collect real slot quest materials");
+                var poor=triggered.Loaded with {State=triggered.Loaded.State with {Money=def.Conditions[1]-1}};
+                PersistUrgentProgress(path,role.Id,poor);
+                var refused=Finish();
+                var readBack=store.LoadCharacter(account.Id,role.Id,rewardTemplate,rewardArchive);
+                Check(refused.Error==17 && JsonSerializer.Serialize(readBack.State)==JsonSerializer.Serialize(poor.State),
+                    "one gold below the equipment-slot fee preserves the active quest and the entire inventory");
+                PersistUrgentProgress(path,role.Id,triggered.Loaded);
+            }
+            if(requiredMaterials.Length!=0)
+            {
+                var denied = Finish();
+                Check(denied.Error==17 && denied.Loaded.State.Money==triggered.Loaded.State.Money
+                    && denied.Loaded.State.ExpandedEquipmentSlots==triggered.Loaded.State.ExpandedEquipmentSlots,
+                    "missing quest materials preserve gold and slots");
+                foreach (var material in requiredMaterials)
+                {
+                    var stack = NativeItemFactory.Standalone.CreateDefault(items.Get(material.ItemId), material.Count, 0);
+                    Check(store.PickupMonsterStackable(account.Id, role.Id, template, archive, stack).Error == 0, "collect real slot quest materials");
+                }
             }
             var success = Finish();
             var saved = new LocalStore(path).LoadCharacter(account.Id, role.Id, rewardTemplate, rewardArchive);
-            Check(success.Error == 0 && success.Consumed.Count == 4 && saved.State.ExpandedEquipmentSlots == mask
+            if(!(success.Error == 0 && success.Consumed.Count == requiredConditions.Length && saved.State.ExpandedEquipmentSlots == mask
                 && saved.State.Money == triggered.Loaded.State.Money - def.Conditions[1] && saved.State.ClearedQuests[id] == 1
                 && QuestPackets.FinishResult(id, success).AsSpan()[^3..].SequenceEqual(new byte[] {22, mask, slot})
-                && WorldPackets.Detail(saved, 55)[14 + saved.State.Stats.Length] == mask && Finish().Error == 22,
-                "finishing the quest debits the required gold and materials, publishes the slot and restores its mask on reload");
+                && WorldPackets.Detail(saved, 55)[14 + saved.State.Stats.Length] == mask && Finish().Error == 22))
+                throw new InvalidDataException($"领奖任务 {id}: err={success.Error} consumed={success.Consumed.Count}/{requiredConditions.Length} slots={saved.State.ExpandedEquipmentSlots}/{mask} money={saved.State.Money}/{triggered.Loaded.State.Money-def.Conditions[1]} clear={saved.State.ClearedQuests[id]} ack={Convert.ToHexString(QuestPackets.FinishResult(id,success))}");
             if (id == 650 && revised != null)
             {
                 var reloaded = new LocalStore(path).LoadCharacter(account.Id, role.Id, revised.Templates[role.Job], revised.Archive);
@@ -792,6 +823,9 @@ internal static class NativeQuestSelfTest
             && letter.SenderName.AsSpan().SequenceEqual(NativeScriptStrings.For(archive).Lookup(11, "mail_title_5"u8, true).Span)
             && letter.Text.AsSpan().SequenceEqual(NativeScriptStrings.For(archive).Lookup(11, "mail_contents_5"u8, true).Span)
             && Finish().Error == 22 && alarms == 1, "the epic quest pays once and delivers one real PVF letter to the recipient");
+        var mailPacket = NativeMailPackets.List(after, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var expectedBody = System.Text.Encoding.Convert(System.Text.Encoding.GetEncoding(950), System.Text.Encoding.UTF8, letter.Text);
+        Check(mailPacket.AsSpan().IndexOf(expectedBody) >= 0,"existing quest letters are displayed as UTF-8");
         Console.WriteLine("PASS native quest 4106 reward and localized system letter, atomic retry and replay");
     }
 

@@ -11,12 +11,15 @@ internal static class NativeAvatarSocketSelfTest
     internal static async Task Run(NativePvfArchive source, string directory)
     {
         const int avatarId = 101500533, toolId = 10014841;
+        const int weaponId=101600001;
+        string weapon=NativeItemCatalog.For(source).Get(weaponId).Resource;
         string script = NativeItemCatalog.For(source).Get(avatarId).Resource;
         var tokens = source.Tokens(script);
         int selector = NativePvfSections.FindUnique(tokens, script, "[avatar type select]");
         var socket = tokens.Skip(selector + 1).TakeWhile(t => t.Type != 5).First(t => t.Text == "[C socket]");
         string pvf = Path.Combine(directory,"socket.pvf");
         NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]> {
+            [weapon]=NativePvfFixture.AppendStringSections(source,weapon,"[emblem socket default]",[["[A socket]","[C socket]"]]),
             [script] = NativePvfFixture.ChangeToken(source,script,socket,NativePvfFixture.StringIndex(source,"[A socket]"))
         });
         using var archive = new NativePvfArchive(pvf);
@@ -24,6 +27,20 @@ internal static class NativeAvatarSocketSelfTest
         var template = CharacterTemplates.Load(archive)[0];
         string database = Path.Combine(directory,"native85.db");
         var store = new LocalStore(database);
+        var gm=store.Login("socket-weapon",20,1);
+        Check(store.Create(gm,"WeaponLook"u8.ToArray(),template)==0);
+        var swordman=store.Characters(gm.Id).Single();
+        using(var original=new NativePvfResources(source.Path,1))
+        using(var updated=new NativePvfResources(pvf,2))
+        {
+            var plain=store.GmGiveAvatar(swordman,original,weaponId,0,0);
+            var socketed=store.GmGiveAvatar(swordman,updated,weaponId,0,0);
+            var items=store.LoadCharacter(gm.Id,swordman.Id,template,archive).State.Items.Where(i=>i.ItemId==weaponId).ToArray();
+            Check(items.Single(i=>i.Slot==plain.Slot).Avatar!.Sockets.All(b=>b==0));
+            var masks=items.Single(i=>i.Slot==socketed.Slot).Avatar!.Sockets;
+            Check(BitConverter.ToUInt16(masks)==1 && BitConverter.ToUInt16(masks,6)==4 && masks.Skip(12).All(b=>b==0));
+            Console.WriteLine($"PASS GM weapon avatar {weaponId}: plain and A/C sockets persisted, PVF {archive.ContentHash}");
+        }
         var account = store.Login("socket-owner",20,1);
         Check(store.Create(account,"SocketOwner"u8.ToArray(),template) == 0);
         var role = store.Characters(account.Id).Single();

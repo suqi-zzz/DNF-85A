@@ -42,6 +42,26 @@ internal static class NativeInventorySelfTest
         var cargoMove = new InventoryMoveRequest(0, picked.DestinationSlot, 8474, 2, 2, 7, 0, 0, 0, 0);
         InventoryMoveResult Transfer(InventoryMoveRequest move) =>
             store.MoveInventory(account.Id, pickupRole.Character.Id, template, archive, move);
+        var cube = new NativeItemFactory(1, 5489).CreateMonsterStackable(definitions.Get(3037), 4).Item;
+        var pickedCube = store.PickupMonsterStackable(account.Id, pickupRole.Character.Id, template, archive, cube);
+        Check(pickedCube.Error == 0 && definitions.Get(3037).StorageSlots(pickupRole.State.InventoryCapacity)
+            .Contains(pickedCube.DestinationSlot), "material pickup uses its PVF inventory page");
+        var drag = new InventoryMoveRequest(0, pickedCube.DestinationSlot, 3037, cube.Count, 0, 8, 0, 0, 0, 0);
+        Check(Transfer(drag with { DestinationSlot = 2 }).Error != 0 && Transfer(drag).Error == 0
+            && Reload(pickupRole).State.Items.Single(i => i.ItemId == 3037) == (cube with { Slot = 8 }),
+            "manual CMD19 moves material into quick slot six while reserving the currency slots");
+        Check(Transfer(drag with { SourceSlot = 8, DestinationSlot = pickedCube.DestinationSlot }).Error == 0
+            && Reload(pickupRole).State.Items.Single(i => i.ItemId == 3037) == (cube with { Slot = pickedCube.DestinationSlot }),
+            "dragging the material back preserves the entire stack after reloading from SQLite");
+        Check(Transfer(drag).Error==0,"move material to quickbar before a further pickup");
+        var extraCube=store.PickupMonsterStackable(account.Id,pickupRole.Character.Id,template,archive,cube);
+        Check(extraCube.Error==0 && extraCube.DestinationSlot==8 &&
+            Reload(pickupRole).State.Items.Single(i=>i.ItemId==3037) is { Slot:8,Count:8 },
+            "ground pickup merges with an existing quickbar material");
+        var fullCubeStack=Reload(pickupRole).State;
+        fullCubeStack=fullCubeStack with { Items=fullCubeStack.Items.Select(i=>i.ItemId==3037 ? i with { Count=i.StackLimit } : i).ToArray() };
+        Check(!LocalStore.TryInsertNativeItems(fullCubeStack,[(3037,1)],definitions,out var refused) && refused.State==fullCubeStack,
+            "a full compatible quickbar stack cannot create a second material stack");
         Check(Transfer(cargoMove) is { Error: 0, DestinationSlot: 7 }
             && Reload(pickupRole).State.Items.Single(i => i.Location == "main" && i.ItemId == 8474).Count == 1,
             "a partial cargo deposit removes only the specified quantity from the bag");
@@ -291,6 +311,35 @@ internal static class NativeInventorySelfTest
         var cooldownItem = cooldownInsert.Changed.Single();
         var cooldownRequest = new NativeStackableUseRequest(checked((ushort)cooldownItem.Slot), 0, 1, 2600027, 0);
         var stackableUseTime = DateTimeOffset.FromUnixTimeSeconds(1800000000);
+        foreach(var (id,amount) in new[]{(690000428,1),(690000461,5),(690000462,10),(690000658,5)})
+        {
+            var creditRole=cooldownRole.Character;
+            var wallet=store.GetCeraWallet(account.Id);
+            var grant=store.PickupMonsterStackable(account.Id,creditRole.Id,template,archive,
+                NativeItemFactory.Standalone.CreateDefault(itemCatalog.Get(id),1,0));
+            Check(grant.Error==0,$"D point grant {id}");
+            var use=new NativeStackableUseRequest((ushort)grant.DestinationSlot,0,1,id,0);
+            if(id==690000428)
+            {
+                using var failureDb=new SqliteConnection($"Data Source={path}");
+                failureDb.Open(); using var fail=failureDb.CreateCommand();
+                fail.CommandText="CREATE TRIGGER fail_credit BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'D point rollback'); END";
+                fail.ExecuteNonQuery();
+                bool failed=false;
+                try {store.UseStackable(account.Id,creditRole.Id,template,archive,use,3,4,true,stackableUseTime);}
+                catch(SqliteException e) when(e.SqliteExtendedErrorCode==1811) {failed=true;}
+                finally {fail.CommandText="DROP TRIGGER fail_credit";fail.ExecuteNonQuery();}
+                Check(failed && store.GetCeraWallet(account.Id)==wallet && Reload(cooldownRole).State.Items.Any(i=>i.ItemId==id),
+                    "D point balance and item rollback");
+                fail.CommandText="SELECT count(*) FROM native_cera_ledger WHERE reference LIKE 'dpoint:%'";
+                Check(Convert.ToInt32(fail.ExecuteScalar())==0,"D point ledger rollback");
+            }
+            var result=store.UseStackable(account.Id,creditRole.Id,template,archive,use,3,4,true,stackableUseTime);
+            Check(result.Error==0 && Reload(cooldownRole).State.Items.All(i=>i.ItemId!=id) &&
+                store.GetCeraWallet(account.Id)==wallet with {CeraPoint=wallet.CeraPoint+amount},$"D point redemption {id}");
+            Check(store.UseStackable(account.Id,creditRole.Id,template,archive,use,3,4,true,stackableUseTime).Error==23,
+                "D point spent slot cannot be reused");
+        }
         var cooldownUse = store.UseStackable(account.Id, cooldownRole.Character.Id, template, archive,
             cooldownRequest, 5, 2, false, stackableUseTime);
         long cooldownExpiry = cooldownUse.Loaded.State.CoolTimeItems.Single().ExpireUtcSecond;

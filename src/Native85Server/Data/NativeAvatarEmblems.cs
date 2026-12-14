@@ -23,6 +23,58 @@ internal sealed record AvatarEmblemRequest(ushort AvatarSlot, int AvatarItem, Av
 
 internal sealed partial class LocalStore
 {
+    private const string RechargePath="etc/emblemrenewal/avatar_recharge_jpn.etc";
+    private static int AvatarChargeLimit(IReadOnlyList<ScriptToken> tokens,byte[] sockets)
+    {
+        int index=NativePvfSections.FindUnique(tokens,RechargePath,"[avatar recharge limit]")+1;
+        if (index>=tokens.Count) throw new InvalidDataException($"{RechargePath} 缺少单孔填充上限。");
+        int limit=tokens[index].ScanInt(RechargePath);
+        if (limit is <=0 or >ushort.MaxValue/5) throw new InvalidDataException($"{RechargePath} 单孔上限 {limit} 无效。");
+        int count=0;
+        while (count<5 && BinaryPrimitives.ReadUInt16LittleEndian(sockets.AsSpan(count*6))!=0) count++;
+        return count*limit;
+    }
+
+    private static int AvatarChargeAmount(IReadOnlyList<ScriptToken> tokens,string tag,int key)
+    {
+        int index=NativePvfSections.FindUnique(tokens,RechargePath,tag)+1;
+        while (index<tokens.Count && tokens[index].Type!=5)
+        {
+            if (index+1>=tokens.Count) throw new InvalidDataException($"{RechargePath} {tag} 记录截断。");
+            int id=tokens[index++].ScanInt(RechargePath), gain=tokens[index++].ScanInt(RechargePath);
+            if (gain<=0) throw new InvalidDataException($"{RechargePath} {tag} {id} 的填充值无效。");
+            if (id==key) return gain;
+        }
+        return 0; // Unlisted emblem grades have no recharge effect.
+    }
+
+    internal (LoadedCharacter? Owner,byte Error,int Value,int Added) RechargeAvatar(LocalCharacter role,
+        NativePvfResources resources,ushort stoneSlot,ushort avatarSlot)
+    {
+        using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
+        var owner=LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
+        var items=owner.State.Items.ToList();
+        var stone=items.Find(i=>i.Location=="main" && i.Slot==stoneSlot);
+        if (stone==null) return (null,22,0,0);
+        var tokens=resources.Archive.Tokens(RechargePath);
+        int amount=AvatarChargeAmount(tokens,"[emblem recharge stone info]",stone.ItemId);
+        if (!stone.Stackable || amount==0) return (null,17,0,0);
+        var gear=items.Find(i=>i.Location=="avatar" && i.Slot==avatarSlot);
+        if (gear?.Avatar==null) return (null,4,0,0);
+        if (stone.UnlockAtUtc.HasValue || gear.UnlockAtUtc.HasValue) return (null,213,0,0);
+        int maximum=AvatarChargeLimit(tokens,gear.Avatar.Sockets);
+        if (gear.Durability>=maximum) return (null,216,0,0);
+        int added=Math.Min(amount,maximum-gear.Durability);
+        int current=gear.Durability+added;
+        items[items.IndexOf(gear)]=gear with {Durability=current};
+        if (stone.Count==1) items.Remove(stone);
+        else items[items.IndexOf(stone)]=stone with {Count=stone.Count-1};
+        var state=owner.State with { Items=items.ToArray() };
+        SaveWorldAndItems(db,tx,role.Id,state);
+        tx.Commit();
+        return (owner with {State=state},0,current,added);
+    }
+
     internal (LoadedCharacter? Owner, byte Error, List<(ushort Slot, int Left)> Materials) InlayEmblems(
         LocalCharacter role, NativePvfResources resources, AvatarEmblemRequest request)
     {
@@ -39,6 +91,9 @@ internal sealed partial class LocalStore
             if (target.Avatar == null || target.AdditionalInfo <= 0 || target.Avatar.Sockets.Length != 30 ||
                 catalog.Get(target.ItemId).Avatar == null) return (null,17,[]);
             var sockets = target.Avatar.Sockets.ToArray();
+            var recharge=resources.Archive.Tokens(RechargePath);
+            int maximum=AvatarChargeLimit(recharge,sockets);
+            int charge=target.Durability;
             var seen = new HashSet<byte>();
             var counts = new Dictionary<ushort,int>();
             var firstSeen = new List<WorldItem>();
@@ -56,6 +111,8 @@ internal sealed partial class LocalStore
                 if (!counts.ContainsKey(use.Slot)) firstSeen.Add(material);
                 counts[use.Slot] = counts.GetValueOrDefault(use.Slot) + 1;
                 BinaryPrimitives.WriteInt32LittleEndian(sockets.AsSpan(offset + 2), use.Item);
+                int gain=AvatarChargeAmount(recharge,"[recharge use emblem info]",definition.Grade);
+                charge=(int)Math.Min(maximum,(long)charge+gain);
             }
             var remaining = new List<(ushort Slot,int Left)>();
             foreach (var material in firstSeen)
@@ -67,7 +124,7 @@ internal sealed partial class LocalStore
                 else items[items.IndexOf(material)] = material with { Count = left };
                 remaining.Add((slot,left));
             }
-            items[items.IndexOf(target)] = target with { Avatar = target.Avatar with { Sockets = sockets } };
+            items[items.IndexOf(target)] = target with { Durability=charge, Avatar = target.Avatar with { Sockets = sockets } };
             var state = owner.State with { Items = items.ToArray() };
             ValidateWorldState(role,state);
             SaveWorldAndItems(db,tx,role.Id,state);

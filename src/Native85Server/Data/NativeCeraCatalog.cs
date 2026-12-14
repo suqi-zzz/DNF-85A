@@ -12,8 +12,11 @@ internal sealed record NativeCeraGoods(uint GoodsNo, int Group, int ItemId, int 
 }
 internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days, bool Restricted, int FixedExpiry, bool LocalRealm)
 {
-    internal bool SupportsCheckout => Days != 0 && Type is 8 or 22 or 27 or 29 or 33 or 79 or 92;
+    internal bool SupportsCheckout => Days != 0 && Type is 8 or 12 or 22 or 27 or 29 or 33 or 79 or 92;
     internal int ExperiencePercent { get; init; }
+    internal int FatiguePercent { get; init; }
+    internal int AdvantageExperience { get; init; }
+    internal int InventoryPercent { get; init; }
     internal int QuestDropPercent { get; init; }
     internal int[] IndependentDropPercent { get; init; } = [];
     internal int OverSkill { get; init; }
@@ -73,13 +76,13 @@ internal sealed class NativeCeraCatalog
     {
         var parsed = Parse(new[] { "etc/newcashshop.etc", "cashshop/sudden_shop_1.shp", "cashshop/sudden_shop_2.shp", "cashshop/sudden_shop_3.shp" }
             .Select(path => (path, value.Tokens(path))));
-        var contracts = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc"));
+        var contracts = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc"),out var byType);
         return new(parsed.Goods, parsed.BonusRanges)
         { BuyLimits = ParseLimits(value.Tokens("etc/newcashshop_restrict.etc")),
           RestrictCodes = parsed.RestrictCodes, RestrictedItems = parsed.RestrictedItems, AvatarCoinItem = ReadAvatarCoinItem(value.Tokens(AvatarRoulettePath)),
           Mileage = new NativeCeraMileage(value.Read(NativeCeraMileage.Resource)),
           PurchaseRewards = ReadPurchaseRewards(value.Tokens(PurchaseRewardsPath)),
-          Contracts = contracts, ContractsByType = contracts.Values.DistinctBy(p => p.Type).ToDictionary(p => p.Type),
+          Contracts = contracts, ContractsByType = byType,
           PremiumItems = contracts.Keys.ToHashSet() };
     });
 
@@ -126,6 +129,7 @@ internal sealed class NativeCeraCatalog
     private sealed class PremiumSection
     {
         internal int Target, Days, Expiry, OverSkill, ExperiencePercent, QuestDropPercent;
+        internal int FatiguePercent,AdvantageExperience,InventoryPercent;
         internal List<int> IndependentDropPercent = [];
         internal Dictionary<string,int> OverEquip = [];
         internal bool Local;
@@ -136,7 +140,8 @@ internal sealed class NativeCeraCatalog
         internal readonly List<(int Item, byte Days, bool Restricted)> Items = [];
     }
 
-    private static Dictionary<int, NativePremiumProduct> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens)
+    private static Dictionary<int, NativePremiumProduct> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens,
+        out Dictionary<int,NativePremiumProduct> byType)
     {
         const string path = "etc/premiumlist_new.etc";
         var sections = new Dictionary<int, PremiumSection>();
@@ -163,6 +168,9 @@ internal sealed class NativeCeraCatalog
                     break;
                 case "[over skill]": section.OverSkill = checked((ushort)Number()); break;
                 case "[bonus exp]": section.ExperiencePercent = Number(); break;
+                case "[exp]": section.AdvantageExperience=checked((ushort)Number());break;
+                case "[fatigue]": section.FatiguePercent=checked((ushort)Number());break;
+                case "[inventory limit]": section.InventoryPercent=checked((ushort)Number());break;
                 case "[quest item drop rate]": section.QuestDropPercent = Number(); break;
                 case "[independent drop rate]":
                     while (at<tokens.Count && tokens[at].Type!=5) section.IndependentDropPercent.Add(Number());
@@ -234,17 +242,25 @@ internal sealed class NativeCeraCatalog
             }
         }
         var result = new Dictionary<int, NativePremiumProduct>();
+        byType=[];
         foreach (var (type, row) in sections)
         {
             if (type==79 && row.IndependentDropPercent.Count!=4)
                 throw new InvalidDataException($"{path} 会员 79 的独立掉落应有四个人数档，实际 {row.IndependentDropPercent.Count}。");
             if (row.Items.Count == 0) row.Items.Add((row.Target, unchecked((byte)row.Days), false));
             foreach (var (item, days, restrict) in row.Items)
-                if (item != 0 && !result.TryAdd(item, new(type, row.Target, days, restrict, row.Expiry, row.Local)
+            {
+                var product=new NativePremiumProduct(type,row.Target,days,restrict,row.Expiry,row.Local)
                     { OverSkill=row.OverSkill, OverEquip=row.OverEquip, ExperiencePercent=row.ExperiencePercent,
+                        FatiguePercent=row.Advantage ? row.FatiguePercent : 0,
+                        AdvantageExperience=row.Advantage ? row.AdvantageExperience : 0,
+                        InventoryPercent=row.Advantage ? row.InventoryPercent : 0,
                         LevelGoldBonus=row.Advantage && row.GoldBonus, AdvantageCoins=row.Advantage ? row.Coins : 0,ApplyWeekdays=row.Weekdays,
-                        QuestDropPercent=row.QuestDropPercent, IndependentDropPercent=row.IndependentDropPercent.ToArray() }))
+                        QuestDropPercent=row.QuestDropPercent, IndependentDropPercent=row.IndependentDropPercent.ToArray() };
+                if(type!=0) byType.TryAdd(type,product);
+                if(item!=0 && !result.TryAdd(item,product))
                     throw new InvalidDataException($"{path} 重复注册会员物品 {item}。");
+            }
         }
         return result;
     }

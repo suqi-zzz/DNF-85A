@@ -54,9 +54,8 @@ internal sealed class NativeItemFactory
     {
         if (definition.Stackable || definition.InventoryCategory != 1 || definition.RandomOption
             || definition.AttachType is not ("[free]" or "[sealing]" or "[trade]" or "[trade delete]" or "[account]")
-            || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22)
-            || definition.Durability <= 0)
-            throw new InvalidDataException("Native type1 assigned drop requires ordinary equipment with durability.");
+            || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22))
+            throw new InvalidDataException("Native type1 assigned drop requires ordinary equipment.");
 
         // CEquipItem::make_item overwrites create_item's input add_info before amplification and endurance are rolled.
         var item = CreateDefault(definition, 1, 0);

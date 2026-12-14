@@ -409,6 +409,23 @@ internal static class NativeDungeonSelfTest
         internal void Advance(int milliseconds) => _timestamp += milliseconds * TimeSpan.TicksPerMillisecond;
     }
 
+    internal static void VerifyClearStore(NativePvfArchive archive,string directory,CharacterTemplate template)
+    {
+        var dungeon=NativeDungeonCatalog.For(archive).Get(1);
+        var scene=NativeDungeonSceneLoader.Load(archive,template.Job,dungeon,dungeon.Mazes.Single(),(0,0),(0,2))
+            with {OrdinaryDungeon=true};
+        var time=new ManualDungeonTime();
+        var run=new TutorialRun(scene,1000,time,NativeTutorialMonsterDropGenerator.For(archive));
+        Clear(run);time.Advance(1000);
+        for(byte y=1;y<=2;y++)
+        {
+            Check(run.Move(new(0,y,0))==0,"Lorien card store fixture route");
+            Clear(run);time.Advance(1000);
+        }
+        Check(run.TryComplete(),"Lorien card store fixture clear");
+        NativeDungeonClearStoreSelfTest.Run(archive,run,directory,template);
+    }
+
     private static void Clear(TutorialRun run)
     {
         run.FinishLoading();

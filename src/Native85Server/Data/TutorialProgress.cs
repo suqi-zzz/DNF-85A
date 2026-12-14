@@ -34,7 +34,7 @@ internal sealed partial class LocalStore
                 var award = resources.Economy.SoloMonsterExperience(resources.Dungeons.Get(scene.DungeonId),
                     scene.Difficulty, monster, owner.Character.Level, MonsterRewards, WeekendFatigueEvent, members.Count,
                     scene.OrdinaryDungeon && !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId),
-                    NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate);
+                    NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate,owner.Character.AdvantageExperience);
                 var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone,now);
                 if (escortStarted && scene.EscortCart!=null)
                     award=award with { Total=checked((int)((long)award.Total*resources.GoldenCommerce.ExperiencePermyriad/10000)) };
@@ -70,8 +70,8 @@ internal sealed partial class LocalStore
         }
     }
 
-    internal (LoadedCharacter Owner, byte Error) ReviveSoloCharacter(int accountId, int characterId,
-        CharacterTemplate template, NativePvfArchive archive, bool free, byte stateError)
+    internal (LoadedCharacter Owner, byte Error,int? StoneSlot) ReviveSoloCharacter(int accountId, int characterId,
+        CharacterTemplate template, NativePvfArchive archive, bool free, byte stateError,int? stoneId=null)
     {
         lock (_gate)
         {
@@ -79,9 +79,18 @@ internal sealed partial class LocalStore
             using var tx = db.BeginTransaction();
             var owner = LoadCharacter(db, tx, accountId, characterId, template, archive);
             var state = owner.State;
-            if (!free && state.Coins == 0) return (owner, 17);
-            if (stateError != 0) return (owner, stateError);
-            if (!free)
+            var stone=stoneId.HasValue ? NativeSoloDungeon.FindTicket(state,archive,stoneId.Value,1) : null;
+            if (stoneId.HasValue ? stone==null : !free && state.Coins == 0) return (owner, 17,null);
+            if (stateError != 0) return (owner, stateError,null);
+            if(stone!=null)
+            {
+                var updated=state with {Items=state.Items.Where(i=>i!=stone || i.Count>1)
+                    .Select(i=>i==stone ? i with {Count=i.Count-1} : i).ToArray()};
+                ValidateWorldState(owner.Character,updated);
+                SaveWorldAndItems(db,tx,characterId,updated);
+                owner=owner with {State=updated};
+            }
+            else if (!free)
             {
                 var updated=state.SpendCoins(1);
                 ValidateWorldState(owner.Character, updated);
@@ -89,7 +98,7 @@ internal sealed partial class LocalStore
                 owner = owner with { State = updated };
             }
             tx.Commit();
-            return (owner, 0);
+            return (owner, 0,stone?.Slot);
         }
     }
 
@@ -316,7 +325,14 @@ internal sealed partial class LocalStore
             var before=owner.State;
             long now=_clock.GetUtcNow().ToUnixTimeSeconds();
             var state = ApplyDailyItems(db,tx,owner.Character,before,archive,dayStart,now,out var sharedSlots,out var updatedSlots)
-                .AtFatigueDay(dayStart, maximumFatigue, NativeQuestCatalog.Load(archive));
+                .AtFatigueDay(dayStart,owner.Character.TotalFatigueLimit(maximumFatigue), NativeQuestCatalog.Load(archive));
+            if(before.FatigueDayStartUtc<dayStart)
+            {
+                var missions=before.PvpMissions;
+                var book=NativePvpMissionBook.For(archive);
+                state=state with {PvpMissions=missions==null ? book.OnSelection(owner,dayStart) :
+                    missions with {Active=book.Select(owner,missions,true)}};
+            }
             int[] removedMail=before.FatigueDayStartUtc < dayStart ? RetireExpiredItemMail(db,tx,characterId,loadedPackages,archive,now) : [];
             if(state.Items!=before.Items) SaveWorldAndItems(db,tx,characterId,state);
             else if (state != before) SaveWorldDocument(db, tx, characterId, state);

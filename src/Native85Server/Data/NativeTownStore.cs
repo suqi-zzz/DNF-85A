@@ -45,7 +45,7 @@ internal sealed partial class LocalStore
     internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
         NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false,
-        List<NativePacket>? letheNotices = null)
+        List<NativePacket>? letheNotices = null,bool realmPcRoom=false)
     {
         lock (_gate)
         {
@@ -61,7 +61,9 @@ internal sealed partial class LocalStore
                 loaded=loaded with {State=letheState};
             }
             var state = ApplyDailyItems(db,transaction,loaded.Character,loaded.State.LeaveDeathTower(),archive,fatigueDayStartUtc,now,out _,out _)
-                .AtFatigueDay(fatigueDayStartUtc, maximumFatigue, NativeQuestCatalog.Load(archive));
+                .AtFatigueDay(fatigueDayStartUtc, loaded.Character.TotalFatigueLimit(maximumFatigue), NativeQuestCatalog.Load(archive));
+            state=ReturnExpiredPcGear(loaded.Character,state,realmPcRoom);
+            state=state with {PvpMissions=NativePvpMissionBook.For(archive).OnSelection(loaded,fatigueDayStartUtc)};
             if (state.EffectItems.Any(item => item.ExpireUtcSecond <= now))
                 state = state with { EffectItems = state.EffectItems.Where(item => item.ExpireUtcSecond > now).ToArray() };
             var grants = NativeCharacterSkillGrants.For(archive);

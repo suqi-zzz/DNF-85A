@@ -74,7 +74,7 @@ internal sealed class NativeInitialQuestCatalog
 
     private static bool IsCandidate(NativeQuestDefinition quest)
     {
-        if (quest.Grade != 5) return false;                                    // [common unique]
+        if (quest.Grade != 5 || quest.Event) return false;                      // permanent [common unique]
         if (quest.MinimumLevel != 1 || quest.MaximumLevel != 99) return false;
         if (quest.TriggerType != "[meet npc]") return false;
         if (quest.QuestType != 3 || !quest.Exposed) return false;

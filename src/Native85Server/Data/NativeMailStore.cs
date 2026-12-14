@@ -92,7 +92,7 @@ internal sealed partial class LocalStore
         return r.Read() ? new(new(r.GetInt32(0), r.GetInt32(1), r.GetInt32(2), (byte[])r[3], r.GetByte(4), r.GetByte(5), r.GetByte(6)), r.GetByte(7)) : null;
     }
     private static byte CheckMailRecipient(SqliteConnection db, SqliteTransaction tx, int sender, byte[] name,
-        out NativeMailRecipient? receiver)
+        out NativeMailRecipient? receiver, int? giftAccount = null)
     {
         receiver = FindMailRecipient(db, tx, name, includeDeleted: true);
         if (receiver == null) return 3;
@@ -101,11 +101,12 @@ internal sealed partial class LocalStore
         using var check = db.CreateCommand();
         check.Transaction = tx;
         check.CommandText = """
-            SELECT CASE WHEN EXISTS(SELECT 1 FROM gm_manifest WHERE m_id=$receiver) THEN 90
+            SELECT CASE WHEN $ownGift=0 AND EXISTS(SELECT 1 FROM gm_manifest WHERE m_id=$receiver) THEN 90
                 WHEN EXISTS(SELECT 1 FROM charac_black_list WHERE m_id=$receiver AND charac_no=$sender) THEN 77
                 ELSE 0 END
             """;
         check.Parameters.AddWithValue("$receiver", receiver.Character.AccountId);
+        check.Parameters.AddWithValue("$ownGift", giftAccount == receiver.Character.AccountId);
         check.Parameters.AddWithValue("$sender", sender);
         return Convert.ToByte(check.ExecuteScalar());
     }
@@ -566,6 +567,14 @@ internal sealed partial class LocalStore
                     if (slot < 0) return Reject(4);
                     updated = updated with { Items = [..updated.Items, attachment with { Slot = slot }] };
                     avatarSlot = slot;
+                }
+                else if(attachment.Location=="mail" && definition.IsCreatureArtifact)
+                {
+                    if(attachment.Stackable || !attachment.HasGroundEquipmentLayout(definition) || HasConflictingItemKind(updated.Items,definition))
+                        return Reject(21) with { AttachmentIssue=new(row.Id,characterId,"attachment-storage",$"宠物装备 {attachment.ItemId} 附件与当前原型不符。") };
+                    int slot=InsertCreatureArtifact(updated,attachment,out updated);
+                    if(slot<0) return Reject(4);
+                    creatureSlot=slot;
                 }
                 else if (attachment.Location == "creature")
                 {

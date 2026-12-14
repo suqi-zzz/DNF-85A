@@ -240,6 +240,15 @@ internal sealed partial class NativeWorldSessions
         }
         private TutorialRun? PartyRun(Guid visit) =>
             CurrentParty?.Dungeon is { } dungeon && dungeon.Visit==visit && dungeon.Members.Contains(SelectionId) ? dungeon.Run : null;
+        internal bool InLoadedPartyRoom(Guid visit)
+        {
+            lock(owner._worldGate) return PartyRun(visit) is {Current.Loaded:true,ClearNotificationSent:false};
+        }
+        internal bool OperateRidable(Guid visit,int id,byte state)
+        {
+            lock(owner._worldGate)
+                return PartyRun(visit) is { Current.Loaded:true,ClearNotificationSent:false } run && run.Current.ChangeRidable(id,state);
+        }
         internal void GmPartyDrop(Guid visit,int item,ushort actor)
         {
             lock(owner._worldGate)
@@ -251,12 +260,12 @@ internal sealed partial class NativeWorldSessions
         internal void GmPartyMerchant(Guid visit,int npc)
         {
             lock(owner._worldGate)
-                if (CurrentParty is { Dungeon:{ } dungeon } party && PartyRun(visit) is { Merchant:{ } merchant } run
+                if (CurrentParty is { Dungeon:{ } dungeon } party && PartyRun(visit) is { Merchant:{ } merchant }
                     && merchant.GmChangeNpc(npc) is { } notice)
                     foreach (var peer in dungeon.Present(party))
                     {
                         Notify(peer.Member,(NotificationType)notice.Id,notice.Body);
-                        if (run.ClearNotificationSent && merchant.OpenStock(peer.Character.Character.Id,owner.DungeonStore.SecretShopEvent) is { } menu)
+                        if (merchant.OpenStock(peer.Character.Character.Id,owner.DungeonStore.SecretShopEvent) is { } menu)
                             Notify(peer.Member,(NotificationType)menu.Id,menu.Body);
                     }
         }
@@ -431,7 +440,9 @@ internal sealed partial class NativeWorldSessions
                     reporter.State.LuckPoint, partyLuck: lootLuck.Points,lootLuck:lootLuck,
                     standardDropRate:owner.Effects(serverGroup,channelId).MonsterDropRate(owner.DungeonStore.MonsterTableRatio),
                     tableRatio:owner.DungeonStore.MonsterTableRatio,
-                    growthMembers:peers.Count(p=>p.Character.Character.GrowthContractUntil>run.CurrentUtcSecond));
+                    growthMembers:peers.Count(p=>p.Character.Character.GrowthContractUntil>run.CurrentUtcSecond),
+                    pcDrops:owner.DungeonStore.PcDropEvents(peers.Any(p=>owner._pcRoomSessions.Contains(p.Member.SelectionId)
+                        || owner._pcRoomRealms.Contains(p.Member.ServerGroup) || p.Character.Character.PcRoomUntil>run.CurrentUtcSecond)));
                 var prepared = run.PrepareGroundItems(drops, checked((ushort)mob.Id), amplifierResolved: true);
                 var dropList = MonsterDropPackets.DropList(prepared, NativeItemCatalog.For(resources.Archive));
                 var awards = owner.DungeonStore.AwardMonsterKill(peers.Select(p => (p.Account.Id, p.Character.Character.Id,
@@ -485,7 +496,7 @@ internal sealed partial class NativeWorldSessions
                         peers.Select(p => p.Character.Character).ToArray(), dungeon.Lease.Resources,run.Scene.DungeonId);
                 });
                 if (error != 0) return error;
-                packet ??= WorldPackets.MoveTutorialDungeon(run.Scene, run.Current, run.Mission);
+                packet ??= WorldPackets.RevisitDungeonRoom(run.Scene, run.Current, run.Mission);
                 dungeon.Loaded.Clear();
                 run.AwaitRoomLoad(owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds(), 0);
                 for (int i = 0; i < peers.Length; i++)
@@ -525,6 +536,11 @@ internal sealed partial class NativeWorldSessions
                 var members = new NativeDungeonMemberPreparation?[party.Seats.Length];
                 var plan = new NativeSoloClearPlan(report,0);
                 float globalExperience=owner.Effects(channel).Value(2);
+                long now=owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
+                // Local GM PC-room membership has a single room per realm.
+                var pcRoom=peers.Select((p,i)=>owner._pcRoomSessions.Contains(p.Member.SelectionId) ||
+                    owner._pcRoomRealms.Contains(p.Member.ServerGroup) || characters[i].Character.PcRoomUntil>now).ToArray();
+                bool sharedRoom=pcRoom.Count(active=>active)>1;
                 for (int i = 0; i < peers.Length; i++)
                 {
                     var p = peers[i];
@@ -532,8 +548,7 @@ internal sealed partial class NativeWorldSessions
                     int cardGold = party.QuickMatched ? resources.QuickParties.ResultCardGold(gold[i], party.Members.Count()) : gold[i];
                     members[seat] = plan.GenerateMember(run,result,characters[i],channel,resources,owner.DungeonStore.MonsterRewards,
                         owner.DungeonStore.ClearRewardEvents,owner.DungeonStore.CharacterManage(p.Account.Id,resources.CharacterManage),
-                        p.Member.WorldUid,luck,cardGold,globalExperience,owner._pcRoomSessions.Contains(p.Member.SelectionId) ||
-                            characters[i].Character.PcRoomUntil>owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds());
+                        p.Member.WorldUid,luck,cardGold,globalExperience,pcRoom[i],sharedRoom && pcRoom[i]);
                 }
                 var prepared = owner.DungeonStore.PrepareDungeonClear(run,result,resources.Archive,resources.Templates,members,
                     owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());

@@ -61,12 +61,15 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     }
     internal IReadOnlyDictionary<int, HashSet<int>> MapPassiveObjectIds { get; init; } = new Dictionary<int, HashSet<int>>();
     internal bool OrdinaryDungeon { get; init; }
+    internal NativeRidable[] Ridables { get; init; }=[];
+    internal bool RegenerateRidables { get; init; }
     internal NativeTimeSpiral? TimeSpiral { get; init; }
     internal byte HellDifficulty {get;init;}
     internal byte HellEvent {get;init;}
     internal (int X,int Y)? SealCell {get;init;}
     internal bool MarbleDungeon { get; init; }
     internal int TowerFloor { get; init; }
+    internal bool Aincrad {get;init;}
     internal NativeEscortCart? EscortCart { get; init; }
     internal TowerApcProfile? TowerApc { get; init; }
     internal IReadOnlyDictionary<(int X, int Y), NativeDungeonEventMonster> EventMonsters { get; init; } =

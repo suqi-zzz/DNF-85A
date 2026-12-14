@@ -21,14 +21,46 @@ internal sealed partial class LocalStore
     {
         if(!catalog.Contains(id)) return state;
         var definition=catalog.Get(id);
-        if(!definition.Stackable || count>definition.StackLimit || HasConflictingItemKind(state.Items,definition))
-            throw new InvalidDataException($"每日补给 {id} 应支持每格 {count} 份，实际类别 {definition.StackableType}、上限 {definition.StackLimit}。");
+        if(!definition.Stackable || HasConflictingItemKind(state.Items,definition))
+            throw new InvalidDataException($"每日补给 {id} 需要可堆叠的同类物品，实际类别 {definition.StackableType}。");
         var existing=FindDailyStack(state,definition);
+        if(count>definition.StackLimit || existing?.Count>definition.StackLimit ||
+            existing!=null && existing.StackLimit!=definition.StackLimit && state.Items.Any(i=>i!=existing && i.Location=="main" && existing.CanStackWith(i)))
+        {
+            var seed=existing ?? NativeItemFactory.Standalone.CreateDefault(definition,1,0);
+            var items=state.Items.ToList();
+            var slots=definition.StorageSlots(state.InventoryCapacity).ToArray();
+            var owned=items.Where(i=>i.Location=="main" && (slots.Contains(i.Slot) || i.Slot is >=3 and <=8) &&
+                (i==existing || seed.CanStackWith(i))).OrderBy(i=>i!=existing).ThenBy(i=>i.Slot).ToArray();
+            // Keep other owned stacks. A split refill must not add its overflow again on every day change.
+            long ownedCount=owned.Sum(i=>(long)i.Count);
+            int firstStackExcess=existing==null || onlyIncrease ? 0 : Math.Max(0,existing.Count-count);
+            long remaining=Math.Max(count,ownedCount-firstStackExcess);
+            foreach(var stack in owned)
+            {
+                int quantity=(int)Math.Min(definition.StackLimit,remaining);
+                if(quantity==0) items.Remove(stack);
+                else items[items.IndexOf(stack)]=stack with {Count=quantity,StackLimit=definition.StackLimit};
+                remaining-=quantity;
+            }
+            foreach(int slot in slots)
+            {
+                if(remaining==0) break;
+                if(items.Any(i=>i.Location=="main" && i.Slot==slot)) continue;
+                int quantity=(int)Math.Min(definition.StackLimit,remaining);
+                items.Add(seed with {Slot=slot,Count=quantity,StackLimit=definition.StackLimit});
+                remaining-=quantity;
+            }
+            return remaining==0 ? state with {Items=items.ToArray()} : state;
+        }
         if(existing!=null)
-            return existing.Count==count || onlyIncrease && existing.Count>count ? state : state with {Items=state.Items.Select(i=>i==existing
-                ? i with {Count=count,StackLimit=definition.StackLimit} : i).ToArray()};
-        var item=NativeItemFactory.Standalone.CreateDefault(definition,count,0);
-        return TryInsertPreparedItems(state,[item],catalog,out var grant) ? grant.State : state;
+        {
+            int quantity=onlyIncrease ? Math.Max(existing.Count,count) : count;
+            return existing.Count==quantity && existing.StackLimit==definition.StackLimit ? state : state with {Items=state.Items.Select(i=>i==existing
+                ? i with {Count=quantity,StackLimit=definition.StackLimit} : i).ToArray()};
+        }
+        var grantItem=NativeItemFactory.Standalone.CreateDefault(definition,count,0);
+        return TryInsertPreparedItems(state,[grantItem],catalog,out var grant) ? grant.State : state;
     }
     private static bool IsExpiredDailyItem(WorldItem item,NativeItemCatalog catalog,long now)
     {
@@ -79,8 +111,8 @@ internal sealed partial class LocalStore
             RedeemItems=buyback.Length==state.RedeemItems.Length ? state.RedeemItems : buyback };
         var notify=refills.Where(r=>r.Count>0).Select(r=>r.Id);
         if(role.Level>=20) notify=notify.Prepend(TowerInvitationId);
-        updatedSlots=notify.Distinct().Where(catalog.Contains).Select(id=>FindDailyStack(result,catalog.Get(id)))
-            .OfType<WorldItem>().Select(i=>i.Slot).ToArray();
+        var ids=notify.ToHashSet();
+        updatedSlots=result.Items.Where(i=>i.Location=="main" && ids.Contains(i.ItemId)).Select(i=>i.Slot).ToArray();
         return result;
     }
 }

@@ -17,6 +17,7 @@ internal sealed class NativeDungeonEconomyRules
     internal float ClearExperience { get; }
     private readonly float[] _monsterKind;
     private readonly int _weekendExperiencePercent;
+    internal float PcRoomPartyRate {get;private init;}
     private NativeDungeonEconomyRules(float[] party, float[] difficulty, float[] rank, float monster, float clear,
         float[] monsterKind, int weekendExperiencePercent)
     {
@@ -55,16 +56,17 @@ internal sealed class NativeDungeonEconomyRules
             }
         return new(Row("[party user number exp bonusrate]", 4), Row("[dungeon difficulty exp bonusrate]", 5),
             Row("[clear rank exp bonusrate]", 5), Row("[monster exp bonusrate]", 1)[0], Row("[clear exp bonusrate]", 1)[0],
-            Row("[drop bonusrate of monster kind]", 4, required: false), weekend);
+            Row("[drop bonusrate of monster kind]", 4, required: false), weekend)
+            { PcRoomPartyRate=Row("[pc room party exp bonus rate]",1)[0] };
     }
     internal float RankBonus(int index) => index is >= 0 and <= 4 ? RankExperience[index] : 0;
-    internal int DeathTowerBaseExperience(uint basis) => Truncate(basis / 2.0 * DifficultyExperience[0] * _monsterKind[0]);
+    internal int TowerBaseExperience(uint basis,byte kind) => Truncate(basis / 2.0 * DifficultyExperience[0] * (kind>3 ? 1 : _monsterKind[kind]));
     internal float PartyWeight(int members) => members == 0 ? MonsterExperience
         : members is >= 1 and <= 4 ? PartyExperience[members - 1] : 0;
 
     internal NativeHuntingExperience SoloMonsterExperience(NativeDungeonDefinition dungeon, byte difficulty,
         TutorialMonster monster, int characterLevel, NativeMonsterRewardTable table, bool weekendEvent, int members = 1,
-        bool accelerated = false, int guildRate = 0, int premiumRate = 0)
+        bool accelerated = false, int guildRate = 0, int premiumRate = 0, int advantageRate=0)
     {
         // CParty::kill_monster uses the character-level reference in dungeon 100.
         bool characterBased = dungeon.Id == 100;
@@ -75,6 +77,7 @@ internal sealed class NativeDungeonEconomyRules
         int monsterTotal = Truncate(basis / 2.0 * partyWeight * DifficultyExperience[difficulty] * dungeon.ExperienceWeight * kindRate);
         int earned = characterBased ? monsterTotal / members : Truncate(monsterTotal * (double)BaseLevelPenalty(characterLevel, dungeon.BasisLevel) / members);
         int weekend = weekendEvent ? checked((int)((long)earned * _weekendExperiencePercent / 100)) : 0;
+        earned=checked(earned+(int)((long)earned*advantageRate/100));
         int partyBonus = partyWeight == 0 ? 0 : checked(earned - Truncate(earned / (double)partyWeight));
         int acceleration = accelerated ? checked((int)((long)earned*30/100)) : 0;
         int guild = checked((int)((long)earned * guildRate / 100));

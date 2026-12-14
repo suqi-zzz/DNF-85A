@@ -5,6 +5,9 @@ namespace Native85Server.Data;
 internal sealed class NativeRandomOptionGive
 {
     private readonly Dictionary<(int Rarity,int Grade,int Level),int[]> _types=[];
+    private readonly Dictionary<(int Rarity,int Grade,int Level),int[]> _modifiedTypes=[];
+    private readonly Dictionary<(int Rarity,int Grade,string Part,int Type,int Level),(int[] Ids,int[] Weights)> _modifiedChoices=[];
+    private readonly List<(int Level,int Rare,int Unique)> _changeCosts=[];
     private readonly List<int> _quantityWeights=[];
     private readonly Dictionary<(int Rarity,int Grade,int Type,int Level),(int Begin,int End)> _quantity=[];
     private readonly Dictionary<(int Rarity,int Grade,string Part,int Type,int Level),(int[] Ids,int[] Weights)> _choices=[];
@@ -32,7 +35,12 @@ internal sealed class NativeRandomOptionGive
                 switch(tag)
                 {
                     case "[option type]":
-                        while(Numbers()) _types.Add((Number(),Number(),Number()),[Weight(),Weight(),Weight()]);
+                    case "[modified option type]":
+                        var types=tag=="[option type]" ? _types : _modifiedTypes;
+                        while(Numbers()) types.Add((Number(),Number(),Number()),[Weight(),Weight(),Weight()]);
+                        break;
+                    case "[option modification]":
+                        while(Numbers()) _changeCosts.Add((Number(),Weight(),Weight()));
                         break;
                     case "[quantity ratio]":
                         while(Numbers()) { _=Number(); _quantityWeights.Add(Weight()); }
@@ -41,6 +49,8 @@ internal sealed class NativeRandomOptionGive
                         while(Numbers()) _quantity.Add((Number(),Number(),Number(),Number()),(Number(),Number()));
                         break;
                     case "[choose option group]":
+                    case "[modified option selection]":
+                        var choices=tag=="[choose option group]" ? _choices : _modifiedChoices;
                         while(Numbers())
                         {
                             int rarity=Number(),grade=Number();
@@ -50,7 +60,7 @@ internal sealed class NativeRandomOptionGive
                             var ids=new int[count]; var weights=new int[count];
                             for(int i=0;i<count;i++) ids[i]=Number();
                             for(int i=0;i<count;i++) weights[i]=Weight();
-                            _choices.Add((rarity,grade,part,type,level),(ids,weights));
+                            choices.Add((rarity,grade,part,type,level),(ids,weights));
                         }
                         break;
                     case "[option group]":
@@ -117,21 +127,44 @@ internal sealed class NativeRandomOptionGive
         return null;
     }
 
-    internal NativeEquipmentOptions? Generate(NativeItemDefinition item)
+    internal int? ChangeCost(NativeItemDefinition item)
+    {
+        foreach (var row in _changeCosts)
+            if (row.Level>=item.MinimumLevel) return item.Rarity switch { 2=>row.Rare,3=>row.Unique,_=>null };
+        return null;
+    }
+
+    internal NativeEquipmentOptions? Generate(NativeItemDefinition item,NativeEquipmentOptions? existing=null,int number=0,int[]? quantityWeights=null)
     {
         lock(_streams)
         {
             int rarity=item.Rarity, grade=item.OptionGrade, level=item.MinimumLevel;
+            var typeTable=existing==null ? _types : _modifiedTypes;
+            var groupTable=existing==null ? _choices : _modifiedChoices;
             if(!item.RandomOption || item.OptionPart==null ||
-                !_types.TryGetValue((rarity,grade,level),out var types) && !_types.TryGetValue((rarity,-1,level),out types))
+                !typeTable.TryGetValue((rarity,grade,level),out var types) && !typeTable.TryGetValue((rarity,-1,level),out types))
                 return null;
             int type=Choose(types,4)+1;
-            if(!_quantity.TryGetValue((rarity,-1,type,level),out var qty) && !_quantity.TryGetValue((rarity,grade,type,level),out qty))
-                return null;
-            int count=qty.Begin;
-            if(qty.End!=qty.Begin) count+=Choose(_quantityWeights.GetRange(qty.Begin-1,qty.End-qty.Begin+1).ToArray(),5);
-            if(!_choices.TryGetValue((rarity,-1,item.OptionPart,type,level),out var choice) &&
-                !_choices.TryGetValue((rarity,grade,item.OptionPart,type,level),out choice)) return null;
+            int count=1;
+            if(existing==null)
+            {
+                if(!_quantity.TryGetValue((rarity,-1,type,level),out var qty) && !_quantity.TryGetValue((rarity,grade,type,level),out qty))
+                    return null;
+                count=qty.Begin;
+                if(quantityWeights!=null)
+                {
+                    if(qty.End>quantityWeights.Length) return null;
+                    int roll=(int)_streams[5].NextInclusive((uint)quantityWeights[(qty.Begin-1)..qty.End].Sum());
+                    while(count<qty.End && roll>quantityWeights[count-1])
+                    {
+                        roll-=quantityWeights[count-1];
+                        count++;
+                    }
+                }
+                else if(qty.End!=qty.Begin) count+=Choose(_quantityWeights.GetRange(qty.Begin-1,qty.End-qty.Begin+1).ToArray(),5);
+            }
+            if(!groupTable.TryGetValue((rarity,-1,item.OptionPart,type,level),out var choice) &&
+                !groupTable.TryGetValue((rarity,grade,item.OptionPart,type,level),out choice)) return null;
             int group=choice.Ids[Choose(choice.Weights,6,true)];
             if(!_groups.TryGetValue(group,out var fields) || !_ranges.TryGetValue((rarity,type),out var range)) return null;
             byte Value()
@@ -142,6 +175,13 @@ internal sealed class NativeRandomOptionGive
                 return unchecked((byte)(start+_streams[8].NextInclusive(width)));
             }
             var available=fields.ToList();
+            if(existing!=null)
+            {
+                NativeOptionField[] prior=[existing.First,existing.Second,existing.Third];
+                for(int i=0;i<prior.Length;i++)
+                    if(i!=number && prior[i].Index!=0) available.RemoveAll(f=>f.Id==prior[i].Index);
+                if(available.Count==0) return null;
+            }
             var result=new NativeOptionField[3];
             for(int i=0;i<Math.Min(count,3) && available.Count>0;i++)
             {
@@ -149,7 +189,8 @@ internal sealed class NativeRandomOptionGive
                 result[i]=new(checked((byte)available[pick].Id),Value(),Value());
                 available.RemoveAt(pick);
             }
-            byte seed=(byte)(((_streams[10].NextInclusive(64)&63)<<2) | (uint)(type&3));
+            byte seed=(byte)(((_streams[10].NextInclusive(64)&63)<<2) | (uint)((existing==null ? type : number)&3));
+            if(existing!=null) return existing with { Changed=result[0],ChangedSeed=seed };
             return new(result[0],result[1],result[2],seed,default,0);
         }
     }

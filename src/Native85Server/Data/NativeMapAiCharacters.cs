@@ -53,6 +53,12 @@ internal sealed class NativeMapAiCharacters
                 for (int i=0; i<features; i++) _ = Word();
             }
             byte random = checked((byte)Number()), specific = checked((byte)Number());
+            if(!Contains(id))
+            {
+                // CBattle_Field::add_monster_APC_AI skips unknown rows before assigning a sequence.
+                Console.Error.WriteLine($"APC_MAP unknown id={id} map={map} rowEnd={at}");
+                continue;
+            }
             actors.Add(new(id,Level(id),kind,team,actors.Count,specific,random));
         }
         if (at >= tokens.Count || tokens[at].Text != "[/ai character]") throw new InvalidDataException($"地图 APC 段未闭合：{map}");

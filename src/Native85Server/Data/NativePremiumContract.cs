@@ -10,20 +10,30 @@ internal sealed partial class LocalStore
     {
         long now = _clock.GetUtcNow().ToUnixTimeSeconds();
         var active = ActiveContracts(db, tx, role.AccountId, now);
-        if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0,PcRoomUntil=0 };
+        int weekday=(int)DateTimeOffset.FromUnixTimeSeconds(now).ToOffset(TimeSpan.FromHours(8)).DayOfWeek;
+        if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0,PcRoomUntil=0,
+            AdvantageExperience=0,FatiguePercent=0,InventoryPercent=0 };
         var types = NativeCeraCatalog.For(archive).ContractsByType;
         int skillLevels = 0;
+        int fatigue=0,experience=0,inventory=0;
         long growthEnd = 0;
         var equipment = new Dictionary<string,int>();
         foreach (var entitlement in active)
         {
             if (entitlement.Type==79) growthEnd=now+entitlement.Seconds;
             if (!types.TryGetValue(entitlement.Type,out var product)) continue;
+            if(product.ApplyWeekdays.Length==0 || product.ApplyWeekdays.Contains(weekday))
+            {
+                fatigue=checked(fatigue+product.FatiguePercent);
+                experience=checked(experience+product.AdvantageExperience);
+                inventory=checked(inventory+product.InventoryPercent);
+            }
             skillLevels = Math.Max(skillLevels,product.OverSkill);
             foreach (var (kind,levels) in product.OverEquip)
                 equipment[kind] = Math.Max(equipment.GetValueOrDefault(kind),levels);
         }
         return role with { ContractSkillLevels=skillLevels, ContractEquipmentLevels=equipment, GrowthContractUntil=growthEnd,
+            FatiguePercent=fatigue,AdvantageExperience=experience,InventoryPercent=inventory,
             PcRoomUntil=active.FirstOrDefault(row=>row.Type==12) is {} pc ? now+pc.Seconds : 0 };
     }
 
@@ -32,6 +42,8 @@ internal sealed partial class LocalStore
     {
         var role = ApplyContractLevels(db,tx,owner.Character,archive);
         var state = ResolveLethe(db,tx,role,owner.State,archive);
+        if(role.FatiguePercent!=owner.Character.FatiguePercent)
+            state=state with {MaximumFatigue=role.TotalFatigueLimit(NativeFatigueRules.Load(archive).Maximum(MaximumFatigueFactor,WeekendFatigueEvent))};
         state = NativeCharacterSkillGrants.For(archive).ReconcileAwakening(role,state);
         return new(role,state);
     }
@@ -151,17 +163,20 @@ internal sealed partial class LocalStore
         return new LoadedCharacter(character,updated);
     }
 
-    internal LoadedCharacter RefreshContractSkills(LocalCharacter role, NativePvfResources resources)
+    internal LoadedCharacter RefreshContractSkills(LocalCharacter role, NativePvfResources resources,bool realmPcRoom=false)
     {
         using var db = Open();
         using var tx = db.BeginTransaction(deferred:false);
         var owner = LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
         var state = ResolveLethe(db,tx,owner.Character,owner.State,resources.Archive);
         state = NativeCharacterSkillGrants.For(resources.Archive).ReconcileAwakening(owner.Character,state);
+        var limit=owner.Character.TotalFatigueLimit(resources.Fatigue.Maximum(MaximumFatigueFactor,WeekendFatigueEvent));
+        state=ReturnExpiredPcGear(owner.Character,state,realmPcRoom) with {MaximumFatigue=limit};
         if (state != owner.State)
         {
             ValidateWorldState(owner.Character,state);
-            SaveWorldDocument(db,tx,role.Id,state);
+            if(state.Items!=owner.State.Items) SaveWorldAndItems(db,tx,role.Id,state);
+            else SaveWorldDocument(db,tx,role.Id,state);
         }
         tx.Commit();
         return owner with { State = state };

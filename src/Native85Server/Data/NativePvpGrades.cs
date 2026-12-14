@@ -5,6 +5,9 @@ internal sealed class NativePvpGrades
     internal const string Resource = "etc/pvp_ref.etc";
     internal int RematchLimit { get; }
     private readonly int[] _next;
+    // The 85A client names ranks 0..34. The last XP band is shared by the five ranked titles.
+    internal const int MaximumDisplayGrade=34;
+    internal static int RankBadge(int grade)=>grade is >=30 and <=MaximumDisplayGrade ? grade-29 : 0;
     private readonly Dictionary<int, int> _lossPercent = [];
     private sealed record Promotion(int Id, int Grade, int EndGrade, int MinRate, int EndRate);
     private readonly List<Promotion> _promotions = [];
@@ -61,7 +64,7 @@ internal sealed class NativePvpGrades
     internal (int Current, int Next) Range(int grade)
     {
         // Native grade_ranges reserves slots 0..37 and clamps larger grades to 37.
-        int index = Math.Min(grade, 37);
+        int index = RankBadge(grade)>0 && _next.Length==31 ? 30 : Math.Min(grade,37);
         return index <= 0 || index >= _next.Length ? default : (_next[index - 1], _next[index]);
     }
 

@@ -17,7 +17,8 @@ internal sealed partial class LocalStore
             NativeSkillTokenRefundResult Reject(byte error) => new(loaded, error);
             // These are the native dispatcher's item identities, not configurable
             // quantities. The item definition, page and stack rules come from PVF.
-            if (request.ItemId != 2660294) return Reject(22);
+            int refundItem = loaded.State.DungeonSkillData == null ? 2660294 : 2660295;
+            if (request.ItemId != refundItem) return Reject(22);
             if (request.Amount == 0 || !loaded.State.MatchesSkillTree(request.Tree)) return Reject(19);
             var definition = NativeItemCatalog.For(archive).Get(request.ItemId);
             if (!definition.Stackable) throw new InvalidDataException("原生技能退款道具不再是堆叠物品。");

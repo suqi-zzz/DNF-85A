@@ -459,6 +459,7 @@ internal static class NativeGuildCommunitySelfTest
             cmd.CommandText = "SELECT fund FROM native_guild_finance WHERE guild_id=$guild";
             if (Convert.ToInt32(cmd.ExecuteScalar()) != 350000) throw new InvalidDataException("Guild upgrade rollback");
             cmd.CommandText = "DROP TRIGGER deny_levelup"; cmd.ExecuteNonQuery();
+            int beforeUpgrade=author.Seen.Count;
             await author.Write(upgrade);
             if ((await author.ReadUntil(1,73)).Body[0] != 1) throw new InvalidDataException("Live PVF upgrade");
             await author.Write(upgrade);
@@ -468,6 +469,21 @@ internal static class NativeGuildCommunitySelfTest
                 WHERE guild_id=$guild AND level=2 AND fund=40000 AND skill_points=1 AND experience=4893
                 """;
             if (Convert.ToInt32(cmd.ExecuteScalar()) != 1) throw new InvalidDataException("Guild upgrade balances");
+            if (store.LoadCharacter(account.Id,role.Id,template,archive).State.GuildLevel!=2 ||
+                store.LoadCharacter(guest.Id,member.Id,template,archive).State.GuildLevel!=2 ||
+                !author.Seen.Skip(beforeUpgrade).Any(p=>p.Class==0 && p.Id==(ushort)NotificationType.ENUM_NOTIPACKET_GUILD_INFO))
+                throw new InvalidDataException("guild promotion must refresh the panel and both members' basic information");
+            int lookupStart=author.Seen.Count;
+            await author.Send(74,[1,..BitConverter.GetBytes(created.Owner.State.GuildId)]);
+            await author.Send(67,[]);await author.ReadUntil(1,67);
+            var lookup=author.Seen.Skip(lookupStart).SingleOrDefault(p=>p.Class==1 && p.Id==74);
+            if(lookup==null) throw new InvalidDataException("guild lookup after promotion unanswered");
+            var summary=new PacketReader(lookup.Body);
+            if(summary.Byte()!=1 || summary.Byte()!=1 || summary.I32()!=created.Owner.State.GuildId ||
+                summary.Byte()!=2 || (summary.Byte()&2)==0 || !summary.Dstr(30).SequenceEqual(created.Owner.State.GuildName))
+                throw new InvalidDataException("guild lookup after promotion differs from current role");
+            await author.Send(74,[1,0,0,0,0]);
+            if((await author.ReadUntil(1,74)).Body[1]!=34) throw new InvalidDataException("invalid guild key accepted");
             Console.WriteLine("PASS guild level up, authority, insufficient funds and experience, PVF replacement, transaction retry and replay");
             return;
         }

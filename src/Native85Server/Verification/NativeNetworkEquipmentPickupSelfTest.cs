@@ -19,7 +19,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
     internal static async Task IndependentSealed(NativePvfArchive source,string directory)
     {
         Directory.CreateDirectory(directory);
-        (int Monster,int Item)[] cases=[(50071,27111),(56116,34003),(56117,27564)];
+        (int Monster,int Item)[] cases=[(50071,27111),(56116,34003),(56117,27564),(50066,20129)];
         const string path="etc/independent_drop.etc";
         var tokens=source.Tokens(path);
         var bytes=source.Read(path);
@@ -30,20 +30,54 @@ internal static class NativeNetworkEquipmentPickupSelfTest
             NativePvfFixture.ChangeToken(source,path,tokens[row+3],1000001,bytes);
         }
         string pvf=Path.Combine(directory,"independent.pvf");
-        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[path]=bytes});
+        var changes=new Dictionary<string,byte[]>{[path]=bytes};
+        foreach(string file in new[]{"etc/worlddroppcroom.etc","etc/worlddroppcroom2.etc"})
+        {
+            var table=source.Tokens(file);
+            int at=Enumerable.Range(0,table.Count-4).Single(i=>table[i].Integer==60 &&
+                table[i+2].Integer is 7455 or 8461 && table[i+4].Integer==-1);
+            changes[file]=NativePvfFixture.ChangeToken(source,file,table[at+3],100001);
+        }
+        NativePvfFixture.Write(source,pvf,changes);
         using var archive=new NativePvfArchive(pvf);
         var dungeon=NativeDungeonCatalog.For(archive).Get(10000);
         var maze=dungeon.Mazes.First(m=>m.QuestType==-1);
         var scene=NativeDungeonSceneLoader.Load(archive,0,dungeon,maze,maze.Starts[0],maze.Bosses[0]);
         int map=scene.StartMaps[0];
         var monsters=scene.Monsters.ToDictionary();
+        var lowMonster=new TutorialMonster(1,3,0,100,0,0,1);
+        var goldRange=NativeClearRewardRules.Load(archive).GoldRanges[lowMonster.Level];
+        bool foundGold=false;
+        for(uint seed=1;seed<=128 && !foundGold;seed++)
+        {
+            WorldItem[] Roll(int playerLevel)=>NativeTutorialMonsterDropGenerator.CreateForTest(archive,seed,ItemFactory())
+                .Generate(scene,map,lowMonster,0,characterLevel:playerLevel).ToArray();
+            var low=Roll(3);
+            if(!low.Any(i=>i.ItemId==0)) continue;
+            var high=Roll(85);
+            Check(high.Select(i=>(i.ItemId,i.Count)).SequenceEqual(low.Select(i=>(i.ItemId,i.Count))) &&
+                high.Where(i=>i.ItemId==0).All(i=>Math.Abs(i.Count-goldRange.Base)<=goldRange.Base*goldRange.Deviation/100),
+                "same level 3 monster uses its own gold and item pool even for level 85");
+            foundGold=true;
+        }
+        Check(foundGold,"level 3 monster generated gold in the seeded sample");
         monsters[map]=cases.Select((entry,i)=>new TutorialMonster(entry.Monster,60,0,100,i,0,0)).ToArray();
         scene=scene with {StartMaps=[map],Monsters=monsters};
         var store=new LocalStore(Path.Combine(directory,"native85.db"));
         var template=CharacterTemplates.Load(archive)[0];
         var account=store.Login("assigned-weapons",20,1);
+        store.GmSetEvent(22,true,0,0);
+        store.GmSetEvent(48,true,0,0);
+        Check(store.PcDropEvents(true)==(true,true) && store.PcDropEvents(false)==(false,false),"PC event eligibility");
+        store.GmSetEvent(22,false,0,0);store.GmSetEvent(48,false,0,0);
+        Check(store.PcDropEvents(true)==(false,false),"ended PC events");
+        store.GmSetEvent(22,true,1,0);store.GmSetEvent(48,true,0,0);
+        Check(store.PcDropEvents(false)==(true,false),"all-account event applies only to first PC pool");
+        store.GmSetEvent(22,false,0,0);store.GmSetEvent(22,true,0,0);
         Check(store.Create(account,"AssignedGear"u8.ToArray(),template)==0,"create assigned-drop owner");
         var role=store.Characters(account.Id).Single();
+        using var pcRules=new NativePvfResources(pvf,1);
+        store.GmPcRoomDay(role,pcRules);
         var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
         var catalog=NativeItemCatalog.For(archive);
         using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
@@ -67,6 +101,8 @@ internal static class NativeNetworkEquipmentPickupSelfTest
             Check(enemy.TemplateId==mob,$"spawn for independent table {mob}");
             await client.Send(39,DieMonster(enemy.Uid,enemy.TemplateId));
             var death=await client.ReadUntil(0,38);
+            Check(death.Body.AsSpan().IndexOf(BitConverter.GetBytes(7455))>=0 &&
+                death.Body.AsSpan().IndexOf(BitConverter.GetBytes(8461))>=0,"both active PC room events add their own PVF drops");
             Check(death.Body[2]>0,$"monster {mob} emitted no independent item {item}");
             var row=ParseEquipmentDrop(death.Body,catalog,item);
             await client.Send(43,Pickup(row.Uid));
@@ -102,7 +138,7 @@ internal static class NativeNetworkEquipmentPickupSelfTest
             Check(state.Items.Contains(item) && inventory.Body.AsSpan().IndexOf(prefix.ToArray())>=0,
                 $"saved instance and seal byte in NOTI13 after reselection for {item.ItemId}");
         }
-        Check(savedItems.Select(i=>i.Identity).Distinct().Count()==cases.Length,"three distinct equipment identities");
+        Check(savedItems.Select(i=>i.Identity).Distinct().Count()==cases.Length,"distinct equipment identities for weapons and accessories");
         var prototype=catalog.Get(cases[0].Item);
         var created=ItemFactory().CreateObjectSpecificEquipment(prototype,100,archive);
         Check(created.AdditionalInfo==new NativeLibcRandom(1).GetRandInt(0) && created.Durability==prototype.Durability,

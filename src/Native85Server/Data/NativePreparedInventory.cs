@@ -2,6 +2,13 @@ namespace Native85Server.Data;
 
 internal sealed partial class LocalStore
 {
+    private static int InsertCreatureArtifact(WorldState state,WorldItem item,out WorldState updated)
+    {
+        int slot=Enumerable.Range(140,49).FirstOrDefault(s=>!state.Items.Any(i=>i.Location=="creature" && i.Slot==s),-1);
+        updated=slot<0 ? state : state with {Items=[..state.Items,item with {Location="creature",Slot=slot}]};
+        return slot;
+    }
+
     /// <summary>Insert already-created ordinary-inventory items using the
     /// native CInventory ordering. Does not rerun make_item or split rewards.
     /// Persistence and claim/replay ownership belong to the caller.</summary>
@@ -34,8 +41,7 @@ internal sealed partial class LocalStore
                         && item.Slot == candidate && item.CanStackWith(reward))).FirstOrDefault(index => index >= 0, -1);
                     if (existingIndex < 0) continue;
                     var existing = items[existingIndex];
-                    if (int.MaxValue - reward.Count <= existing.Count) { existingIndex = -1; continue; }
-                    if (existing.Count + reward.Count > definition.StackLimit) return false;
+                    if (reward.Count > definition.StackLimit - existing.Count) return false;
                     slot = existing.Slot; break;
                 }
             }

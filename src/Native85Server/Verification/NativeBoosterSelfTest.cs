@@ -17,7 +17,6 @@ internal static class NativeBoosterSelfTest
         var template = CharacterTemplates.Load(original)[11];
         var store = new LocalStore(Path.Combine(directory,"native85.db"));
         var account = store.Login("booster",20,0);
-        await VerifyLetheBox(original,directory);
         if (store.Create(account,"BoxOwner"u8.ToArray(),template) != 0) throw new InvalidDataException("Booster owner");
         var role = store.Characters(account.Id).Single();
         var added = store.PickupMonsterStackable(account.Id, role.Id, template, original,
@@ -32,6 +31,24 @@ internal static class NativeBoosterSelfTest
         var channel = ChannelCatalog.Enabled(original).Single(c => c.ChannelId == 11);
         await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login); await client.Select();
+        var petBox=catalog.Get(2660836);
+        var issued=store.PickupMonsterStackable(account.Id,role.Id,template,original,
+            NativeItemFactory.Standalone.CreateDefault(petBox,1,0));
+        Check(issued.Error==0,"random pet box inserted");
+        var petFrame=client.Encode(160,BitConverter.GetBytes(issued.DestinationSlot));
+        await client.Write(petFrame);
+        var eggReply=new PacketReader((await client.ReadUntil(1,160)).Body);
+        Check(eggReply.Byte()==1 && eggReply.U16()==issued.DestinationSlot && eggReply.I32()==0 && eggReply.U16()==1,
+            "pet box opens with empty pet slots");
+        int eggItem=eggReply.I32();
+        await client.Write(petFrame); await client.Send(439,[]); await client.ReadUntil(1,439);
+        var afterEgg=store.LoadCharacter(account.Id,role.Id,template,original).State;
+        Check(afterEgg.Items.Single(i=>i.Location=="creature") is {Creature.Egg:true,AdditionalInfo:>0} egg &&
+            egg.ItemId==eggItem && !afterEgg.Items.Any(i=>i.ItemId==petBox.Id) &&
+            client.Seen.Any(p=>p.Class==0 && p.Id==14 && p.Body[0]==7 && BitConverter.ToInt32(p.Body,5)==eggItem),
+            "pet egg persists once with its creature ID and inventory delta");
+        Console.WriteLine("PASS creature booster 2660836 persists a single egg with the correct slot update");
+        await VerifyLetheBox(original,directory);
         var dolls = new List<int>();
         foreach (int quest in new[]{8317,8318})
         {

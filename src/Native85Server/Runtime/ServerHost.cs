@@ -382,14 +382,41 @@ internal sealed class ServerHost : IAsyncDisposable
         long? lastSelfEnchant = null;
         long? lastGrowthStage = null;
         long? lastVending = null;
+        long? lastConsumption = null;
         long? lastRent = null;
         using var craneRound = new NativeCraneRound();
-        var vendorNotices=new Queue<(long Due,byte[] Body)>();
+        var vendorNotices=new Queue<(long Due,byte[] Body,bool Text)>();
         long? lastAvatarCompound = null;
         long? lastCardBind = null;
         long? lastExtraction = null;
         long? lastSecretShopPurchase = null;
         long? lastQuestShopChange = null;
+        bool awaitingTownActor=false;
+        bool pendingBagRefresh=false;
+        async Task RefreshMainSlots(WorldState state,IEnumerable<int> vacated)
+        {
+            // NOTI13 clears the entire page. NOTI14 addresses the existing actor's slots individually.
+            var slots=vacated.Concat(state.Items.Where(i=>i.Location=="main").Select(i=>i.Slot).Order());
+            foreach(var batch in slots.Chunk(8))
+            {
+                using var w=new PacketWriter();w.Byte(0);w.U16((ushort)batch.Length);
+                foreach(int slot in batch)
+                    w.Bytes(InventoryPackets.UpdatedSlot(state,new(0,slot,0))[3..]);
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,w.ToArray());
+            }
+        }
+        async Task PublishTownMissions(LoadedCharacter loaded)
+        {
+            if(pendingBagRefresh)
+            {
+                pendingBagRefresh=false;
+                await RefreshMainSlots(loaded.State,[]);
+            }
+            if(!awaitingTownActor) return;
+            awaitingTownActor=false;
+            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,
+                settings.PvpMissions.Packet(loaded.State.PvpMissions!));
+        }
         long? lastMercenaryChange = null;
         byte[]? guildName = null;
         byte[] guildAddress = [];
@@ -408,6 +435,17 @@ internal sealed class ServerHost : IAsyncDisposable
         bool gmBlockNextDungeon = false;
         byte? gmResultRank = null;
         bool gmMileageShop=true;
+        async Task NotifyCreatureEvolution(int species,WorldState state)
+        {
+            using var evolution = new PacketWriter();
+            evolution.Byte(unchecked((byte)species));
+            evolution.U16(worldUid);
+            var notice = evolution.ToArray();
+            selectedAuthority.PublishTownPosition(notice,NotificationType.ENUM_NOTIPACKET_EVOLUTE_CREATURE);
+            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EVOLUTE_CREATURE,notice);
+            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+                InventoryPackets.UpdatedSlot(state,new(3,23,0)));
+        }
         async Task GmMessage(string text)
         {
             using var message = new PacketWriter();
@@ -434,6 +472,7 @@ internal sealed class ServerHost : IAsyncDisposable
         TutorialRun? tutorialRun = null;
         NativeTournamentRun? tournamentRun = null;
         NativeDeathTowerRun? deathTowerRun = null;
+        NativeBossTowerRun? bossTowerRun = null;
         NativeBloodRun? bloodRun = null;
         bool altarOpen = false;
         long? lastAltarShopSequence=null;
@@ -449,6 +488,13 @@ internal sealed class ServerHost : IAsyncDisposable
             var reward = _store.ClearTowerFloor(activeCharacter.Character,resources,run,_time.GetUtcNow().ToUnixTimeSeconds());
             run.TowerRewardPacket = reward.Packet;
             activeCharacter = reward.Owner;
+            if(run.Scene.Aincrad)
+            {
+                run.TowerRewardDue=null;
+                run.TowerRewardSent=true;
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ENABLE_CLEAR_DUNGEON,[]);
+            }
+            if(reward.AdvancedFloor is int floor) selectedAuthority.BroadcastAincradFloor(floor);
             foreach (int slot in reward.Slots)
                 await SendInventorySource(activeCharacter.State,0,checked((short)slot));
             if (reward.Mail) _worldSessions.PublishMail(activeCharacter.Character.AccountId,activeCharacter.Character.Id);
@@ -643,7 +689,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     activeCharacter.State.LuckPoint,
                     detail => Log($"TUTORIAL_DROP_EQUIPMENT_OMITTED uid={account.Id} map={run.Current.MapId} monster={liveMonster.Id} {detail}"),lootLuck:lootLuck,
                     standardDropRate:_worldSessions.Effects(channel).MonsterDropRate(_store.MonsterTableRatio),tableRatio:_store.MonsterTableRatio,
-                    growthMembers:activeCharacter.Character.GrowthContractUntil>run.CurrentUtcSecond ? 1 : 0);
+                    growthMembers:activeCharacter.Character.GrowthContractUntil>run.CurrentUtcSecond ? 1 : 0,
+                    pcDrops:_store.PcDropEvents(selectedAuthority.PcRoomActive(activeCharacter.Character)));
                 pendingDrops = run.PrepareGroundItems(plannedItems,
                     checked((ushort)liveMonster.Id), amplifierResolved: true);
                 dropList = MonsterDropPackets.DropList(pendingDrops, NativeItemCatalog.For(settings.Archive));
@@ -744,6 +791,13 @@ internal sealed class ServerHost : IAsyncDisposable
                 foreach (var packet in WorldPackets.LetheTreeChanges(before.State,activeCharacter!.State))
                     await Send(packet.Class,packet.Id,packet.Body);
             await SendProgressionChanges(before,activeCharacter!);
+            if(before.State.MaximumFatigue!=activeCharacter!.State.MaximumFatigue)
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE,WorldPackets.Fatigue(activeCharacter.State));
+            if(before.Character.PcRoomUntil!=activeCharacter.Character.PcRoomUntil)
+            {
+                selectedAuthority.UpdateWorldView(activeCharacter,visibleValues,peerNetwork);
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(0,settings,channel));
+            }
         }
 
         async Task SendExpertProgress(NativeExpertProgressNotice? notice)
@@ -812,7 +866,10 @@ internal sealed class ServerHost : IAsyncDisposable
                     // CAlchemist::UseRevivalItem schedules timer 130 for 1200 seconds independently of the item's cooldown.
                     revivalBlessingUntil=stackableNow+1200;
                 }
-                if(used.StartsRevivalBlessing || used.ApcPotionUntil.HasValue) lastTimedItemUse=requestSequence;
+                if(used.StartsRevivalBlessing || used.ApcPotionUntil.HasValue || used.UpdatedWallet!=null || used.UsesDisguise)
+                    lastTimedItemUse=requestSequence;
+                if(used.UpdatedWallet is { } credited)
+                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_CERA,NativeCeraPackets.Balance(credited));
                 foreach (var effect in used.Loaded.State.EffectItems)
                     if (effect.NotifyOnExpiry && effect.ExpireUtcSecond > stackableNow)
                         pendingEffectExpiries[effect.ItemId] = effect.ExpireUtcSecond;
@@ -855,16 +912,16 @@ internal sealed class ServerHost : IAsyncDisposable
                     && (previous.Sp != current.Sp || previous.Sfp != current.Sfp);
             }
             resources??=settings;
-            if(before.Character.Level<20 && after.Character.Level>=20) await SendTowerInvitation(after.State,resources);
+            if(before.Character.InventoryPercent!=after.Character.InventoryPercent)
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(1,resources,channel));
+            if(before.Character.Level<20 && after.Character.Level>=20) await SendTowerInvitation(after.State);
             if (!globalTutorialSelected && (Changed(0) || Changed(1)))
                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO, WorldPackets.Skills(after, resources.Skills));
         }
 
-        async Task SendTowerInvitation(WorldState state,NativePvfResources resources)
+        async Task SendTowerInvitation(WorldState state)
         {
-            var catalog=NativeItemCatalog.For(resources.Archive);
-            if(catalog.Contains(LocalStore.TowerInvitationId) &&
-                LocalStore.FindDailyStack(state,catalog.Get(LocalStore.TowerInvitationId)) is { } invitation)
+            foreach(var invitation in state.Items.Where(i=>i.Location=="main" && i.ItemId==LocalStore.TowerInvitationId))
                 await SendInventorySource(state,0,checked((short)invitation.Slot));
         }
 
@@ -941,7 +998,7 @@ internal sealed class ServerHost : IAsyncDisposable
                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.CreatureFeedList(state));
             else
                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
-                    InventoryPackets.UpdatedSlot(state, new(0, slot, 0)));
+                    InventoryPackets.UpdatedSlot(state, new(space, slot, 0)));
         }
 
         async Task Roster()
@@ -950,11 +1007,25 @@ internal sealed class ServerHost : IAsyncDisposable
             var manage = settings.CharacterManage.Calculate(roster.Select(character => character.Level));
             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, LobbyPackets.Roster(account, roster, settings.CharacterNames, manage, CharacterDisplay().SuppressUpgrades));
         }
-        async Task FinishTournamentRound(NativeTournamentRun run,bool lost)
+        async Task FinishTournamentRound(NativeTournamentRun run,TutorialDieMonsterRequest? report)
         {
+            bool lost=report==null;
             var before=activeCharacter!;
             var opponent=run.Matches[run.Round];
-            activeCharacter=_store.TournamentRound(before.Character,settings,run,lost);
+            var luck=new NativeLootLuck([(before.Character.Level,before.State.LuckPoint)]);
+            NativeGroundDrop[] drops=[];
+            if(report is {SuppressRewards:0} kill)
+            {
+                var generated=_tutorialDropGenerator(settings.Archive).TournamentDrops(run,before,luck,
+                    _worldSessions.Effects(channel).MonsterDropRate(_store.MonsterTableRatio),_store.MonsterTableRatio,
+                    _store.PcDropEvents(selectedAuthority.PcRoomActive(before.Character)),
+                    reason=>Log($"TOURNAMENT_DROP dungeon={run.Dungeon.Id} round={run.Round} reason={reason}"));
+                drops=run.Ground.Prepare(generated,kill.ReportedMonsterType,true);
+            }
+            var list=MonsterDropPackets.DropList(drops,NativeItemCatalog.For(settings.Archive));
+            var round=_store.TournamentRound(before.Character,settings,run,lost,luck);
+            activeCharacter=round.Owner;
+            if(!run.Ground.CommitPrepared(drops)) throw new InvalidOperationException("武斗大会地面物品编号已改变。");
             if(!lost) run.Advance();
             if(activeCharacter.State.PendingTournament != null)
             {
@@ -965,18 +1036,16 @@ internal sealed class ServerHost : IAsyncDisposable
             else
             {
                 await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_DIE_MONSTER,
-                    MonsterDropPackets.DieMonster(opponent.Uid,opponent.Role,new byte[]{0},0));
+                    MonsterDropPackets.DieMonster(opponent.Uid,opponent.Role,list,0));
                 if(activeCharacter.State.UsedFatigue!=before.State.UsedFatigue)
                     await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE,WorldPackets.Fatigue(activeCharacter.State));
             }
+            if(before.Character.Level<20 && activeCharacter.Character.Level>=20) await SendTowerInvitation(activeCharacter.State);
+            if(before.Character.Level!=activeCharacter.Character.Level)
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,WorldPackets.Detail(activeCharacter,worldUid,visibleValues,CurrentManage().Level,CharacterDisplay(),settings.Archive));
+            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EXP,WorldPackets.Experience(activeCharacter,round.Award));
             if(run.SettlementPhase==1)
-            {
-                if(before.Character.Level<20 && activeCharacter.Character.Level>=20) await SendTowerInvitation(activeCharacter.State,settings);
-                if(before.Character.Level!=activeCharacter.Character.Level)
-                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,WorldPackets.Detail(activeCharacter,worldUid,visibleValues,CurrentManage().Level,CharacterDisplay(),settings.Archive));
-                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EXP,WorldPackets.Experience(activeCharacter));
                 await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_TOURNAMENT_CLEAR_REWARD,activeCharacter.State.PendingTournament!.Notice());
-            }
         }
 
         async Task OpenTournamentCards(NativeTournamentRun run)
@@ -1001,6 +1070,12 @@ internal sealed class ServerHost : IAsyncDisposable
             }
             await Reply(CommandType.ENUM_CMDPACKET_TOURNAMENT_REWARD_SELECT,award.Selection!.Selection());
             if(award.Paid) await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
+        }
+
+        async Task SendTowerGoldLimits(TowerPayout payout)
+        {
+            foreach(var (requested,credited) in payout.CappedGold)
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_MONEY_FULL,MonsterItemPickupPackets.MoneyFullNotification(requested,credited));
         }
 
         async Task ReturnToTown(string reason, bool giveup = false)
@@ -1050,9 +1125,17 @@ internal sealed class ServerHost : IAsyncDisposable
             if (deathTowerRun != null)
             {
                 if (deathTowerRun.Settlement != null && deathTowerRun.ResultStep < 3)
-                    activeCharacter = _store.PayDeathTower(activeCharacter.Character,settings) ?? activeCharacter;
+                    activeCharacter = _store.PayTower(activeCharacter.Character,settings)?.Owner ?? activeCharacter;
                 activeCharacter = _store.LeaveDeathTower(activeCharacter.Character,settings);
                 await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
+            }
+            if(bossTowerRun?.ResultDue!=null && _store.PayTower(activeCharacter.Character,settings) is { } earlyPayout)
+            {
+                activeCharacter=earlyPayout.Owner;
+                await SendTowerGoldLimits(earlyPayout);
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
+                if(earlyPayout.CreatureInventoryChanged)
+                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.CreatureFeedList(activeCharacter.State));
             }
             returnTownDeadline = null;
             var packets = WorldPackets.ReturnFromTutorial(activeCharacter, worldUid, channel,
@@ -1064,6 +1147,7 @@ internal sealed class ServerHost : IAsyncDisposable
             tournamentRun = null;
             bloodRun = null;
             deathTowerRun = null;
+            bossTowerRun=null;
             altarOpen = false;
             altarRun = null;
             globalTutorialSelected = false;
@@ -1154,6 +1238,8 @@ internal sealed class ServerHost : IAsyncDisposable
                 nextTimer = Math.Min(nextTimer ?? matchDue, matchDue);
             if (tutorialRun?.TowerRewardDue is long towerDue)
                 nextTimer = Math.Min(nextTimer ?? towerDue,towerDue);
+            if (tutorialRun?.ClearMenuDeadline is long menuDue)
+                nextTimer = Math.Min(nextTimer ?? menuDue, menuDue);
             if (tutorialRun?.SoloClear?.RetryAtMilliseconds is long resultDue)
                 nextTimer = nextTimer.HasValue ? Math.Min(nextTimer.Value, resultDue) : resultDue;
             if (tutorialRun?.DefeatDue is long defeatDue)
@@ -1176,6 +1262,7 @@ internal sealed class ServerHost : IAsyncDisposable
                 nextTimer=Math.Min(nextTimer ?? warDue,warDue);
             if (deathTowerRun?.LoadingDue is long deathTowerLoad)
                 nextTimer = Math.Min(nextTimer ?? deathTowerLoad, deathTowerLoad);
+            if(bossTowerRun?.LoadingDue is long bossLoad) nextTimer=Math.Min(nextTimer ?? bossLoad,bossLoad);
             if(vendorNotices.TryPeek(out var pendingNotice)) nextTimer=Math.Min(nextTimer ?? pendingNotice.Due,pendingNotice.Due);
             if (tournamentRun?.Due is long tournamentDeadline)
                 nextTimer=Math.Min(nextTimer ?? tournamentDeadline,tournamentDeadline);
@@ -1186,6 +1273,7 @@ internal sealed class ServerHost : IAsyncDisposable
             if (escortClaimDue is long payday) nextTimer=Math.Min(nextTimer ?? payday,payday);
             if (deathTowerRun?.ResultDue is long settlementDeadline)
                 nextTimer = Math.Min(nextTimer ?? settlementDeadline, settlementDeadline);
+            if(bossTowerRun?.ResultDue is long payoutDue) nextTimer=Math.Min(nextTimer ?? payoutDue,payoutDue);
             if (tutorialRun?.BossResolutionDue is long bossDue)
                 nextTimer = nextTimer.HasValue ? Math.Min(nextTimer.Value, bossDue) : bossDue;
             if (altarRun?.TickDue is long waveDue)
@@ -1252,7 +1340,28 @@ internal sealed class ServerHost : IAsyncDisposable
                     var active = _store.ActiveContracts(activeCharacter.Character.AccountId,now);
                     var before = activeCharacter;
                     using var lease = sessionResources.Acquire();
-                    activeCharacter = _store.RefreshContractSkills(before.Character,lease.Resources);
+                    activeCharacter = _store.RefreshContractSkills(before.Character,lease.Resources,selectedAuthority.RealmPcRoom);
+                    if(before.State.Items.Any(i=>i.RentalType==1) && !activeCharacter.State.Items.Any(i=>i.RentalType==1))
+                    {
+                        foreach(var item in before.State.Items.Where(i=>i.RentalType==1 && i.Location!="reserve_equipment"))
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,InventoryPackets.RemovedSlot(item.ItemSpace,item.Slot));
+                        if(before.State.Items.Any(i=>i.RentalType==1 && i.Location=="reserve_equipment"))
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,
+                                WorldPackets.ExpandedEquip(worldUid,activeCharacter.State,CharacterDisplay(),lease.Resources.Archive));
+                        if(before.State.Items.Any(i=>i.RentalType==1 && i.Location=="equipment"))
+                        {
+                            var appearance=SelectedUserInfo(1,lease.Resources,channel);
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,appearance);
+                            selectedAuthority.PublishCharacterAppearance(activeCharacter,appearance);
+                        }
+                    }
+                    if(before.State.MaximumFatigue!=activeCharacter.State.MaximumFatigue)
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE,WorldPackets.Fatigue(activeCharacter.State));
+                    if(before.Character.PcRoomUntil!=activeCharacter.Character.PcRoomUntil)
+                    {
+                        selectedAuthority.UpdateWorldView(activeCharacter,visibleValues,peerNetwork);
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(0,lease.Resources,channel));
+                    }
                     foreach (byte type in dueContracts)
                     {
                         var current = active.FirstOrDefault(c => c.Type == type);
@@ -1309,6 +1418,10 @@ internal sealed class ServerHost : IAsyncDisposable
                         completedBlood.ResultStep=3;completedBlood.ResultDue=null;
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(1,lease.Resources,channel));
+                        var gate=_store.BloodEntry(activeCharacter.Character,lease.Resources,completedBlood.Dungeon,
+                            completedBlood.Difficulty,false,gameMasterMode);
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EPLP_RECHALLENGE,
+                            [gate.Error==0 ? (byte)9 : (byte)7]);
                         returnTownDeadline=now+60000;
                     }
                 }
@@ -1318,7 +1431,11 @@ internal sealed class ServerHost : IAsyncDisposable
             if (partyVisit is Guid pendingVote && voteDeadline <= _time.GetUtcNow().ToUnixTimeMilliseconds())
                 selectedAuthority.SubmitRoute(pendingVote,null,0);
             while(vendorNotices.TryPeek(out var vendorNotice) && vendorNotice.Due<=_time.GetUtcNow().ToUnixTimeMilliseconds())
-                selectedAuthority.BroadcastLottery(vendorNotices.Dequeue().Body);
+            {
+                vendorNotices.Dequeue();
+                if(vendorNotice.Text) selectedAuthority.BroadcastVendingText(vendorNotice.Body);
+                else selectedAuthority.BroadcastLottery(vendorNotice.Body);
+            }
             if (altarRun?.TickDue is long altarTick && altarTick <= _time.GetUtcNow().ToUnixTimeMilliseconds())
                 foreach (var spawn in altarRun.Tick(_time.GetUtcNow().ToUnixTimeMilliseconds()))
                     await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ADVANCE_ALTAR_SPAWN_UNIT,spawn);
@@ -1364,6 +1481,32 @@ internal sealed class ServerHost : IAsyncDisposable
                 if(endingTournament.SettlementPhase==1) await OpenTournamentCards(endingTournament);
                 else if(endingTournament.SettlementPhase==2) await SelectTournamentCard(endingTournament,0,0,true);
             }
+            if(bossTowerRun is { ResultDue:long bossDueTime } bossEnding && activeCharacter!=null && bossDueTime<=_time.GetUtcNow().ToUnixTimeMilliseconds())
+            {
+                using var bound=sessionResources.Acquire();
+                var before=activeCharacter;
+                var receipt=before.State.PendingDeathTower ?? throw new InvalidDataException("首领塔结算定时器缺少奖励凭据。");
+                var payout=_store.PayTower(before.Character,bound.Resources)
+                    ?? throw new InvalidDataException("首领塔结算时奖励凭据已失效。");
+                activeCharacter=payout.Owner;
+                bossEnding.MarkPaid();
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_BOSS_TOWER_STATE_REWARD,receipt.Reward.DisplayPacket(bossTower:true));
+                await SendTowerGoldLimits(payout);
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
+                if(payout.CreatureInventoryChanged)
+                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.CreatureFeedList(activeCharacter.State));
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EXP,WorldPackets.Experience(activeCharacter));
+                if(activeCharacter.Character.Level!=before.Character.Level)
+                {
+                    await SendProgressionChanges(before,activeCharacter,bound.Resources);
+                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST,QuestPackets.AcceptableList(activeCharacter,bound.Resources.Quests));
+                }
+                var now=_time.GetUtcNow();
+                bool canReplay=bound.Resources.Schedules.Active(now,id=>_store.IsScheduleEventActive(id,now.ToUnixTimeSeconds())).ContainsKey(new(0,bossEnding.Dungeon.Id))
+                    && (bossEnding.Dungeon.RequiredItem is not { } req || NativeSoloDungeon.FindTicket(activeCharacter.State,bound.Resources.Archive,req.Id,req.Count)!=null);
+                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_BOSS_TOWER_STATE_EPLP,[canReplay ? (byte)1 : (byte)0]);
+                returnTownDeadline=now.ToUnixTimeMilliseconds()+20000;
+            }
             if (deathTowerRun is { Settlement: { } finishedTower, ResultDue: long settlementDue } ending &&
                 activeCharacter != null && _time.GetUtcNow().ToUnixTimeMilliseconds() >= settlementDue)
             {
@@ -1384,7 +1527,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     try
                     {
                         var before = activeCharacter;
-                        activeCharacter = _store.PayDeathTower(before.Character,lease.Resources) ?? before;
+                        activeCharacter = _store.PayTower(before.Character,lease.Resources)?.Owner ?? before;
                         byte replay = (byte)(activeCharacter.State.Items.Any(i => i.Location=="main" && i.ItemId==0x1057) ? 1 : 0);
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_DEATH_TOWER_STATE_EPLP,[replay]);
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.Inventory(activeCharacter.State));
@@ -1409,10 +1552,13 @@ internal sealed class ServerHost : IAsyncDisposable
                 try
                 {
                     await CommitTowerClear(towerRun,towerLease.Resources);
-                    towerRun.TowerRewardDue = null;
-                    towerRun.TowerRewardSent = true;
-                    await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_TOD_CLEAR_REWARD,towerRun.TowerRewardPacket!);
-                    returnTownDeadline = checked(_time.GetUtcNow().ToUnixTimeMilliseconds() + 60000);
+                    if(!towerRun.Scene.Aincrad)
+                    {
+                        towerRun.TowerRewardDue = null;
+                        towerRun.TowerRewardSent = true;
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_TOD_CLEAR_REWARD,towerRun.TowerRewardPacket!);
+                        returnTownDeadline = checked(_time.GetUtcNow().ToUnixTimeMilliseconds() + 60000);
+                    }
                 }
                 catch (Exception ex) when (ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
                 {
@@ -1432,7 +1578,7 @@ internal sealed class ServerHost : IAsyncDisposable
                 if (selectedAuthority.PartyLoadMissing(expiring))
                     await ReturnToTown("party-map-load-timeout");
             }
-            if (returnTownDeadline is long townDue && townDue <= _time.GetUtcNow().ToUnixTimeMilliseconds())
+            if ((returnTownDeadline ?? tutorialRun?.ClearMenuDeadline) is long townDue && townDue <= _time.GetUtcNow().ToUnixTimeMilliseconds())
             {
                 using var townLease = sessionResources.Acquire();
                 settings = townLease.Resources;
@@ -1445,7 +1591,7 @@ internal sealed class ServerHost : IAsyncDisposable
                 using var bossLease = sessionResources.Acquire();
                 settings = bossLease.Resources;
                 bossRun.CompleteBossResolution();
-                var remaining = bossRun.Current.Monsters.Where(pair => pair.Value.Team != 0).Select(pair => pair.Key).ToArray();
+                var remaining = bossRun.BossCleanupTargets.ToArray();
                 foreach (ushort uid in remaining)
                 {
                     if (bossRun.ClearNotificationSent) break;
@@ -1465,7 +1611,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     if (bossRun.TryComplete()) await PublishDungeonClear(bossRun);
                 }
             }
-            if ((bloodRun?.LoadingDue ?? deathTowerRun?.LoadingDue ?? tutorialRun?.LoadingDue) is long loadDeadline && loadDeadline <= _time.GetUtcNow().ToUnixTimeMilliseconds())
+            if ((bloodRun?.LoadingDue ?? deathTowerRun?.LoadingDue ?? bossTowerRun?.LoadingDue ?? tutorialRun?.LoadingDue) is long loadDeadline && loadDeadline <= _time.GetUtcNow().ToUnixTimeMilliseconds())
             {
                 using var loadLease = sessionResources.Acquire();
                 settings = loadLease.Resources;
@@ -1536,6 +1682,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     await SendEventPanel(account.Id,current);
                     AttendGuild(activeCharacter);
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE, WorldPackets.Fatigue(activeCharacter.State));
+                    if(!awaitingTownActor)
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,current.PvpMissions.Packet(afterReset.PvpMissions!));
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST,
                         QuestPackets.AcceptableList(activeCharacter, current.Quests));
                 }
@@ -1618,7 +1766,13 @@ internal sealed class ServerHost : IAsyncDisposable
             if (incoming.Publication is GuildInfoChanged guildUpdate)
             {
                 if (activeCharacter?.State.GuildId == guildUpdate.Guild && selectedAuthority.IsCurrent(guildUpdate.Selection))
+                {
+                    using var guildLease = sessionResources.Acquire();
+                    var current = guildLease.Resources;
+                    activeCharacter = _store.LoadCharacter(activeCharacter.Character.AccountId,activeCharacter.Character.Id,
+                        current.Templates[activeCharacter.Character.Job],current.Archive);
                     await SendGuildInfo(activeCharacter);
+                }
                 continue;
             }
             if (incoming.Publication is GuildMembershipChanged admission)
@@ -1908,6 +2062,25 @@ internal sealed class ServerHost : IAsyncDisposable
                         current.Templates[activeCharacter.Character.Job], current.Archive);
                     foreach (var packet in DungeonRewardNotifications.ReconcileRecoveredPayout(recoveredPayout, activeCharacter))
                         await Send(packet.Class, packet.Id, packet.Body);
+                    if(tutorialRun is { Scene.Aincrad:true } saoClear && saoClear.InstanceId==recoveredPayout.Stored.Document.RunId)
+                        saoClear.ClearMenuDeadline=_time.GetUtcNow().ToUnixTimeMilliseconds()+60000;
+                    if (tutorialRun is { Scene.OrdinaryDungeon: true, Scene.MarbleDungeon: false } cleared &&
+                        cleared.InstanceId == recoveredPayout.Stored.Document.RunId)
+                    {
+                        var scene = cleared.Scene;
+                        var dungeon = current.Dungeons.Get(scene.DungeonId);
+                        byte reason = activeCharacter.State.Fatigue >= activeCharacter.State.MaximumFatigue ? (byte)1
+                            : dungeon.RequiredItem is { Consume: true } entry && NativeSoloDungeon.FindTicket(activeCharacter.State,
+                                current.Archive, entry.Id, entry.Count) == null ? (byte)2
+                            : dungeon.DeclaredTags.Contains("[dimension dungeon]") && NativeDungeonEntryCounts.For(current.Archive)
+                                .Remaining(activeCharacter.State, dungeon.Id) == 0 ? (byte)4
+                            : scene.HellDifficulty != 0 && NativeHellParty.EntryItems(current.Archive, activeCharacter, dungeon) == null ? (byte)8
+                            : (byte)9;
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EPLP_RECHALLENGE,[reason]);
+                        if (!returnTownDeadline.HasValue)
+                            cleared.ClearMenuDeadline = _time.GetUtcNow().ToUnixTimeMilliseconds() +
+                                (cleared.Merchant?.ReturnWaitMinutes ?? 1) * 60000L;
+                    }
                     PlanPendingClears();
                     Log($"CLEAR_RECOVERY_NOTIFY session={id} account={account.Id} character={activeCharacter.Character.Id} run={recoveredPayout.Stored.Document.RunId}");
                 }
@@ -2474,6 +2647,17 @@ internal sealed class ServerHost : IAsyncDisposable
                         await Reply(history is [0, 100 or 181] ? CommandType.ENUM_CMDPACKET_GUILD_CARGO : command, history);
                     }
                     break;
+                case CommandType.ENUM_CMDPACKET_GUILD_INFO:
+                    if(activeCharacter==null || !TryReadTutorialRequest(command,body,bytes=>{
+                        var reader=new PacketReader(bytes);
+                        int count=reader.Byte();
+                        if(count>95) throw new InvalidDataException($"公会查询数量 {count} 超过 95");
+                        var keys=new int[count];
+                        for(int i=0;i<count;i++) keys[i]=reader.I32();
+                        reader.EndWithCipherTail();return keys;
+                    },out var guildKeys)) break;
+                    await Reply(command,_store.GuildSummaries(guildKeys));
+                    break;
                 case CommandType.ENUM_CMDPACKET_REFRESH_GUILD_INFO:
                     if (activeCharacter != null) await SendGuildInfo(activeCharacter);
                     break;
@@ -2979,6 +3163,30 @@ internal sealed class ServerHost : IAsyncDisposable
                     catch (Exception e) when (e is InvalidDataException or OverflowException or Microsoft.Data.Sqlite.SqliteException)
                     { Log($"LIMIT_CUBE deferred account={account.Id} reason={e.Message}"); await Reply(command,[0,17]); }
                     break;
+                case CommandType.ENUM_CMDPACKET_USE_RANDOMBOX_ITEM:
+                    if (activeCharacter==null || selectedAuthority.InTrade || requestSequence<=lastLottery ||
+                        !TryReadTutorialRequest(command,body,bytes=>{
+                            var reader=new PacketReader(bytes);
+                            var slots=(Box:reader.U16(),Key:reader.U16());
+                            reader.EndWithCipherTail(); return slots;
+                        },out var boxSlots)) { await Reply(command,[0,17]); break; }
+                    try
+                    {
+                        var openedBox=_store.OpenMultiBox(activeCharacter.Character,settings,boxSlots.Box,boxSlots.Key);
+                        if (openedBox.Owner==null) { await Reply(command,[0,openedBox.Error]); break; }
+                        lastLottery=requestSequence;
+                        activeCharacter=openedBox.Owner;
+                        await Reply(command,openedBox.Packet!);
+                        foreach (var item in openedBox.BoxChanges)
+                        {
+                            if (item.Location=="creature")
+                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,WorldPackets.CreatureFeedList(activeCharacter.State,item.Slot));
+                            else await SendInventorySource(activeCharacter.State,0,item.Slot==-1 ? (short)1 : (short)item.Slot);
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
+                    { Log($"MULTIBOX slot={boxSlots.Box} reason={ex.Message}"); await Reply(command,[0,17]); }
+                    break;
                 case CommandType.ENUM_CMDPACKET_USE_LOTTERY_ITEM:
                     if (activeCharacter == null || requestSequence <= lastLottery) break;
                     if (selectedAuthority.InTrade) { await Reply(command,[0,218]); break; }
@@ -3038,6 +3246,9 @@ internal sealed class ServerHost : IAsyncDisposable
                         activeCharacter = opened.Owner;
                         await SendActivatedContracts(opened.ActivatedContracts,before);
                         await Reply(command,opened.Reply!);
+                        foreach (int petSlot in opened.CreatureSlots)
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+                                WorldPackets.CreatureFeedList(activeCharacter.State,petSlot));
                         if(activeCharacter.State.Items.Count(i=>i.Location=="avatar")!=previousAvatarCount)
                             await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST,WorldPackets.AvatarList(activeCharacter.State));
                         if (opened.SessionCooldown is { } boxCooldown) sessionOnlyCoolTimes[boxCooldown.ItemId] = boxCooldown.ExpireUtcSecond;
@@ -3800,6 +4011,40 @@ internal sealed class ServerHost : IAsyncDisposable
                     catch(Exception e) when(e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
                     { Log($"UNSEAL_OPTION account={account.Id} reason={e.Message}"); await Reply(command,[0,19]); }
                     break;
+                case CommandType.ENUM_CMDPACKET_REGENERATION_RANDOM_OPTION:
+                    if(activeCharacter==null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp ||
+                        selectedAuthority.InTrade || requestSequence<=lastOptionReset ||
+                        !TryReadTutorialRequest(command,body,RegenerateRequest.Read,out var combine)) break;
+                    var regenerated=_store.RegenerateEquipment(activeCharacter.Character,settings,combine);
+                    using(var response=new PacketWriter())
+                    {
+                        if(regenerated.Owner==null) { response.Byte(0); response.I32(regenerated.Error); }
+                        else
+                        {
+                            activeCharacter=regenerated.Owner; lastOptionReset=requestSequence;
+                            foreach(int slot in new int[]{0,combine.Left,combine.Right,regenerated.Slot}.Distinct())
+                                await SendInventorySource(activeCharacter.State,0,(short)slot);
+                            response.Byte(1); response.U16((ushort)regenerated.Slot);
+                        }
+                        await Reply(command,response.ToArray());
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_CHANGE_RANDOM_OPTION:
+                    if(activeCharacter==null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp ||
+                        selectedAuthority.InTrade || requestSequence<=lastOptionReset ||
+                        !TryReadTutorialRequest(command,body,bytes=>{
+                            var r=new PacketReader(bytes); var slot=r.U16();
+                            _=r.U16(); // Native payment slot is ignored. This operation always charges gold.
+                            var number=r.Byte(); r.EndWithCipherTail(); return (slot,number);
+                        },out var changeOption)) break;
+                    var changeResult=_store.ChangeEquipmentOption(activeCharacter.Character,settings,changeOption.slot,changeOption.number);
+                    if(changeResult.Owner==null) { await Reply(command,[0,changeResult.Error]); break; }
+                    lastOptionReset=requestSequence;
+                    activeCharacter=changeResult.Owner;
+                    await SendInventorySource(activeCharacter.State,0,0);
+                    await SendInventorySource(activeCharacter.State,0,(short)changeOption.slot);
+                    await Reply(command,[1]);
+                    break;
                 case CommandType.ENUM_CMDPACKET_RESET_RANDOM_OPTION:
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp ||
                         selectedAuthority.InTrade || requestSequence <= lastOptionReset ||
@@ -3828,6 +4073,7 @@ internal sealed class ServerHost : IAsyncDisposable
                         byte upgradeError = _store.LevelUpGuild(activeCharacter.Character.Id, settings.GuildGrowth);
                         if (upgradeError == 0) lastGuildLevelUp = requestSequence;
                         await Reply(command, [upgradeError == 0 ? (byte)1 : (byte)0, upgradeError]);
+                        if (upgradeError == 0) selectedAuthority.PublishGuildInfo(activeCharacter.State.GuildId);
                     }
                     catch (Microsoft.Data.Sqlite.SqliteException e)
                     {
@@ -4007,8 +4253,19 @@ internal sealed class ServerHost : IAsyncDisposable
                         activeCharacter = repaired.Loaded;
                         if (repaired.Error == 0)
                         {
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(activeCharacter.State));
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, WorldPackets.Detail(activeCharacter, worldUid, visibleValues, CurrentManage().Level, CharacterDisplay(), settings.Archive));
+                            // Store::RepairEquip sends slot updates. CMD23 itself carries the new gold balance.
+                            if(repair.Slot==-1)
+                            {
+                                foreach(var item in activeCharacter.State.Items.Where(i=>!i.Stackable &&
+                                    (i.Location=="equipment" && i.Slot is >=11 and <=22 || i.Location=="main" && i.Slot is >=3 and <=8)))
+                                    await SendInventorySource(activeCharacter.State,item.ItemSpace,checked((short)item.Slot));
+                            }
+                            else
+                            {
+                                await SendInventorySource(activeCharacter.State,repair.Space,repair.Slot);
+                                if(repair.TicketSlot!=ushort.MaxValue)
+                                    await SendInventorySource(activeCharacter.State,0,checked((short)repair.TicketSlot));
+                            }
                         }
                         await Reply(command, NativeTownEconomyPackets.RepairResult(repair, activeCharacter,
                             repaired.Error, repaired.RepairedValue));
@@ -4072,11 +4329,14 @@ internal sealed class ServerHost : IAsyncDisposable
                     if(requestSequence<=lastRent || !TryReadTutorialRequest(command,body,RentalSelection.Read,out var rental)) break;
                     try
                     {
-                        var rent=_store.RentDimensionItems(activeCharacter.Character,settings,rental,channel.Environment);
+                        var rent=_store.RentItems(activeCharacter.Character,settings,rental,channel.Environment,selectedAuthority.RealmPcRoom);
                         if(rent.Owner==null) { await Reply(command,[0,rent.Error]); break; }
                         activeCharacter=rent.Owner; lastRent=requestSequence;
                         await Reply(command,rent.Reply!);
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,rent.Update!);
+                        if(rent.Reserve)
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,
+                                WorldPackets.ExpandedEquip(worldUid,activeCharacter.State,CharacterDisplay(),settings.Archive));
                         if(rent.Equipment)
                         {
                             var appearance=SelectedUserInfo(1,settings,channel);
@@ -4101,8 +4361,10 @@ internal sealed class ServerHost : IAsyncDisposable
                         {
                             using var notice=new PacketWriter(); notice.Byte(3); notice.Byte(1); notice.U16(worldUid);
                             notice.I32(prize.Item); notice.Byte(0); notice.I32(prize.Count);
-                            vendorNotices.Enqueue((_time.GetUtcNow().ToUnixTimeMilliseconds()+5000,notice.ToArray()));
+                            vendorNotices.Enqueue((_time.GetUtcNow().ToUnixTimeMilliseconds()+5000,notice.ToArray(),false));
                         }
+                        else if(sale.QuantityMessage is { } textNotice)
+                            vendorNotices.Enqueue((_time.GetUtcNow().ToUnixTimeMilliseconds()+5000,textNotice,true));
                     }
                     catch(Exception ex) when(ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
                     { Log($"VENDING_MACHINE account={account.Id} reason={ex.Message}"); await Reply(command,[0,1]); }
@@ -4712,8 +4974,49 @@ internal sealed class ServerHost : IAsyncDisposable
                     }
                     await Reply(command, InventoryPackets.LockResult(command, lockRequest.Space, lockRequest.Slot, lockError));
                     break;
+                case CommandType.ENUM_CMDPACKET_UPGRADE_ITEM_SEPARATE:
+                    if (!TryReadTutorialRequest(command,body,ForgeRequest.Read,out var forging) ||
+                        activeCharacter==null || tutorialDungeonStarted || dungeonSelectionOpen || selectedAuthority.InTrade ||
+                        channel.IsPvp || requestSequence<=lastUpgradeSequence)
+                    { await Reply(command,NativeTownEconomyPackets.UpgradeUnavailable(17)); break; }
+                    try
+                    {
+                        var forged = _store.ForgeWeapon(activeCharacter.Character,settings,forging);
+                        activeCharacter = forged.Owner;
+                        if (forged.Reply[0]==1) lastUpgradeSequence = requestSequence;
+                        await Reply(command,forged.Reply);
+                    }
+                    catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or InvalidDataException or OverflowException)
+                    {
+                        Log($"FORGE failed item={forging.Item} reason={ex.Message}");
+                        await Reply(command,NativeTownEconomyPackets.UpgradeUnavailable(1));
+                    }
+                    break;
+                case CommandType.ENUM_CMDPACKET_RESET_ITEM_ATTR:
+                    if (!TryReadTutorialRequest(command,body,ResealRequest.Read,out var waxRequest) ||
+                        activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp ||
+                        selectedAuthority.InTrade || requestSequence <= lastUpgradeSequence)
+                    { await Reply(command,[0,17]); break; }
+                    try
+                    {
+                        var sealedGear = _store.Reseal(activeCharacter.Character,settings,waxRequest);
+                        if (sealedGear.Error != 0) { await Reply(command,[0,sealedGear.Error]); break; }
+                        activeCharacter = sealedGear.Owner;
+                        lastUpgradeSequence = requestSequence;
+                        using var receipt = new PacketWriter();
+                        receipt.Byte(1); receipt.U16(waxRequest.MaterialSlot); receipt.I32(sealedGear.Remaining); receipt.U16(1);
+                        await Reply(command,receipt.ToArray());
+                        await SendInventorySource(activeCharacter.State,0,checked((short)waxRequest.TargetSlot));
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
+                    {
+                        Log($"RESEAL failed item={waxRequest.ItemId} reason={ex.Message}");
+                        await Reply(command,[0,1]);
+                    }
+                    break;
                 case CommandType.ENUM_CMDPACKET_UPGRADE_ITEM:
-                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadUpgrade, out var upgradeRequest)) break;
+                    if (!TryReadTutorialRequest(command, body, NativeTownEconomyPackets.ReadUpgrade, out var upgradeRequest))
+                    { await Reply(command, NativeTownEconomyPackets.UpgradeUnavailable(19)); break; }
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
                     { await Reply(command, NativeTownEconomyPackets.UpgradeUnavailable(19)); break; }
                     if (requestSequence <= lastUpgradeSequence)
@@ -4842,7 +5145,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     if (tutorialDungeonStarted || dungeonSelectionOpen)
                     { Log($"SKILL_BUY ignored account={account.Id} reason=not-in-town"); break; }
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadBuy, out var skillPurchase)) break;
-                    if (activeCharacter == null || channel.IsPvp) { await Reply(command, [0, 19, skillPurchase.Entries[0].Id]); break; }
+                    if (activeCharacter == null || selectedAuthority.InPvpRoom || selectedAuthority.InWarRoom)
+                    { await Reply(command, [0, 19, skillPurchase.Entries[0].Id]); break; }
                     bool buyingGuildSkill = skillPurchase.Entries.Any(e => e.Id is >= 200 and <= 208 && e.Kind == 0);
                     if (requestSequence <= lastSkillChange)
                     { await Reply(command,[0,19,skillPurchase.Entries[0].Id]); break; }
@@ -4872,7 +5176,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_REFUND_SKILL:
                     if (!TryReadTutorialRequest(command, body, SkillPackets.ReadTokenRefund, out var tokenRefund)) break;
-                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen || channel.IsPvp)
+                    if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen ||
+                        selectedAuthority.InPvpRoom || selectedAuthority.InWarRoom)
                     { await Reply(command, [0, 7]); break; }
                     if (requestSequence <= lastSkillChange)
                     { await Reply(command, [0, 19]); break; }
@@ -4980,12 +5285,13 @@ internal sealed class ServerHost : IAsyncDisposable
                     { await Reply(command, [0, 19]); Log($"SELECT_CHARACTER duplicate-authority account={account.Id} character={selected.Id}"); break; }
                     fairSkillSession.Role=selected.Id;
                     LoadedCharacter loaded;
+                    TowerPayout? recoveredTower;
                     var selectionRefunds = new List<NativeTreeRefund>();
                     var selectionLetheNotices = new List<NativePacket>();
                     IReadOnlyList<NativePremiumTime> selectedContracts;
                     long contractTime;
                     DailyCoinResult dailyCoins;
-                    byte[] selectResult, selectedCooldowns, selectedEffects, selectedOptions, selectedMailAlarm, selectedNotices;
+                    byte[] selectResult, selectedCooldowns, selectedEffects, selectedOptions, selectedNotices;
                     byte[]? dailyShopSelection;
                     IReadOnlyList<NativePacket> entryPackets;
                     try
@@ -4993,13 +5299,13 @@ internal sealed class ServerHost : IAsyncDisposable
                         _store.RecallStoreGoods(selected.Id);
                         PlanRecovery(RecoverClears(account.Id, selected.Id));
                         _store.PickTournamentCard(selected,settings,0,0,true);
-                        _store.PayDeathTower(selected,settings);
+                        recoveredTower=_store.PayTower(selected,settings);
                         _store.PayBloodResult(selected,settings);
                         loaded = _store.EnterTownOnSelection(account.Id, selected.Id, selectedTemplate, settings.Archive,
                             settings.Towns, _channelSchedule.DayStart(_time.GetUtcNow()),
                             settings.Fatigue.Maximum(_store.MaximumFatigueFactor, _store.WeekendFatigueEvent),
                             settings.Blacklist, _time.GetUtcNow().ToUnixTimeSeconds(), selectionRefunds, channel.IsPvpSkillTreeChannel,
-                            selectionLetheNotices);
+                            selectionLetheNotices,selectedAuthority.RealmPcRoom);
                         loaded = _store.ReleaseDueItemLocks(account.Id, loaded, selectedTemplate, settings.Archive,
                             _time.GetUtcNow().ToUnixTimeSeconds()).Loaded;
                         contractTime = _time.GetUtcNow().ToUnixTimeSeconds();
@@ -5018,13 +5324,13 @@ internal sealed class ServerHost : IAsyncDisposable
                             (loaded.Character.RosterGrowAvatarVisible ? NativeGameOptionPackets.GrowAvatarVisibleFlag : 0));
                         entryPackets = WorldPackets.Enter(loaded, worldUid, channel, account, selectedTown, settings.Quests, settings.Skills,
                             settings.PvpGrades, channel.Environment == 15 ? null : selectedAuthority.Matching.RoomList(),
-                            visibleValues, CurrentManage().Level, CharacterDisplay(), settings.Archive, _store.AccountCargo(account.Id));
+                            visibleValues, CurrentManage().Level, CharacterDisplay() with { PcRoom=selectedAuthority.PcRoomActive(loaded.Character) },
+                            settings.Archive, _store.AccountCargo(account.Id));
                         dailyCoins=_store.DailyCoins(loaded.Character,settings,DailyCoinAction.Select);
                         loaded=dailyCoins.Owner;
                         selectedOptions = NativeCharacterOptionPackets.Notification(_store.LoadCharacterOption(account.Id, selected.Id));
                         selectedNotices = _store.NoticeList(account.Id, selected.Id);
                         dailyShopSelection = _store.DailyNpcShopSelection(settings.Archive, coolTimeNow);
-                        selectedMailAlarm = NativeMailPackets.Count(_store.MailPending(account.Id, selected.Id, coolTimeNow));
                     }
                     catch (Exception e) when (e is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or IOException or OverflowException)
                     {
@@ -5063,6 +5369,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     // sub_55E2F0 consumes all 170 bytes and installs the
                     // world UID used by the later object-table notifications.
                     await Reply(command, selectResult);
+                    if(recoveredTower!=null) await SendTowerGoldLimits(recoveredTower);
                     if (selectedContracts.Any(row => row.Type == 92))
                         await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CONTRACT_OF_CUBE_INFO,
                             _store.ContractCubeSelection(selected.Id));
@@ -5081,12 +5388,14 @@ internal sealed class ServerHost : IAsyncDisposable
                     foreach (var packet in selectionLetheNotices)
                         await Send(packet.Class,packet.Id,packet.Body);
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_INFORM_NOTICE_2ND, selectedNotices);
-                    if (loaded.State.PvpMissions is { Active.Count: > 0 } storedMissions)
-                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,NativePvpMissionBook.Packet(storedMissions with
-                            {Active=NativePvpMissionBook.For(settings.Archive).Select(loaded,storedMissions,false)}));
                     displayedRedeemItems = loaded.State.RedeemItems;
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_REDEEM_LIST,
                         NativeTownEconomyPackets.RedeemList(displayedRedeemItems));
+                    // The 85A combo mission reader dereferences the town actor at 0x126FAFE.
+                    awaitingTownActor=loaded.State.PvpMissions!.Active.Keys.Any(kind=>kind is 31 or 32);
+                    pendingBagRefresh=true;
+                    if(!awaitingTownActor)
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,settings.PvpMissions.Packet(loaded.State.PvpMissions));
                     // NOTI124 and the real tutorial flags let the client
                     // decide whether to start/resume the introduction.
                     publishedDailyShops = dailyShopSelection;
@@ -5149,7 +5458,6 @@ internal sealed class ServerHost : IAsyncDisposable
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_TAG_CHARACTER_INFO,
                             WorldPackets.Strikers([(worldUid,savedStriker)],CharacterDisplay(),settings));
                     await RefreshChatEmoticons();
-                    await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_MAILBOX_ALARM, selectedMailAlarm);
                     Log($"SELECT_CHARACTER account={account.Id} worldUid={worldUid} slot={selectSlot} character={selected.Id} entry=sent village={loaded.State.Village} area={loaded.State.Area}");
                     break;
                 case CommandType.ENUM_CMDPACKET_DISJOINT_AVATAR:
@@ -5190,6 +5498,30 @@ internal sealed class ServerHost : IAsyncDisposable
                     }
                     catch(Exception ex) when(ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
                     { Log($"COMPOUND_EMBLEM reason={ex.Message}"); await Reply(command,[0,1]); }
+                    break;
+                case CommandType.ENUM_CMDPACKET_USE_AVATAR_RECHARGE_JPN:
+                    if (activeCharacter==null || tutorialDungeonStarted || dungeonSelectionOpen || selectedAuthority.InTrade ||
+                        selectedAuthority.BusyPrivateStore || channel.IsPvp) { await Reply(command,[0,7]); break; }
+                    if (requestSequence<=lastAvatarEmblems || !TryReadTutorialRequest(command,body,bytes=>{
+                        var reader=new PacketReader(bytes);
+                        var slots=(Stone:reader.U16(),Avatar:reader.U16());
+                        reader.EndWithCipherTail(); return slots;
+                    },out var rechargeSlots)) { await Reply(command,[0,17]); break; }
+                    try
+                    {
+                        var charge=_store.RechargeAvatar(activeCharacter.Character,settings,rechargeSlots.Stone,rechargeSlots.Avatar);
+                        if (charge.Owner==null) { await Reply(command,[0,charge.Error]); break; }
+                        lastAvatarEmblems=requestSequence;
+                        activeCharacter=charge.Owner;
+                        await SendInventorySource(activeCharacter.State,0,checked((short)rechargeSlots.Stone));
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+                            WorldPackets.AvatarList(activeCharacter.State,rechargeSlots.Avatar));
+                        using var answer=new PacketWriter();
+                        answer.Byte(1); answer.I32(charge.Value); answer.I32(charge.Added); answer.U16(rechargeSlots.Avatar);
+                        await Reply(command,answer.ToArray());
+                    }
+                    catch (Exception ex) when (ex is InvalidDataException or Microsoft.Data.Sqlite.SqliteException)
+                    { Log($"AVATAR_RECHARGE slot={rechargeSlots.Avatar} reason={ex.Message}"); await Reply(command,[0,17]); }
                     break;
                 case CommandType.ENUM_CMDPACKET_USE_EMBLEM:
                     if (activeCharacter == null || tutorialDungeonStarted || dungeonSelectionOpen ||
@@ -5343,6 +5675,11 @@ internal sealed class ServerHost : IAsyncDisposable
                         Log($"QUEST_FINISH ignored account={account.Id} quest={finishRequest.QuestId} reason=unknown-or-title");
                         break;
                     }
+                    bool gmTurnIn = gmReadyQuests.Contains(finishRequest.QuestId) && gameMasterMode && _store.GameMasterLevel(account.Id) is > 0;
+                    // The repeatable-material dialog computes zero affordable runs even after GM readiness.
+                    if (gmTurnIn && finishRequest.Multiplier == 0 && finishDefinition.Grade == 4 &&
+                        finishDefinition.TriggerType is "[seeking]" or "[seek n meet npc]")
+                        finishRequest = finishRequest with { Multiplier = 1 };
                     // Native DisPatcher_QuestAction only calls quest_action
                     // when trigger_value (the multiplier) is positive. A
                     // zero or negative value produces no reward response and
@@ -5360,7 +5697,6 @@ internal sealed class ServerHost : IAsyncDisposable
                     }
                     try
                     {
-                        bool gmTurnIn = gmReadyQuests.Contains(finishRequest.QuestId) && gameMasterMode && _store.GameMasterLevel(account.Id) is > 0;
                         var finished = _store.FinishQuest(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, settings.Quests, settings.QuestRewards, finishRequest, gmTurnIn);
                         if (finished.Error == 0)
@@ -5374,14 +5710,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             }
                             if (finished.Definition?.RewardType == "[creature evolution]")
                             {
-                                using var evolution = new PacketWriter();
-                                evolution.Byte(unchecked((byte)finished.Definition.RewardData[0]));
-                                evolution.U16(worldUid);
-                                var notice = evolution.ToArray();
-                                selectedAuthority.PublishTownPosition(notice,NotificationType.ENUM_NOTIPACKET_EVOLUTE_CREATURE);
-                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_EVOLUTE_CREATURE,notice);
-                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
-                                    InventoryPackets.UpdatedSlot(finished.Loaded.State,new(3,23,0)));
+                                await NotifyCreatureEvolution(finished.Definition.RewardData[0],finished.Loaded.State);
                             }
                             if (finished.Definition?.RewardType == "[title]")
                                 foreach (var page in NativeTitleBookPackets.List(finished.Loaded.State,settings.TitleBook))
@@ -5471,6 +5800,8 @@ internal sealed class ServerHost : IAsyncDisposable
                     fairSkillSession.Role=0;
                     activeCharacter = null;
                     nextStaminaTimer = null;
+                    awaitingTownActor=false;
+                    pendingBagRefresh=false;
                     nextCoinReset=null;
                     revivalBlessingUntil=null; lastTimedItemUse=null;
                     gameMasterMode = false; gmReadyQuests.Clear(); gmAutoPass=false; gmChronicle=null; gmNextUpgrade = null; gmResultRank = null; gmBlockNextDungeon = false;
@@ -5491,6 +5822,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     tournamentRun = null;
                     bloodRun = null;
                     deathTowerRun = null;
+                    bossTowerRun=null;
                     altarOpen = false;
                     altarRun = null;
                     initialSelectionDungeon = null;
@@ -5598,6 +5930,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             break;
                         }
                         activeCharacter = moved.Loaded;
+                        await PublishTownMissions(activeCharacter);
                         selectedAuthority.UpdateLocation(activeCharacter.State.Village, activeCharacter.State.Area, false,
                             IsGateArea(activeCharacter.State.Village, activeCharacter.State.Area));
                         if (moved.Changed)
@@ -5623,6 +5956,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     {
                         activeCharacter = _store.MoveTownPosition(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, position);
+                        await PublishTownMissions(activeCharacter);
                         bool visible = (visibleValues & NativeGameOptionPackets.CharacterBaseVisible) != 0;
                         // Area::insert_user sends the gate roster privately and returns before adding a member.
                         if (visible && IsGateArea(activeCharacter.State.Village, activeCharacter.State.Area)) break;
@@ -5910,22 +6244,52 @@ internal sealed class ServerHost : IAsyncDisposable
                     try
                     {
                         TutorialScene scene;
-                        if (ordinary && settings.Tower.IsFloor(dungeonId))
+                        var selectedTower=settings.Aincrad.IsFloor(dungeonId) ? settings.Aincrad : settings.Tower;
+                        if (ordinary && selectedTower.IsFloor(dungeonId))
                         {
-                            if (dungeonId != settings.Tower.BaseDungeon || difficulty != 0) { await Reply(command,[0,19]); break; }
-                            int floor = settings.Tower.Next(activeCharacter.State.Despair);
-                            var towerApc = _store.ReadTowerApc(settings.Tower,floor,_time.GetUtcNow().ToUnixTimeSeconds());
-                            byte towerError = settings.Tower.Admission(activeCharacter,settings,floor,
+                            if (selectedTower==settings.Tower && dungeonId!=selectedTower.BaseDungeon || difficulty!=0 || dungeonMode!=0)
+                            { await Reply(command,[0,19]); break; }
+                            int floor = selectedTower==settings.Aincrad ? _store.CurrentAincradFloor(selectedTower) :
+                                selectedTower.Next(selectedTower.Progress(activeCharacter.State));
+                            var towerApc = _store.ReadTowerApc(selectedTower,floor,_time.GetUtcNow().ToUnixTimeSeconds());
+                            byte towerError = selectedTower.Admission(activeCharacter,settings,floor,
                                 _channelSchedule.DayStart(_time.GetUtcNow()),gameMasterMode,towerApc);
                             if (towerError != 0) { await Reply(command,[0,towerError]); break; }
-                            dungeonId = checked((ushort)settings.Tower.Dungeon(floor));
+                            dungeonId = checked((ushort)selectedTower.Dungeon(floor));
                             scene = NativeSoloDungeon.Load(settings,activeCharacter,settings.Dungeons.Get(dungeonId),difficulty)
-                                with { OrdinaryDungeon=false,TowerFloor=floor,TowerApc=towerApc };
+                                with { OrdinaryDungeon=false,TowerFloor=floor,TowerApc=towerApc,Aincrad=selectedTower==settings.Aincrad };
                             ordinary = false;
                         }
                         else if (ordinary)
                         {
                             var dungeon = settings.Dungeons.Get(dungeonId);
+                            if(dungeon.IsBossTower)
+                            {
+                                var now=_time.GetUtcNow();
+                                var open=settings.Schedules.Active(now,id=>_store.IsScheduleEventActive(id,now.ToUnixTimeSeconds()));
+                                if(!open.ContainsKey(new(0,dungeon.Id))) { await Reply(command,[0,21,0,0,0]);break; }
+                                if(dungeonMode!=0 || dungeon.FixedDifficulty is int fixedLevel && difficulty!=fixedLevel)
+                                { await Reply(command,[0,19]);break; }
+                                var candidate=new NativeBossTowerRun(settings.DeathTowerStages,dungeon,difficulty,requestSequence,now.ToUnixTimeMilliseconds());
+                                byte[] map=candidate.Floor.Packet(bossTower:true);
+                                using var towerInfo=new PacketWriter();
+                                towerInfo.I32(dungeon.Id);towerInfo.U16(checked((ushort)dungeon.BossTowerStages.Count));towerInfo.Byte(0);towerInfo.Byte(0);
+                                var admitted=_store.EnterTower(activeCharacter.Character,settings,dungeon);
+                                if(admitted.Error!=0)
+                                {
+                                    using var denial=new PacketWriter();denial.Byte(0);denial.I32(admitted.Error);
+                                    if(admitted.Error==17) denial.Byte(0);
+                                    await Reply(command,denial.ToArray());break;
+                                }
+                                activeCharacter=admitted.Owner;
+                                dungeonSelectionOpen=false;tutorialDungeonStarted=true;
+                                bossTowerRun=candidate;
+                                selectedAuthority.UpdateLocation(activeCharacter.State.Village,activeCharacter.State.Area,true,false);
+                                if(admitted.Slot is short spent) await SendInventorySource(activeCharacter.State,0,spent);
+                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_BOSS_TOWER_INFO,towerInfo.ToArray());
+                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_START_BOSS_TOWER_MAP,map);
+                                break;
+                            }
                             if(dungeonMode==1 && NativeHellParty.EntryItems(settings.Archive,activeCharacter,dungeon)==null)
                             { await Reply(command,[0,27,1,0,0]);break; }
                             if (dungeon.BloodDungeonType is 1 or 2)
@@ -5963,7 +6327,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             {
                                 var candidate = new NativeDeathTowerRun(settings, dungeon, difficulty, requestSequence,
                                     _time.GetUtcNow().ToUnixTimeMilliseconds());
-                                var admitted = _store.EnterDeathTower(activeCharacter.Character, settings, dungeon);
+                                var admitted = _store.EnterTower(activeCharacter.Character, settings, dungeon);
                                 if (admitted.Error != 0)
                                 {
                                     await Reply(command, admitted.Error == 17 ? [0,17,0] : [0,admitted.Error]);
@@ -6006,6 +6370,12 @@ internal sealed class ServerHost : IAsyncDisposable
                         }
                         if (scene.TowerFloor != 0)
                         {
+                            if(selectedTower==settings.Aincrad)
+                            {
+                                using var currentFloor=new PacketWriter();
+                                currentFloor.I32(activeCharacter.State.Despair.Entries);currentFloor.I32(scene.TowerFloor);
+                                await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_SAO_CURRENT_FLOOR,currentFloor.ToArray());
+                            }
                             startPackets = [new(0,(ushort)NotificationType.ENUM_NOTIPACKET_USER_APC_INFO_TOD,NativeDespairTower.EmptyApc()),..startPackets];
                             if (scene.TowerApc != null)
                                 startPackets = [startPackets[0],new(0,(ushort)NotificationType.ENUM_NOTIPACKET_USER_APC_INFO_TOD,
@@ -6131,11 +6501,12 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_DELETE_ITEM:
                     if (!TryReadTutorialRequest(command, body, InventoryPackets.ReadConsume, out var consumption)) break;
-                    var consumed = activeCharacter == null ? null : _store.ConsumeItems(account.Id,
+                    var consumed = activeCharacter == null || requestSequence <= lastConsumption ? null : _store.ConsumeItems(account.Id,
                         activeCharacter.Character.Id, settings.Templates[activeCharacter.Character.Job], settings.Archive, consumption);
                     await Reply(command, InventoryPackets.ConsumeResult(consumption, consumed == null ? (byte)21 : (byte)0));
                     if (consumed != null)
                     {
+                        lastConsumption = requestSequence;
                         activeCharacter = consumed;
                         if (!globalTutorialSelected)
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.Inventory(consumed.State));
@@ -6150,13 +6521,22 @@ internal sealed class ServerHost : IAsyncDisposable
                         var sorted = _store.SortInventory(account.Id, activeCharacter.Character.Id,
                             settings.Templates[activeCharacter.Character.Job], settings.Archive, sortSpace);
                         if (sorted.Error != 0) { await Reply(command, [0, sorted.Error, sortSpace]); break; }
+                        var beforeSort=activeCharacter.State;
                         activeCharacter = sorted.Loaded;
                         await Reply(command, [1, sortSpace]);
+                        if(sortSpace==0)
+                        {
+                            var vacated=beforeSort.Items.Where(i=>i.Location=="main").Select(i=>i.Slot)
+                                .Except(activeCharacter.State.Items.Where(i=>i.Location=="main").Select(i=>i.Slot));
+                            await RefreshMainSlots(activeCharacter.State,vacated);
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LOCK_LIST,
+                                InventoryPackets.LockList(activeCharacter.State,_time.GetUtcNow().ToUnixTimeSeconds(),0));
+                            break;
+                        }
                         if (sortSpace == 7) await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CREATURE_ITEM_LIST,
                             WorldPackets.CreatureDetails(activeCharacter.State, settings.Archive));
                         byte[] sortedList = sortSpace switch
                         {
-                            0 => WorldPackets.Inventory(activeCharacter.State),
                             2 => WorldPackets.Cargo(activeCharacter.State),
                             7 => WorldPackets.CreatureFeedList(activeCharacter.State),
                             _ => throw new InvalidDataException("没有物品列表的整理空间。")
@@ -6201,7 +6581,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,
                         WorldPackets.Detail(activeCharacter, worldUid, visibleValues, CurrentManage().Level, CharacterDisplay(), settings.Archive));
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,
-                        WorldPackets.ExpandedEquip(worldUid, activeCharacter.State, CharacterDisplay()));
+                        WorldPackets.ExpandedEquip(worldUid, activeCharacter.State, CharacterDisplay(), settings.Archive));
                     await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LOCK_LIST,
                         InventoryPackets.LockList(activeCharacter.State, _time.GetUtcNow().ToUnixTimeSeconds()));
                     selectedAuthority.PublishCharacterAppearance(activeCharacter, account, channel, visibleValues, CharacterDisplay());
@@ -6249,7 +6629,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             if (sharedCargoMove) lastCargoMoveSequence = requestSequence;
                             if (itemMove.DestinationSpace == 18)
                                 await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,
-                                    WorldPackets.ExpandedEquip(worldUid, activeCharacter.State, CharacterDisplay()));
+                                    WorldPackets.ExpandedEquip(worldUid, activeCharacter.State, CharacterDisplay(), settings.Archive));
                             // Native move/delete/skill ACKs apply the local
                             // change themselves. Preserve GlobalTutorial's
                             // temporary preview rather than replacing it
@@ -6277,20 +6657,30 @@ internal sealed class ServerHost : IAsyncDisposable
                         foreach(var packet in bloodRun.Ready(_time.GetUtcNow().ToUnixTimeMilliseconds()))
                             await Send(packet.Class,packet.Id,packet.Body);
                     break;
+                case CommandType.ENUM_CMDPACKET_DIE_MONSTER when bloodRun!=null:
                 case CommandType.ENUM_CMDPACKET_DIE_BLOOD_MONSTER:
-                    if (bloodRun!=null && activeCharacter!=null && TryReadTutorialRequest(command,body,bytes=>{
+                    if(bloodRun==null || activeCharacter==null) break;
+                    ushort[] fallen;
+                    if(command==CommandType.ENUM_CMDPACKET_DIE_MONSTER)
+                    {
+                        if(!TryReadTutorialRequest(command,body,TutorialCombatPackets.ReadDieMonster,out var bloodDeath)) break;
+                        ushort uid=bloodDeath.MonsterUniqueId;
+                        if(bloodDeath.PassiveObject!=0 || !bloodRun.CanKill(uid))
+                        { await Reply(command,TutorialCombatPackets.RejectedDieMonster(uid)); break; }
+                        fallen=[uid];
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_DIE_MONSTER,TutorialCombatPackets.DieMonsterNotification(uid,0));
+                    }
+                    else if (!TryReadTutorialRequest(command,body,bytes=>{
                         var r=new PacketReader(bytes); var ids=new ushort[r.Byte()];
                         for(int i=0;i<ids.Length;i++) ids[i]=r.U16();
                         r.EndWithCipherTail(); return ids;
-                    },out var fallen))
+                    },out fallen)) break;
+                    foreach(var packet in bloodRun.Killed(fallen,_time.GetUtcNow().ToUnixTimeMilliseconds()))
+                        await Send(packet.Class,packet.Id,packet.Body);
+                    if(bloodRun.Victory && bloodRun.ResultStep==0 && activeCharacter.State.PendingBlood==null)
                     {
-                        foreach(var packet in bloodRun.Killed(fallen,_time.GetUtcNow().ToUnixTimeMilliseconds()))
-                            await Send(packet.Class,packet.Id,packet.Body);
-                        if(bloodRun.Victory && bloodRun.ResultStep==0 && activeCharacter.State.PendingBlood==null)
-                        {
-                            try {activeCharacter=_store.PrepareBloodResult(activeCharacter.Character,settings,channel,CurrentManage(),bloodRun);}
-                            catch(Microsoft.Data.Sqlite.SqliteException e) {Log($"BLOOD_RESULT deferred run={bloodRun.Id} reason={e.Message}");}
-                        }
+                        try {activeCharacter=_store.PrepareBloodResult(activeCharacter.Character,settings,channel,CurrentManage(),bloodRun);}
+                        catch(Microsoft.Data.Sqlite.SqliteException e) {Log($"BLOOD_RESULT deferred run={bloodRun.Id} reason={e.Message}");}
                     }
                     break;
                 case CommandType.ENUM_CMDPACKET_SELECT_ULTIMATE_DIFFICULTY:
@@ -6316,9 +6706,9 @@ internal sealed class ServerHost : IAsyncDisposable
                         {
                             await SendInventorySource(activeCharacter.State,0,0);
                             var format=NativeScriptStrings.For(settings.Archive).Lookup(4,"game_server_msg_110"u8,true);
-                            var message=System.Text.Encoding.Latin1.GetString(format.Span).Replace("%d",entry.Fee.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                            var message=System.Text.Encoding.GetEncoding(950).GetString(format.Span).Replace("%d",entry.Fee.ToString(System.Globalization.CultureInfo.InvariantCulture));
                             using var notice=new PacketWriter(); notice.Byte(0); notice.U16(0); notice.Byte(0);
-                            notice.Dstr(System.Text.Encoding.Latin1.GetBytes(message));
+                            notice.Dstr(System.Text.Encoding.UTF8.GetBytes(message));
                             await Send(0,12,notice.ToArray());
                         }
                         await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(1,settings,channel));
@@ -6349,6 +6739,12 @@ internal sealed class ServerHost : IAsyncDisposable
                         if (loadingTower.Floor.Stage == 1) await Reply(command, [1]);
                         await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING, [0,0,0,0,0]);
                         break;
+                    }
+                    if(bossTowerRun!=null)
+                    {
+                        if(!TryReadTutorialRequest(command,body,TutorialRequests.ReadFinishLoading,out _) || !bossTowerRun.Load(requestSequence)) break;
+                        await Reply(command,[1]);
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING,[0,0,0,0,0]);break;
                     }
                     if (partyVisit is Guid loadingVisit)
                     {
@@ -6421,6 +6817,15 @@ internal sealed class ServerHost : IAsyncDisposable
                         await GmClearRoom(tutorialRun);
                     Log($"TUTORIAL_LOADING complete uid={account.Id} map={tutorialRun.Current.MapId} clientInventoryChecksum={inventoryChecksum:X8} clientSkillChecksum={skillChecksum:X8}");
                     break;
+                case CommandType.ENUM_CMDPACKET_OPERATE_RIDABLE_OBJECT:
+                    if(!TryReadTutorialRequest(command,body,bytes=>{
+                        var r=new PacketReader(bytes);var operation=(State:r.Byte(),Id:r.I32());r.EndWithCipherTail();return operation;
+                    },out var ride)) break;
+                    bool operated=ride.State is >=1 and <=3 && (partyVisit is Guid rideVisit
+                        ? selectedAuthority.OperateRidable(rideVisit,ride.Id,ride.State)
+                        : tutorialRun is {Current.Loaded:true,ClearNotificationSent:false} && tutorialRun.Current.ChangeRidable(ride.Id,ride.State));
+                    await Reply(command,operated ? [1] : [0,19]);
+                    break;
                 case CommandType.ENUM_CMDPACKET_DUNGEON_EVENT_STORY_PAUSE:
                     if (!tutorialDungeonStarted || activeCharacter == null)
                     {
@@ -6458,6 +6863,12 @@ internal sealed class ServerHost : IAsyncDisposable
                     }
                     break;
                 case CommandType.ENUM_CMDPACKET_DIE_CHARACTER:
+                    if (altarRun != null)
+                    {
+                        if (TryReadTutorialRequest(command,body,TutorialRequests.ReadCharacterDeath,out _))
+                            altarRun.RiderDied(requestSequence,_time.GetUtcNow().ToUnixTimeMilliseconds());
+                        break;
+                    }
                     bool blessed=revivalBlessingUntil>_time.GetUtcNow().ToUnixTimeSeconds();
                     if(partyVisit is Guid dyingParty && tutorialDungeonStarted)
                     {
@@ -6471,7 +6882,21 @@ internal sealed class ServerHost : IAsyncDisposable
                     {
                         if (losing.Loaded && losing.SettlementPhase==0 &&
                             TryReadTutorialRequest(command,body,TutorialRequests.ReadCharacterDeath,out _))
-                            await FinishTournamentRound(losing,true);
+                            await FinishTournamentRound(losing,null);
+                        break;
+                    }
+                    if(bossTowerRun!=null && activeCharacter!=null)
+                    {
+                        if(!TryReadTutorialRequest(command,body,TutorialRequests.ReadCharacterDeath,out _)) break;
+                        if(bossTowerRun.Defeat(requestSequence) is not { } defeat) { await Reply(command,[0,18]);break; }
+                        try
+                        {
+                            activeCharacter=_store.RecordTowerDefeat(activeCharacter.Character,settings,channel,CurrentManage(),defeat);
+                            bossTowerRun.Finish(_time.GetUtcNow().ToUnixTimeMilliseconds());
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_DIE_STATE,[(byte)worldUid,(byte)(worldUid>>8),0]);
+                        }
+                        catch(Microsoft.Data.Sqlite.SqliteException e)
+                        { Log($"BOSS_TOWER_DEFEAT error={e.SqliteErrorCode}");await Reply(command,[0,18]); }
                         break;
                     }
                     if (deathTowerRun is { } dyingTower && activeCharacter != null)
@@ -6488,7 +6913,8 @@ internal sealed class ServerHost : IAsyncDisposable
                         { Log($"DEATH_TOWER_DEFEAT error={e.Message}"); await Reply(command,[0,18]); }
                         break;
                     }
-                    if (activeCharacter == null || tutorialRun?.Scene.OrdinaryDungeon != true ||
+                    if (activeCharacter == null || tutorialRun==null ||
+                        !tutorialRun.Scene.OrdinaryDungeon && !settings.Aincrad.IsFloor(tutorialRun.Scene.DungeonId) ||
                         !TryReadTutorialRequest(command, body, TutorialRequests.ReadCharacterDeath, out var cause)) break;
                     if (!tutorialRun.RecordDeath(requestSequence, _time.GetUtcNow().ToUnixTimeMilliseconds(),blessed))
                     { await Reply(command, [0, 18]); break; }
@@ -6530,10 +6956,12 @@ internal sealed class ServerHost : IAsyncDisposable
                         {Log($"PARTY_REVIVAL reason={e.Message}");await Reply(command,[0,17]);}
                         break;
                     }
-                    if (activeCharacter == null || tutorialRun?.Scene.OrdinaryDungeon != true)
+                    if (activeCharacter == null || tutorialRun==null)
                     { await Reply(command, [0, 19]); break; }
-                    var reviveDungeon = settings.Dungeons.Get(tutorialRun.Scene.DungeonId);
-                    var (freeRevival,revivalLimited)=tutorialRun.RevivalRules(reviveDungeon,1);
+                    bool saoRevival=settings.Aincrad.IsFloor(tutorialRun.Scene.DungeonId);
+                    if(!tutorialRun.Scene.OrdinaryDungeon && !saoRevival) { await Reply(command,[0,19]);break; }
+                    var (freeRevival,revivalLimited)=saoRevival ? (true,false) :
+                        tutorialRun.RevivalRules(settings.Dungeons.Get(tutorialRun.Scene.DungeonId),1);
                     byte revivalError = 0;
                     if (revivalLimited)
                         revivalError = 22;
@@ -6542,9 +6970,11 @@ internal sealed class ServerHost : IAsyncDisposable
                     try
                     {
                         var revival = _store.ReviveSoloCharacter(account.Id, activeCharacter.Character.Id,
-                            settings.Templates[activeCharacter.Character.Job], settings.Archive, freeRevival, revivalError);
+                            settings.Templates[activeCharacter.Character.Job], settings.Archive, freeRevival, revivalError,
+                            saoRevival ? settings.Aincrad.RevivalStone : null);
                         if (revival.Error != 0) { await Reply(command, [0, revival.Error]); break; }
                         activeCharacter = revival.Owner;
+                        if(revival.StoneSlot is int slot) await SendInventorySource(activeCharacter.State,0,checked((short)slot));
                     }
                     catch (Microsoft.Data.Sqlite.SqliteException e)
                     {
@@ -6573,7 +7003,7 @@ internal sealed class ServerHost : IAsyncDisposable
                         if (!TryReadTutorialRequest(command,body,TutorialCombatPackets.ReadDieMonster,out var tournamentDeath)) break;
                         if (tournamentDeath.PassiveObject!=0 || tournamentBattle.SettlementPhase!=0 || !tournamentBattle.CanDefeat(tournamentDeath.MonsterUniqueId))
                         { await Reply(command,[0,19]); break; }
-                        try { await FinishTournamentRound(tournamentBattle,false); }
+                        try { await FinishTournamentRound(tournamentBattle,tournamentDeath); }
                         catch(Exception e) when(e is IOException or InvalidDataException or Microsoft.Data.Sqlite.SqliteException or OverflowException)
                         { Log($"TOURNAMENT_KILL deferred reason={e.Message}"); await Reply(command,[0,19]); }
                         break;
@@ -6605,28 +7035,38 @@ internal sealed class ServerHost : IAsyncDisposable
                         }
                         break;
                     }
-                    if (deathTowerRun is { } tower && activeCharacter != null)
+                    if ((deathTowerRun!=null || bossTowerRun!=null) && activeCharacter != null)
                     {
                         if (!TryReadTutorialRequest(command,body,TutorialCombatPackets.ReadDieMonster,out var report)) break;
-                        if (report.PassiveObject != 0 || tower.KillTarget(report.MonsterUniqueId,requestSequence) is not { } monster)
+                        var monster=bossTowerRun!=null ? bossTowerRun.KillTarget(report.MonsterUniqueId,requestSequence) :
+                            deathTowerRun!.KillTarget(report.MonsterUniqueId,requestSequence);
+                        if (report.PassiveObject != 0 || monster==null)
                         { await Reply(command,[0,19]); break; }
                         try
                         {
                             var role = activeCharacter.Character;
-                            int basis = settings.Economy.DeathTowerBaseExperience(_store.MonsterRewards.AtLevel(role.Level));
-                            var award = settings.DeathTowerStages.KillReward(settings.Dungeons.Get(tower.DungeonId),monster,basis);
-                            var drops = tower.Ground.Prepare(award.Items,report.ReportedMonsterType,true);
+                            var dungeon=bossTowerRun?.Dungeon ?? settings.Dungeons.Get(deathTowerRun!.DungeonId);
+                            var ground=bossTowerRun?.Ground ?? deathTowerRun!.Ground;
+                            byte towerDifficulty=bossTowerRun?.Difficulty ?? deathTowerRun!.Difficulty;
+                            int basis = settings.Economy.TowerBaseExperience(_store.MonsterRewards.AtLevel(role.Level),bossTowerRun!=null ? monster.Kind : (byte)0);
+                            var award = settings.DeathTowerStages.KillReward(dungeon,monster,basis);
+                            var drops = ground.Prepare(award.Items,report.ReportedMonsterType,true);
                             using var notice = new PacketWriter();
                             notice.U16(report.MonsterUniqueId);
                             notice.Bytes(MonsterDropPackets.DropList(drops,NativeItemCatalog.For(settings.Archive)));
                             notice.Byte(0); notice.Byte(0); notice.Byte(0);
                             long killTime = _time.GetUtcNow().ToUnixTimeMilliseconds();
-                            var finish = tower.FinalKill(report.MonsterUniqueId,killTime);
-                            var credited = _store.AwardDeathTowerKill(role,settings,tower.DungeonId,tower.Difficulty,monster,
+                            var finish = bossTowerRun?.FinalKill ?? deathTowerRun?.FinalKill(report.MonsterUniqueId,killTime);
+                            var credited = _store.AwardDeathTowerKill(role,settings,dungeon.Id,towerDifficulty,monster,
                                 award.Experience,award.WinPoints,channel,CurrentManage(),finish);
-                            tower.CommitKill(report.MonsterUniqueId,requestSequence,killTime);
-                            if (finish != null) tower.Finish(credited.Owner.State.PendingDeathTower!,false,killTime);
-                            if (!tower.Ground.CommitPrepared(drops)) throw new InvalidOperationException("塔地面物品序号发生变化。");
+                            if(bossTowerRun!=null) bossTowerRun.CommitKill(report.MonsterUniqueId,requestSequence);
+                            else deathTowerRun!.CommitKill(report.MonsterUniqueId,requestSequence,killTime);
+                            if (finish != null)
+                            {
+                                if(bossTowerRun!=null) bossTowerRun.Finish(killTime);
+                                else deathTowerRun!.Finish(credited.Owner.State.PendingDeathTower!,false,killTime);
+                            }
+                            if (!ground.CommitPrepared(drops)) throw new InvalidOperationException("塔地面物品序号发生变化。");
                             var oldOwner = activeCharacter;
                             activeCharacter = credited.Owner;
                             foreach (var item in credited.QuestItems)
@@ -6642,7 +7082,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_DIE_MONSTER,notice.ToArray());
                         }
                         catch (Exception e) when (e is InvalidDataException or OverflowException or Microsoft.Data.Sqlite.SqliteException)
-                        { Log($"DEATH_TOWER_KILL floor={tower.Floor.Stage} reason={e.Message}"); await Reply(command,[0,19]); }
+                        { Log($"TOWER_KILL floor={bossTowerRun?.Floor.Stage ?? deathTowerRun!.Floor.Stage} reason={e.Message}"); await Reply(command,[0,19]); }
                         break;
                     }
                     if (partyVisit is Guid killVisit && tutorialDungeonStarted)
@@ -6761,9 +7201,11 @@ internal sealed class ServerHost : IAsyncDisposable
                         { Log($"PARTY_PICKUP deferred visit={pickupVisit:N} reason={e.Message}"); await Reply(command,[0,1]); }
                         break;
                     }
-                    var groundRegistry = deathTowerRun is { LoadingDue: null, Defeated: false } pickupTower ? pickupTower.Ground :
+                    var groundRegistry = tournamentRun is { Loaded:true } arena ? arena.Ground :
+                        bossTowerRun is { LoadingDue:null } bossPickup ? bossPickup.Ground :
+                        deathTowerRun is { LoadingDue: null, Defeated: false } pickupTower ? pickupTower.Ground :
                         tutorialRun?.Current.Loaded == true ? tutorialRun.Current.GroundItems : null;
-                    int? pickupMap = deathTowerRun?.Floor.Map ?? (int?)tutorialRun?.Current.MapId;
+                    int? pickupMap = tournamentRun?.Map ?? bossTowerRun?.Floor.Map ?? deathTowerRun?.Floor.Map ?? (int?)tutorialRun?.Current.MapId;
                     if (!tutorialDungeonStarted || activeCharacter == null || groundRegistry == null)
                     {
                         await Reply(command, MonsterItemPickupPackets.Error(19));
@@ -6987,7 +7429,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     {
                         if (gameMasterMode && gmResultRank is byte soloRank && _store.GameMasterLevel(account.Id) is > 0)
                             resultReport = resultReport with { RankPoint = soloRank };
-                        if (tutorialRun.Scene.OrdinaryDungeon && activeCharacter != null && playResult == null)
+                        if ((tutorialRun.Scene.OrdinaryDungeon || tutorialRun.Scene.Aincrad) && activeCharacter != null && playResult == null)
                         {
                             var plan = tutorialRun.SoloClear ??= new(resultReport,
                                 checked(_time.GetUtcNow().ToUnixTimeMilliseconds() + 15000));
@@ -7107,9 +7549,17 @@ internal sealed class ServerHost : IAsyncDisposable
                     break;
                 case CommandType.ENUM_CMDPACKET_EPLP_COMMAND:
                     if (!TryReadTutorialRequest(command, body, TutorialRequests.ReadEplp, out var eplpRequest)) break;
-                    if (altarRun is { EndType: >= 0 } && eplpRequest.Command <= 2)
-                    { await ReturnToTown("altar-eplp"); break; }
-                    if (tutorialRun?.TowerRewardSent == true || deathTowerRun?.ResultStep == 3 || tournamentRun?.SettlementPhase == 3)
+                    if (altarRun is { EndType: >= 0, ResultDue:null })
+                    {
+                        var now = _time.GetUtcNow();
+                        bool open = settings.Schedules.Active(now, eventId => _store.IsScheduleEventActive(eventId,now.ToUnixTimeSeconds()))
+                            .ContainsKey(new(4,10));
+                        await Reply(command,[open ? (byte)1 : (byte)0,eplpRequest.Request,eplpRequest.Command]);
+                        if (eplpRequest.Request == 1 && eplpRequest.Command <= 2) await ReturnToTown("altar-eplp");
+                        break;
+                    }
+                    if (tutorialRun is {TowerRewardSent:true,Scene.Aincrad:false} || deathTowerRun?.ResultStep == 3 || bossTowerRun?.Paid==true ||
+                        tournamentRun?.SettlementPhase == 3 || bloodRun?.ResultStep==3)
                     {
                         await Reply(command,[1,eplpRequest.Request,eplpRequest.Command]);
                         if (eplpRequest.Request == 1 && eplpRequest.Command < 3)
@@ -7165,6 +7615,7 @@ internal sealed class ServerHost : IAsyncDisposable
                         break;
                     }
                     int delaySeconds = eplpRequest.Command == 2 ? 1 : 3;
+                    if (tutorialRun != null) tutorialRun.ClearMenuDeadline = null;
                     returnTownDeadline = checked(_time.GetUtcNow().ToUnixTimeMilliseconds() + delaySeconds * 1000L);
                     Log($"EPLP_COMMAND accepted account={account.Id} run={eplpRun:N} command={eplpRequest.Command} delay={delaySeconds}");
                     break;
@@ -7224,6 +7675,13 @@ internal sealed class ServerHost : IAsyncDisposable
                         tutorialRun?.SelectTrap(requestSequence,_trapRandom) ?? [0,19];
                     await Reply(command,trapResult);break;
                 case CommandType.ENUM_CMDPACKET_MOVE_MAP:
+                    if(bossTowerRun!=null)
+                    {
+                        if(!TryReadTutorialRequest(command,body,TutorialCombatPackets.ReadMoveMap,out _)) break;
+                        if(!bossTowerRun.Advance(requestSequence,_time.GetUtcNow().ToUnixTimeMilliseconds())) { await Reply(command,[0,22]);break; }
+                        await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_START_BOSS_TOWER_MAP,bossTowerRun.Floor.Packet(bossTower:true));
+                        break;
+                    }
                     if(bloodRun!=null)
                     {
                         if(!TryReadTutorialRequest(command,body,TutorialCombatPackets.ReadMoveMap,out var step)) break;
@@ -7301,7 +7759,7 @@ internal sealed class ServerHost : IAsyncDisposable
                     // loading timer and finish-loading reset are server-side
                     // state; NOTI487 is only emitted by dungeon_start during
                     // the initial CMD16 admission.
-                    var roomPacket = preparedRoom ?? WorldPackets.MoveTutorialDungeon(tutorialRun.Scene, nextRoom, tutorialRun.Mission);
+                    var roomPacket = preparedRoom ?? WorldPackets.RevisitDungeonRoom(tutorialRun.Scene, nextRoom, tutorialRun.Mission);
                     await Send(roomPacket.Class, roomPacket.Id, roomPacket.Body);
                     tutorialRun.AwaitRoomLoad(_time.GetUtcNow().ToUnixTimeMilliseconds(), requestSequence);
                     Log($"TUTORIAL_MOVE accepted uid={account.Id} from={from.X},{from.Y} to={move.X},{move.Y} map={nextRoom.MapId} monsters={nextRoom.Monsters.Count} enemyCount={nextRoom.EnemiesRemaining}");
@@ -7383,8 +7841,19 @@ internal sealed class ServerHost : IAsyncDisposable
                             gmResultRank = gmAmount < 0 ? null : (byte)gmAmount;
                             await GmMessage(gmResultRank.HasValue ? $"Clear rank points: {gmResultRank}" : "Clear rank override off");
                             break;
-                        case NativeGmOperation.SetHp when tutorialRun?.Current.Loaded==true:
-                            // 0828 NOTI136 resolves the world UID to its actor and applies the signed HP field.
+                        case NativeGmOperation.SetHp:
+                            if (!(tutorialRun is {Current.Loaded:true,ClearNotificationSent:false} ||
+                                deathTowerRun is {LoadingDue:null,Defeated:false,Settlement:null} ||
+                                bossTowerRun is {LoadingDue:null,ResultDue:null,Paid:false} ||
+                                bloodRun is {EntryCommitted:true,LoadingDue:null,Victory:false} ||
+                                altarRun is {Loaded:true,EndType:<0} ||
+                                tournamentRun is {Loaded:true,SettlementPhase:0} ||
+                                partyVisit is Guid hpVisit && selectedAuthority.InLoadedPartyRoom(hpVisit)))
+                            {
+                                await GmMessage("sethp requires a loaded dungeon room.");
+                                break;
+                            }
+                            // NOTI136 updates the HP value associated with the requesting world UID.
                             using(var hpNotice=new PacketWriter())
                             {
                                 hpNotice.U16(worldUid); hpNotice.I32(gmAmount);
@@ -7453,7 +7922,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             else if (tutorialRun?.Merchant?.GmChangeNpc(gmAmount) is { } npcPacket)
                             {
                                 await Send(npcPacket.Class,npcPacket.Id,npcPacket.Body);
-                                if (tutorialRun.ClearNotificationSent && tutorialRun.Merchant.OpenStock(activeCharacter.Character.Id,_store.SecretShopEvent) is { } menu)
+                                if (tutorialRun.Merchant.OpenStock(activeCharacter.Character.Id,_store.SecretShopEvent) is { } menu)
                                     await Send(menu.Class,menu.Id,menu.Body);
                             }
                             break;
@@ -7469,7 +7938,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             activeCharacter = gmMissions.Owner;
                             if(gmMissions.Error==4) await GmMessage("Inventory full. Free space and claim the mission again.");
                             foreach (int slot in gmMissions.Slots) await SendInventorySource(activeCharacter.State,0,(short)slot);
-                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,NativePvpMissionBook.Packet(gmMissions.Missions));
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_MISSION_LIST,settings.PvpMissions.Packet(gmMissions.Missions));
                             if(gmMissions.Cleared) await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_PVP_RECORD,
                                 activeCharacter.Character.PvpRecord.Packet(settings.PvpGrades));
                             break;
@@ -7531,7 +8000,19 @@ internal sealed class ServerHost : IAsyncDisposable
                             break;
                         case NativeGmOperation.ItemSeed:
                             var seeds=NativeItemCatalog.For(settings.Archive);
-                            if(!seeds.Contains(gmAmount) || seeds.Get(gmAmount).Stackable) {await GmMessage("Specify an equipment ID and seed");break;}
+                            if (!seeds.Contains(gmAmount)) { await GmMessage("Unknown item ID"); break; }
+                            var seedDefinition = seeds.Get(gmAmount);
+                            if (seedDefinition.Stackable)
+                            {
+                                if (seedDefinition.InventoryCategory != 3 && gmAmount!=2 || selectedAuthority.InTrade)
+                                { await GmMessage("Select a material outside trade"); break; }
+                                var refill = _store.GmTopUpMaterial(activeCharacter.Character, settings, seedDefinition, gmSecond);
+                                activeCharacter = refill.Owner;
+                                if (refill.Slot >= 0) await SendInventorySource(activeCharacter.State, 0, checked((short)refill.Slot));
+                                else if(gmAmount==2) await GmMessage($"Win points already at {activeCharacter.State.WinPoints}");
+                                else await GmMessage($"Need one unlocked stack and a higher total up to {seedDefinition.StackLimit}");
+                                break;
+                            }
                             var sampledGrades=settings.EquipmentGradeSamples.GradesForSeed(gmSecond);
                             await GmMessage(sampledGrades.Length==1 ? $"Equipment {gmAmount}, seed {gmSecond}: grade {sampledGrades[0]+1}/5"
                                 : $"Seed {gmSecond} has no unique grade in the active PVF sample table");
@@ -7630,7 +8111,7 @@ internal sealed class ServerHost : IAsyncDisposable
                             if (settings.Quests.Find(gmAmount) is not { Grade: not 7 }) break;
                             var gmResult = acceptQuest
                                 ? _store.ChangeQuest(account.Id, activeCharacter.Character.Id, settings.Templates[activeCharacter.Character.Job],
-                                    settings.Archive, settings.Quests, gmQuest)
+                                    settings.Archive, settings.Quests, gmQuest, gmAccept:true)
                                 : _store.UpdateQuestTrigger(account.Id, activeCharacter.Character.Id, settings.Templates[activeCharacter.Character.Job],
                                     settings.Archive, settings.Quests, gmQuest, gmReady: true);
                             activeCharacter = gmResult.Loaded;
@@ -7693,8 +8174,21 @@ internal sealed class ServerHost : IAsyncDisposable
                             var grant = _store.GmAddItem(activeCharacter.Character, settings, gmAmount, gmOperation == NativeGmOperation.DirtyItem);
                             activeCharacter = grant.Owner;
                             foreach (int slot in grant.Slots)
-                                await SendInventorySource(activeCharacter.State, grant.Space, checked((short)slot));
-                            if (grant.Slots.Length == 0) Log($"GM_ITEM rejected account={account.Id} item={gmAmount}");
+                            {
+                                if (grant.Space != 7)
+                                {
+                                    await SendInventorySource(activeCharacter.State, grant.Space, checked((short)slot));
+                                    continue;
+                                }
+                                var grantedPet = activeCharacter.State.Items.Single(i => i.Location == "creature" && i.Slot == slot);
+                                if (grantedPet.Creature is { Egg: false })
+                                    await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CREATURE_ITEM_LIST,
+                                        WorldPackets.CreatureDetails(activeCharacter.State, settings.Archive, slot));
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+                                    WorldPackets.CreatureFeedList(activeCharacter.State, slot));
+                            }
+                            if(grant.Mailed) _worldSessions.PublishMail(account.Id,activeCharacter.Character.Id);
+                            else if (grant.Slots.Length == 0) Log($"GM_ITEM rejected account={account.Id} item={gmAmount}");
                             break;
                         case NativeGmOperation.ShowSpeeds:
                             var stats = activeCharacter.State.Stats;
@@ -7728,14 +8222,18 @@ internal sealed class ServerHost : IAsyncDisposable
                                 selectedAuthority.PublishGuildInfo(activeCharacter.State.GuildId);
                             }
                             break;
-                        case NativeGmOperation.WearEquipment when gmAmount is >= 11 and <= 22 && gmSecond > 0:
-                            activeCharacter = _store.GmWearEquipment(activeCharacter.Character, settings, gmAmount, gmSecond);
+                        case NativeGmOperation.WearEquipment when gmAmount is >= 10 and <= 22 && gmSecond > 0:
+                            short wearSlot=checked((short)(gmAmount==10 ? 11 : gmAmount));
+                            activeCharacter = _store.GmWearEquipment(activeCharacter.Character, settings, wearSlot, gmSecond);
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
-                                InventoryPackets.UpdatedSlot(activeCharacter.State, new(3, (short)gmAmount, 0)));
+                                InventoryPackets.UpdatedSlot(activeCharacter.State, new(3, wearSlot, 0)));
                             break;
                         case NativeGmOperation.Avatar when !selectedAuthority.InTrade:
-                            activeCharacter = _store.GmGiveAvatar(activeCharacter.Character, settings, gmAmount, gmSecond, gmThird);
-                            await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_ITEM_LIST, WorldPackets.AvatarList(activeCharacter.State));
+                            var outfit = _store.GmGiveAvatar(activeCharacter.Character, settings, gmAmount, gmSecond, gmThird);
+                            activeCharacter = outfit.Owner;
+                            if (outfit.Slot >= 0)
+                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+                                    WorldPackets.AvatarList(activeCharacter.State, outfit.Slot));
                             break;
                         case NativeGmOperation.WarRoomList:
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_WARROOM_INFO, selectedAuthority.WarRoomList(settings.WarRooms));
@@ -7766,7 +8264,17 @@ internal sealed class ServerHost : IAsyncDisposable
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, SelectedUserInfo(1, settings, channel));
                             break;
                         case NativeGmOperation.EquipPet or NativeGmOperation.EvolvePet when !selectedAuthority.InTrade:
-                            activeCharacter = _store.GmSelectPet(activeCharacter.Character, settings, gmOperation, gmAmount, gmSecond);
+                            var petChange = _store.GmSelectPet(activeCharacter.Character, settings, gmOperation, gmAmount, gmSecond);
+                            activeCharacter = petChange.Owner;
+                            if (gmOperation==NativeGmOperation.EvolvePet)
+                            {
+                                if (petChange.EvolvedSpecies==0)
+                                {
+                                    await GmMessage("Check equipped pet, level and path. //creature evolution <species> <level>");
+                                    break;
+                                }
+                                await NotifyCreatureEvolution(petChange.EvolvedSpecies,activeCharacter.State);
+                            }
                             await SendInventorySource(activeCharacter.State,7,0);
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_CREATURE_ITEM_LIST, WorldPackets.CreatureDetails(activeCharacter.State, settings.Archive));
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, SelectedUserInfo(1, settings, channel));
@@ -7781,7 +8289,13 @@ internal sealed class ServerHost : IAsyncDisposable
                             account = account with { Age = (byte)gmAmount };
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, SelectedUserInfo(0, settings, channel));
                             break;
-                        case NativeGmOperation.PvpGrade when gmAmount is >= 0 and <= 34:
+                        case NativeGmOperation.PvpGrade:
+                            if(gmAmount is <0 or >NativePvpGrades.MaximumDisplayGrade ||
+                                gmAmount!=0 && settings.PvpGrades.Range(gmAmount).Next==0)
+                            {
+                                await GmMessage($"PvP rank {gmAmount} unavailable (0-{NativePvpGrades.MaximumDisplayGrade}).");
+                                break;
+                            }
                             activeCharacter = _store.GmSetPvpGrade(activeCharacter.Character, settings, (byte)gmAmount);
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_PVP_RECORD, activeCharacter.Character.PvpRecord.Packet(settings.PvpGrades));
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, SelectedUserInfo(0, settings, channel));
@@ -7797,14 +8311,13 @@ internal sealed class ServerHost : IAsyncDisposable
                             }
                             break;
                         case NativeGmOperation.Luck when gmAmount <= 100000:
-                        case NativeGmOperation.ExpertExp:
                             activeCharacter = _store.GmChangeBalance(activeCharacter.Character, settings, gmOperation, gmAmount);
-                            if (gmOperation == NativeGmOperation.ExpertExp)
-                            {
-                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_EXPERT_JOB_INFO, WorldPackets.Profession(activeCharacter.State, settings.ExpertJobs));
-                                await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_SKILLINFO, WorldPackets.Skills(activeCharacter, settings.Skills));
-                            }
                             await Send(0, (ushort)NotificationType.ENUM_NOTIPACKET_USERINFO, SelectedUserInfo(1, settings, channel));
+                            break;
+                        case NativeGmOperation.ExpertExp:
+                            var expert = _store.GmExpertExperience(activeCharacter.Character, settings, gmAmount);
+                            activeCharacter = expert.Owner;
+                            await SendExpertProgress(NativeExpertProgressNotice.Create(selectedAuthority.SelectionId, activeCharacter, expert.Progress, settings));
                             break;
                         case NativeGmOperation.MileageShop:
                             gmMileageShop=!gmMileageShop;
@@ -7814,8 +8327,10 @@ internal sealed class ServerHost : IAsyncDisposable
                             activeCharacter=_store.GmPcRoomDay(activeCharacter.Character,settings);
                             selectedAuthority.UpdateWorldView(activeCharacter,visibleValues,peerNetwork);
                             contractEnds[12]=activeCharacter.Character.PcRoomUntil;
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_FATIGUE,WorldPackets.Fatigue(activeCharacter.State));
                             await SendContractNotice(new(12,checked((int)(contractEnds[12]-_time.GetUtcNow().ToUnixTimeSeconds()))));
                             await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(0,settings,channel));
+                            await Send(0,(ushort)NotificationType.ENUM_NOTIPACKET_USERINFO,SelectedUserInfo(1,settings,channel));
                             await GmMessage("PC room account benefit active for one day");
                             break;
                         case NativeGmOperation.PcRealm:

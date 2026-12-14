@@ -14,7 +14,7 @@ internal sealed class NativePvpMissionBook
     internal static NativePvpMissionBook For(NativePvfArchive archive) => Books.GetValue(archive, a => new(a));
 
     private sealed record Combo(ushort Current, ushort Target, (int ItemId,int Count)[] Rewards);
-    private sealed record Row(int Id, int Kind, bool Daily, int Previous, int MinRank, int EndRank,
+    private sealed record Row(int Id, int Kind, string Condition, bool Daily, int Previous, int MinRank, int EndRank,
         int MinRate, int EndRate, int? Job, ushort Target, float Ratio, (int ItemId,int Count)[] Rewards,
         Dictionary<(int Job,int Growth), Combo> Combos);
 
@@ -42,7 +42,8 @@ internal sealed class NativePvpMissionBook
         _frequent = frequent[1..];
         _draws = casual[0];
         _casual = casual.Skip(1).Chunk(2).Select(x => (x[0],x[1])).ToArray();
-        foreach (var (id,name) in NativeCharacterInitialData.Index(archive,"pvp_mission/mission.lst"))
+        var index=NativeCharacterInitialData.Index(archive,"pvp_mission/mission.lst");
+        foreach (var (id,name) in index)
         {
             string path = "pvp_mission/"+name;
             var t = archive.Tokens(path);
@@ -62,6 +63,8 @@ internal sealed class NativePvpMissionBook
             }
             int kind=Num(At("[kind]")+1), rank=At("[rank range]"), rate=At("[rate range]",false);
             int previous=Num(At("[prev mission]")+1), cond=At("[condition]")+1;
+            if(previous!=-1 && !index.ContainsKey(previous))
+                throw new InvalidDataException($"{path} [prev mission] {previous} 未登记在 pvp_mission/mission.lst。");
             int job=At("[target character]",false), ratio=At("[difficulty_ratio]",false);
             int target=0;
             var combos=new Dictionary<(int,int),Combo>();
@@ -95,8 +98,9 @@ internal sealed class NativePvpMissionBook
                 };
                 rewards=Reward(At("[reward item]",false));
             }
-            if(id is <=0 or >=256 || kind is <=0 or >35) throw new InvalidDataException(path);
-            _rows.Add(id,new(id,kind,t[At("[grade]")+1].Text=="[daily]",previous,Num(rank+1),Num(rank+2),
+            if(id is <=0 or >=256 || kind is <=0 or >35)
+                throw new InvalidDataException($"{path} 决斗任务编号须为 1–255、类别须为 1–35，实际编号 {id}、类别 {kind}。");
+            _rows.Add(id,new(id,kind,t[cond].Text!,t[At("[grade]")+1].Text=="[daily]",previous,Num(rank+1),Num(rank+2),
                 rate<0?-1:Num(rate+1),rate<0?-1:Num(rate+2),job<0?null:NativeJobIds.FromTag(t[job+1].Text!),
                 checked((ushort)target),ratio<0?0:t[ratio+1].ScanFloat(path),rewards,combos));
         }
@@ -112,9 +116,16 @@ internal sealed class NativePvpMissionBook
             .ToDictionary();
         int grade=role.Character.PvpRecord.Grade, rate=10*BitOperations.PopCount((uint)saved.History&1023u);
         bool Eligible(Row r) => (!r.Job.HasValue || r.Job==job.Item1) && (r.MinRank==-1 || grade>=r.MinRank && grade<r.EndRank)
-            && (r.MinRate==-1 || rate>=r.MinRate && rate<r.EndRate) && (r.Daily || !saved.Cleared.Contains(r.Id))
-            && (r.Previous<0 || saved.Cleared.Contains(r.Previous)) && (r.Combos.Count==0 || r.Combos.ContainsKey(job))
-            && (r.Kind!=27 || saved.Within==r.Id);
+            && (r.MinRate==-1 || rate>=r.MinRate && rate<r.EndRate) && (r.Combos.Count==0 || r.Combos.ContainsKey(job))
+            && (r.Condition switch {
+                "[move_channel_total]" => !saved.Cleared.Contains(r.Id) && r.Previous!=-1 && !saved.Cleared.Contains(r.Previous)
+                    && !slots.ContainsKey(7) && !slots.ContainsKey(27) && saved.Within==0,
+                "[within]" => saved.Within==r.Id && !saved.Cleared.Contains(r.Id),
+                "[remainS HP]" or "[remains HP]" => !saved.Cleared.Contains(r.Id),
+                "[join]" or "[winning count]" or "[kill count]" or "[move_channel]" or "[combo clear]" =>
+                    !saved.Cleared.Contains(r.Id) && (r.Previous==-1 || saved.Cleared.Contains(r.Previous)),
+                _ => true
+            });
         void Add(Row r)
         {
             if(slots.ContainsKey(r.Kind) || !Eligible(r)) return;
@@ -138,6 +149,17 @@ internal sealed class NativePvpMissionBook
         return slots;
     }
 
+    internal WorldPvpMissions OnSelection(LoadedCharacter role,long dayStart)
+    {
+        var saved=role.State.PvpMissions ?? new(0,0,0,0,[]);
+        bool fresh=saved.Active.Count==0 && saved.Cleared.Length==0;
+        var selected=saved with {Active=Select(role,saved,false)};
+        if(fresh || role.State.FatigueDayStartUtc<dayStart)
+            return selected with {Active=Select(role,selected,true)};
+        return selected.Active.Count==saved.Active.Count && selected.Active.All(p=>saved.Active.TryGetValue(p.Key,out var old) && old==p.Value)
+            ? saved : selected;
+    }
+
     internal (int Xp,(int ItemId,int Count)[] Items) Reward(int id,LocalCharacter role)
     {
         var row=_rows[id]; var items=row.Combos.Count==0?row.Rewards:row.Combos[((int)role.Job,role.FirstGrowType)].Rewards;
@@ -146,15 +168,17 @@ internal sealed class NativePvpMissionBook
         return (checked((int)(experience*(double)row.Ratio)),items);
     }
     internal bool IsDaily(int id) => _rows[id].Daily;
+    internal bool HasClearedStealingMission(WorldPvpMissions saved) =>
+        saved.Cleared.Any(id => _rows.TryGetValue(id,out var mission) && mission.Kind==6);
 
-    internal static byte[] Packet(WorldPvpMissions saved)
+    internal byte[] Packet(WorldPvpMissions saved)
     {
         using var w=new PacketWriter(); w.Byte(checked((byte)saved.Active.Count));
         foreach(var (kind,slot) in saved.Active.OrderBy(x=>x.Key))
         {
             w.U16(checked((ushort)slot.Id));
             w.U16(kind==27 ? (ushort)BitOperations.PopCount((uint)slot.Current&31u) : slot.Current);
-            w.U16(slot.Target);
+            w.U16(kind is 27 or 31 or 32 ? slot.Target : _rows[slot.Id].Target);
         }
         var flags=new byte[32];
         foreach(int id in saved.Cleared) if(id is >0 and <256) flags[id/8]|=(byte)(1<<(id%8));
@@ -170,7 +194,7 @@ internal sealed partial class LocalStore
         using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
         var owner=LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
         var saved=owner.State.PvpMissions ?? new(0,0,0,0,[]);
-        var book=NativePvpMissionBook.For(resources.Archive);
+        var book=resources.PvpMissions;
         if(op==NativeGmOperation.ResetMissionList) saved=new(0,0,0,0,[]);
         var active=book.Select(owner,saved,false);
         if(op==NativeGmOperation.DailyMissions) active=book.Select(owner,saved with {Active=active},true);

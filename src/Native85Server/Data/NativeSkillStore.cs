@@ -149,6 +149,7 @@ internal sealed partial class LocalStore
         var slots = loaded.State.Skills.ToDictionary(skill => (int)skill.Slot);
         var ownedSkills = slots.Values.Where(skill => NativeSkillCatalog.SlotGroup(skill.Slot) != 4);
         var changes = new List<WorldSkill>(); int sp = loaded.State.Sp, sfp = loaded.State.Sfp;
+        bool fair = loaded.State.DungeonSkillData != null;
         IReadOnlyDictionary<byte, int>? mandatory = null;
         foreach (var entry in request.Entries)
         {
@@ -166,6 +167,8 @@ internal sealed partial class LocalStore
             }
             var skill = catalog.Find(loaded.Character.Job, entry.Id);
             if (skill == null) return Reject(21, entry.Id, entry.Kind == 1 ? (byte)19 : (byte)0);
+            if (entry.Kind == 1 && fair && (skill.Group == 4 || loaded.Character.PvpRecord.Grade <= 9))
+                return Reject(21, entry.Id, 7);
             var rules = skill.Learning;
             int first = loaded.Character.FirstGrowType, second = loaded.Character.SecondGrowType;
             var ownedSkill = skill.FindOwnedSlot(slots,checkExtensionBeforeGroup:!preview);
@@ -187,7 +190,9 @@ internal sealed partial class LocalStore
                 if (skill.Group == 4 || NativeExpertJobCatalog.For(archive).IsGivenSkill(loaded.State.ExpertJobType, entry.Id))
                     return Reject(91, entry.Id, 7);
                 int remaining = oldLevel - amount;
-                mandatory ??= NativeCharacterSkillGrants.For(archive).Mandatory(loaded);
+                mandatory ??= fair ? NativeFairSkillRules.For(archive).FreeLevels(loaded.Character)
+                    : NativeCharacterSkillGrants.For(archive).Mandatory(loaded);
+                if (mandatory == null) return Reject(21, entry.Id, 19);
                 if (remaining < mandatory.GetValueOrDefault(entry.Id)) return Reject(21, entry.Id, 7);
                 foreach (var owned in ownedSkills)
                 {
@@ -206,8 +211,14 @@ internal sealed partial class LocalStore
             int effectiveLevel = loaded.Character.Level + loaded.Character.ContractSkillLevels;
             if (rules.IsStealable(first, second))
             {
-                if (loaded.State.ClearedQuests[355] != 1) return Reject(18, entry.Id);
+                if (loaded.State.ClearedQuests[355] != 1 && (loaded.State.PvpMissions is not { } missions ||
+                    !NativePvpMissionBook.For(archive).HasClearedStealingMission(missions))) return Reject(18, entry.Id);
                 effectiveLevel -= rules.StealLevelPenalty;
+            }
+            if (fair)
+            {
+                if (rules.RequiredRank > loaded.Character.PvpRecord.Grade) return Reject(18, entry.Id);
+                effectiveLevel = CharacterDisplayRules.RevisedLevel;
             }
             if (!rules.CanLearn(effectiveLevel, first, second, target)) return Reject(18, entry.Id);
             foreach (var prerequisite in rules.Prerequisites)

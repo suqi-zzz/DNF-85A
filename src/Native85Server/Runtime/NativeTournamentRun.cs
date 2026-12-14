@@ -13,6 +13,16 @@ internal sealed class NativeTournamentRun
     internal NativeDungeonDefinition Dungeon { get; }
     internal byte Difficulty { get; }
     internal ushort Map { get; }
+    internal NativeGroundItemRegistry Ground { get; } = new(NativeLibcRandom.Shared.GetRandInt(60000));
+    internal TutorialMonster Opponent
+    {
+        get
+        {
+            var fight=Matches[Round];
+            // ConsistTournament sets both the specific and random drop counts to one.
+            return new(fight.Id,fight.Level,fight.Role,100,0);
+        }
+    }
     internal (int X,int Y) Position { get; }
     private readonly int _seed;
     internal int Round { get; private set; }

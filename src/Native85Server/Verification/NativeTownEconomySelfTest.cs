@@ -50,6 +50,15 @@ internal static class NativeTownEconomySelfTest
                 $"profession-{job} buys the PVF-listed stackable and atomically debits gold");
 
             var boughtStack = bought.Loaded.State.Items.Single(item => item.Location == "main" && item.ItemId == goods.ItemId);
+            using var auditDb = new SqliteConnection($"Data Source={path}");
+            auditDb.Open();
+            using var audit = auditDb.CreateCommand();
+            audit.CommandText = """
+                CREATE TABLE sale_updates(slot INTEGER);
+                CREATE TRIGGER sale_touches AFTER UPDATE ON character_items
+                BEGIN INSERT INTO sale_updates VALUES(OLD.slot); END;
+                """;
+            audit.ExecuteNonQuery();
             var invalidBuy = store.BuyNpcItem(account.Id, role.Id, template, archive,
                 new((uint)goods.ItemId, 1, uint.MaxValue));
             Check(invalidBuy.Error == 17
@@ -62,6 +71,11 @@ internal static class NativeTownEconomySelfTest
             Check(sold.Error == 0 && sold.Loaded.State.Money == 100000 - buyPrice + sellPrice
                 && Reload(store, account.Id, role.Id, template, archive).State.Items.Single(item => item.ItemId == goods.ItemId).Count == 1,
                 $"profession-{job} sells with the PVF rate and persists the inventory debit");
+            audit.CommandText = "SELECT count(*) FROM sale_updates";
+            long updates = (long)audit.ExecuteScalar()!;
+            audit.CommandText = "DROP TRIGGER sale_touches; DROP TABLE sale_updates";
+            audit.ExecuteNonQuery();
+            Check(updates == 1, $"selling one item should update only that stack, observed {updates} writes");
 
             var beforeRepair = Reload(store, account.Id, role.Id, template, archive);
             var insertedRepairItem = LocalStore.InsertNativeItems(beforeRepair.State, [(repairDefinition!.Id, 1)], items).State;

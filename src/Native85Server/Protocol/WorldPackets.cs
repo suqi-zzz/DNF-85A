@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Native85Server.Data;
 using Native85Server.Runtime;
 
@@ -60,7 +61,7 @@ internal static class WorldPackets
         // list with this user. USERINFO creates the user record; NOTI24's
         // sub_5A9EA0 attaches its actor to the actual town scene.
         foreach (var packet in TownAreaEntry(loaded, uid, town, visibleValues)) packets.Add(packet);
-        Noti(NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,ExpandedEquip(uid, s, display));
+        Noti(NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,ExpandedEquip(uid, s, display, archive));
         using(var w=new PacketWriter()){w.I32(s.ClearedQuests.Length);w.Bytes(s.ClearedQuests);Noti(NotificationType.ENUM_NOTIPACKET_CLEAR_QUEST_LIST,w.ToArray());}
         Noti(NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST, QuestPackets.AcceptableList(loaded, quests));
         Noti(NotificationType.ENUM_NOTIPACKET_DUNGEON_PERMISSION, DungeonResultPackets.Permissions(s.DungeonPermissions ?? []));
@@ -118,7 +119,7 @@ internal static class WorldPackets
         // and UpgradeSeparate before the account byte and guild fields.
         InventoryPackets.CompactEquipment(w, s.Items.Where(item => item.Location == "equipment" && !item.Stackable)
             .Select(item => new EquipmentAppearance(item.Slot, item.ItemId, item.Attributes, item.AmplifyType != 0,
-                item.Avatar?.Expansion ?? 0, item.Avatar?.FullOverlay == true)), true, display.SuppressUpgrades);
+                item.Avatar?.Expansion ?? 0, item.Avatar?.FullOverlay == true, item.Forging, item.Avatar?.ClearAvatar ?? 0)), true, display.SuppressUpgrades);
         w.Byte(0);w.I32(s.GuildId);w.Byte(0); // account flag, guild, private-store permission
         var pet = s.EquippedCreature;
         w.I32(pet?.ItemId ?? 0); w.Dstr(pet?.Creature?.NameBytes ?? []); w.Byte((byte)(pet?.Creature?.Stomach > 0 ? 1 : 0));
@@ -150,7 +151,16 @@ internal static class WorldPackets
         // make_basic_info(mode=1) record: mode byte, member count, then UID.
         // The record itself starts with the u16 unique id.
         w.U16(uid);w.I32(display.RevisedExperience ?? s.Experience);
-        w.I32(s.Stats.Length+1);w.Bytes(s.Stats);w.Byte(s.Stamina);w.Byte(s.ExpandedEquipmentSlots);
+        var stats=s.Stats;
+        if(!display.RevisedExperience.HasValue && loaded.Character.InventoryPercent>0)
+        {
+            // CUser::make_charac_stat adds premium weight only to the outgoing snapshot.
+            stats=stats.ToArray();
+            uint basis=BinaryPrimitives.ReadUInt32LittleEndian(stats.AsSpan(58));
+            uint extra=unchecked(basis*(uint)loaded.Character.InventoryPercent)/100;
+            BinaryPrimitives.WriteUInt32LittleEndian(stats.AsSpan(58),unchecked(basis+extra));
+        }
+        w.I32(stats.Length+1);w.Bytes(stats);w.Byte(s.Stamina);w.Byte(s.ExpandedEquipmentSlots);
         WriteEquipmentList(w, s, "equipment", display);
         w.I32(s.VisibleCloneTitle(archive));w.Byte(unchecked((byte)s.SkillTreeIndex));
         for (int tree = 0; tree < 2; tree++)
@@ -206,7 +216,7 @@ internal static class WorldPackets
             w.I32(item.Avatar?.Remaining(DateTimeOffset.UtcNow.ToUnixTimeSeconds()) ?? item.WireAddInfo);
             w.Byte(InventoryPackets.AppearanceAttributes(item.Slot, item.Attributes, display.SuppressUpgrades));
             w.U16(checked((ushort)item.Durability)); // avatar_select
-            w.I32(0); // clear-avatar
+            w.I32(item.Avatar?.ClearAvatar ?? 0);
             w.I32(item.Enchantment);
             w.Byte(item.DisplayAmplifyType);
             w.U16(item.DisplayAmplifyValue);
@@ -242,18 +252,20 @@ internal static class WorldPackets
         return w.ToArray();
     }
 
-    internal static byte[] ExpandedEquip(ushort uid, WorldState state, CharacterDisplayRules display)
+    internal static byte[] ExpandedEquip(ushort uid, WorldState state, CharacterDisplayRules display, NativePvfArchive? archive)
     {
         using var w = new PacketWriter();
         w.U16(uid);
         w.Byte(state.ChannelEquipmentSet == 1 ? (byte)0 : (byte)1);
         WriteEquipmentList(w, state, "reserve_equipment", display);
-        w.I32(0);
+        // Each full list updates the same client-side clone title, including empty sets.
+        int title = state.VisibleCloneTitle(archive);
+        w.I32(title);
         for (byte slot = 2; slot <= 3; slot++)
         {
             w.Byte(slot);
             w.Byte(0);
-            w.I32(0);
+            w.I32(title);
         }
         return w.ToArray();
     }
@@ -341,7 +353,8 @@ internal static class WorldPackets
             w.Byte(checked((byte)scene.BossX)); w.Byte(checked((byte)scene.BossY));
             w.Byte(unchecked((byte)(scene.SealCell?.X??-1))); w.Byte(unchecked((byte)(scene.SealCell?.Y??-1)));
             w.Byte(0); // normal dungeon mode
-            w.Byte(0); // no ridable objects
+            w.Byte((byte)scene.Ridables.Length);
+            foreach(var obj in scene.Ridables) {w.Byte(obj.MapX);w.Byte(obj.MapY);}
             w.U16(checked((ushort)scene.TowerFloor)); w.Byte(11);
             w.Byte(0); // champion-break disabled by this PVF entry
             if (mission == null) { w.I32(-1); w.Zeros(3); }
@@ -376,6 +389,23 @@ internal static class WorldPackets
         return w.ToArray();
     }
 
+    private static void WriteMapHeader(PacketWriter w, TutorialScene scene, TutorialRoom room, DungeonMission? mission)
+    {
+        w.Byte(checked((byte)room.X)); w.Byte(checked((byte)room.Y));
+        w.Byte(0); // completed_ selects the layered grid, independently of combat or a return visit.
+        w.I32(room.Seed);
+        w.Byte(scene.HellDifficulty); w.Byte(scene.HellEvent); w.I32(mission?.Resource(room) ?? -1);
+    }
+
+    internal static NativePacket RevisitDungeonRoom(TutorialScene scene, TutorialRoom room, DungeonMission? mission)
+    {
+        using var w = new PacketWriter();
+        WriteMapHeader(w, scene, room, mission);
+        w.Byte(0); // Reuse the client's room, including passive objects and ground UIDs.
+        WriteRidables(w,scene,room); w.Byte(255);
+        return new NativePacket(0, (ushort)NotificationType.ENUM_NOTIPACKET_START_MAP, w.ToArray());
+    }
+
     internal static byte[] TutorialMap(TutorialScene scene, TutorialRoom room, DungeonMission? mission = null)
     {
         int mapX = room.X; int mapY = room.Y; int mapId = room.MapId;
@@ -397,13 +427,7 @@ internal static class WorldPackets
         // monster rows. Map art, tiles, and NPC scripts remain client-owned.
         using (var w = new PacketWriter())
         {
-            w.Byte(checked((byte)mapX)); w.Byte(checked((byte)mapY));
-            // MapInfo::completed_ selects a layered-map table, not the
-            // cleared state. This tutorial uses only the ordinary map grid.
-            // Client sub_58A7C0 @0x58AB71 branches on this byte.
-            w.Byte(0);
-            w.I32(room.Seed);
-            w.Byte(scene.HellDifficulty); w.Byte(scene.HellEvent); w.I32(mission?.Resource(room) ?? -1);
+            WriteMapHeader(w, scene, room, mission);
             w.Byte(1); // PVF MapInfo::map_clearable defaults true
             w.U16(checked((ushort)mapId)); w.Byte(checked((byte)room.Monsters.Count));
             foreach (var pair in room.Monsters.OrderBy(x => x.Key))
@@ -437,10 +461,17 @@ internal static class WorldPackets
                 w.U16(groundItem.AmplifyValue);
             }
             w.Byte(scene.HellDifficulty==0 ? (byte)0 : (byte)1);
-            w.Byte(0); // no currently visible ridable objects
+            WriteRidables(w,scene,room);
             w.Byte(255); // ordinary single-member dungeon seat sentinel
             return w.ToArray();
         }
+    }
+
+    private static void WriteRidables(PacketWriter w,TutorialScene scene,TutorialRoom room)
+    {
+        var visible=room.Ridables.Where(o=>room.Visible(o,scene.RegenerateRidables)).ToArray();
+        w.Byte((byte)visible.Length);
+        foreach(var o in visible) { w.I32(o.X);w.I32(o.Y);w.I32(o.Id);w.I32(o.Team); }
     }
 
     internal static int TutorialMapId(TutorialScene scene, int mapX, int mapY)
@@ -635,7 +666,7 @@ internal static class WorldPackets
         w.I32(0); // Chronicle value
         if (item?.RandomOptions is { } options) options.Write(w);
         else w.Byte(0);
-        w.Byte(0);w.Byte(0);w.U16(item?.GrowthProgress ?? 0);w.Byte(item?.GrowthFatigue ?? 0);
+        w.Byte(item?.Forging ?? 0);w.Byte(0);w.U16(item?.GrowthProgress ?? 0);w.Byte(item?.GrowthFatigue ?? 0);
     }
     internal static void WriteChronicle(PacketWriter w,WorldItem? item)
     {

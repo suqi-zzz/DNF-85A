@@ -12,6 +12,28 @@ internal static class NativeVendingSelfTest
         using var settings=new NativePvfResources(source.Path,1);
         var archive=settings.Archive;
         var store=new LocalStore(Path.Combine(directory,"native85.db"));
+        var buyer=store.Login("black-diamond",20,1);
+        var starter=settings.Templates[0];
+        Check(store.Create(buyer,"DiamondVip"u8.ToArray(),starter)==0);
+        var vip=store.Characters(buyer.Id).Single();
+        var offer=NativeCeraCatalog.For(archive).Goods[10207];
+        Check(offer.Gold==1 && offer.Cera==0);
+        var funded=store.PickupMonsterGold(buyer.Id,vip.Id,starter,archive,offer.Gold);
+        NativeCeraBuyRequest order=new(0,0,[],[new(0,0,10207,[],[])]);
+        var purchase=store.BuyCeraItems(buyer.Id,vip.Id,starter,archive,order,"diamond");
+        if(purchase.Lines.Single().Error!=0) throw new InvalidDataException($"10207 checkout error {purchase.Lines.Single().Error}");
+        Check(store.BuyCeraItems(buyer.Id,vip.Id,starter,archive,order,"diamond").Replayed);
+        Check(purchase.ActivatedContracts.SingleOrDefault() is {Type:12,Seconds:2592000} &&
+            purchase.Loaded.State.Items.All(i=>i.ItemId!=690017004) && purchase.Wallet.Cera==0 &&
+            purchase.Loaded.State.Money==funded.Loaded.State.Money-offer.Gold);
+        var vipState=store.LoadCharacter(buyer.Id,vip.Id,starter,archive);
+        Check(vipState.Character.PcRoomUntil==purchase.Loaded.Character.PcRoomUntil && vipState.State.Items.All(i=>i.ItemId!=690017004) &&
+            vipState.State.MaximumFatigue==188 && vipState.Character.InventoryPercent==20);
+        var gift=store.PickupMonsterStackable(buyer.Id,vip.Id,starter,archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(690017004),1,0));
+        var used=store.OpenBooster(vip,settings,(ushort)gift.DestinationSlot,true,new Dictionary<int,long>(),BitConverter.GetBytes(gift.DestinationSlot));
+        Check(used.Error==0 && used.Owner!.Character.PcRoomUntil==vipState.Character.PcRoomUntil+2592000);
+        Console.WriteLine("PASS 10207 direct 30-day activation, replay, reload and legacy box renewal");
         var account=store.Login("aura-bonus",20,1);
         var template=settings.Templates[0];
         Check(store.Create(account,"AuraBonus"u8.ToArray(),template)==0);
@@ -27,14 +49,54 @@ internal static class NativeVendingSelfTest
         var experience=NativeGlobalEffectRule.Read(archive,effectItem).Single();
         effects.Reserve([experience,new(1,1.5f,60),new(4,2f,60),new(3,1.0625f,60)],role.Name,now-6);
         var plan=new NativeSoloClearPlan(report,0);
-        var gmPc=store.GmPcRoomDay(role,settings);
-        var pcReward=plan.GenerateMember(run,result,gmPc,channel,settings,store.MonsterRewards,store.ClearRewardEvents,
-            store.CharacterManage(account.Id,settings.CharacterManage),1,pcRoom:gmPc.Character.PcRoomUntil>now);
-        Check(pcReward.Special is {Gold:0});
+        var currentPc=store.GmPcRoomDay(role,settings);
+        uint Weight(LoadedCharacter player,NativePvfResources rules,bool revised=false)=>
+            BitConverter.ToUInt32(WorldPackets.Detail(player,1,display:new(false,revised ? 1 : null),archive:rules.Archive),13+58);
+        uint basis=BitConverter.ToUInt32(owner.State.Stats,58);
+        Check(basis>0 && Weight(currentPc,settings)==basis+basis*20/100 && Weight(currentPc,settings,true)==basis);
+        Check(BitConverter.ToUInt32(currentPc.State.Stats,58)==basis);
+        var currentReward=plan.GenerateMember(run,result,currentPc,channel,settings,store.MonsterRewards,store.ClearRewardEvents,
+            store.CharacterManage(account.Id,settings.CharacterManage),1,pcRoom:currentPc.Character.PcRoomUntil>now);
+        Check(currentReward.Special is {Gold:0});
         NativeClearExperienceResult Award(float rate) => plan.GenerateMember(run,result,owner,channel,settings,
             store.MonsterRewards,store.ClearRewardEvents,store.CharacterManage(account.Id,settings.CharacterManage),1,
             globalExperience:rate).Experience;
         var ordinary=Award(0);
+        Check(currentPc.State.MaximumFatigue==188 && currentPc.Character.AdvantageExperience==5 &&
+            currentReward.Experience.Components[6]==ordinary.BaseAfterDeathPenalty/20 &&
+            currentReward.Experience.Total==ordinary.Total+ordinary.BaseAfterDeathPenalty/20);
+        const string premium="etc/premiumlist_new.etc";
+        var entries=archive.Tokens(premium);
+        int lastType=Enumerable.Range(0,entries.Count-1).Last(i=>entries[i].Text=="[type]" && entries[i+1].Integer==12);
+        var revised=archive.Read(premium);
+        foreach(var (tag,rate) in new[]{("[fatigue]",50u),("[exp]",10u),("[inventory limit]",35u)})
+        {
+            int field=Enumerable.Range(lastType,entries.Count-lastType).First(i=>entries[i].Text==tag);
+            NativePvfFixture.ChangeToken(archive,premium,entries[field+1],rate,revised);
+        }
+        string updatedPath=Path.Combine(directory,"pc-benefits.pvf");
+        NativePvfFixture.Write(archive,updatedPath,new Dictionary<string,byte[]>{[premium]=revised});
+        using(var updated=new NativePvfResources(updatedPath,2))
+        {
+            var gmPc=store.RefreshContractSkills(role,updated);
+            Check(Weight(gmPc,updated)==basis+basis*35/100);
+            var updatedRun=NativeNetworkRecoverySelfTest.CompletedLorien(updated.Archive);
+            var pcReward=plan.GenerateMember(updatedRun,NativeDungeonResult.FromCompletedRun(updatedRun,updated.Ranks,report),
+                gmPc,channel,updated,store.MonsterRewards,store.ClearRewardEvents,
+                store.CharacterManage(account.Id,updated.CharacterManage),1,pcRoom:gmPc.Character.PcRoomUntil>now);
+            Check(gmPc.State.MaximumFatigue==234 && store.LoadCharacter(account.Id,role.Id,template,updated.Archive).State.MaximumFatigue==234);
+            Check(pcReward.Experience.Components[6]==ordinary.BaseAfterDeathPenalty/10 &&
+                pcReward.Experience.Total==ordinary.Total+ordinary.BaseAfterDeathPenalty/10);
+            Console.WriteLine($"PASS PC room fatigue 188/234 and clear EXP 5/10, PVF {updated.Archive.ContentHash}");
+        }
+        Check(store.RefreshContractSkills(role,settings).State.MaximumFatigue==188);
+        var afterExpiry=new LocalStore(Path.Combine(directory,"native85.db"),
+            new NativeNetworkRecoverySelfTest.ManualTime(currentPc.Character.PcRoomUntil*1000));
+        var expired=afterExpiry.RefreshContractSkills(role,settings);
+        Check(Weight(expired,settings)==basis);
+        Check(expired.Character.PcRoomUntil==0 && expired.Character.AdvantageExperience==0 &&
+            expired.State.MaximumFatigue==owner.State.MaximumFatigue && expired.State.Fatigue==owner.State.Fatigue);
+        Console.WriteLine("PASS PC room expiration restores base fatigue and removes EXP bonus");
         var enhanced=Award(effects.Value(2));
         Check(enhanced.BaseAfterDeathPenalty>0 && enhanced.EventType==4 &&
             enhanced.Total==ordinary.Total+(uint)(enhanced.BaseAfterDeathPenalty*experience.Value));
@@ -264,7 +326,8 @@ internal static class NativeVendingSelfTest
         using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
         db.Open(); using var cmd=db.CreateCommand();
         using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
-        using var log=new StringWriter(); await using var host=new ServerHost(archive,directory,log);
+        var noticeClock=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        using var log=new StringWriter(); await using var host=new ServerHost(archive,directory,log,noticeClock);
         var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await client.Login(account.Login); await client.Select();
@@ -287,7 +350,30 @@ internal static class NativeVendingSelfTest
         await client.Write(frame); await client.Send(13,[]); await client.ReadUntil(1,13);
         var state=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         Check(state.Items.Single(i=>i.ItemId==material).Count==1 && state.Items.Single(i=>i.Location=="main" && i.Slot==slot).Count==before+7);
+        int prior=client.Seen.Count;
+        noticeClock.Advance(5100);
+        for(int i=0;i<2;i++){ await client.Send(439,[]);await client.ReadUntil(1,439); }
+        Check(!client.Seen.Skip(prior).Any(p=>p.Class==0 && p.Id==86 && p.Body[0]==3));
+        Check(client.Seen.Skip(prior).Count(p=>p.Class==0 && p.Id==12 &&
+            p.Body.AsSpan().IndexOf("Vending"u8)>=0 && p.Body.AsSpan().IndexOf("7"u8)>=0)==1);
         Console.WriteLine("PASS vending: machine and group from PVF, altered prize, wrong material, rollback, same-frame retry, packed item and replay");
+        using(var rules=new NativePvfResources(pvf,1))
+        {
+            var prize=NativeItemCatalog.For(archive).Get(3055);
+            Check(store.GmTopUpMaterial(role,rules,prize,prize.StackLimit).Slot==slot);
+            var overflow=client.Encode(215,Request((ushort)purchased.DestinationSlot));
+            await client.Write(overflow);
+            var delivered=new PacketReader((await client.ReadUntil(1,215)).Body);
+            if(delivered.Byte()!=1 || delivered.U16()!=purchased.DestinationSlot || delivered.I32()!=0 ||
+                delivered.I32()!=3055 || delivered.I32()!=7 || delivered.I32()!=-1 || delivered.I32()!=0 || delivered.U16()!=0)
+                throw new InvalidDataException("vending prize changed or rejected on stack overflow");
+            await client.Write(overflow); await client.Send(13,[]);await client.ReadUntil(1,13);
+            var paid=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+            Check(paid.Items.Single(i=>i.ItemId==3055).Count==prize.StackLimit && !paid.Items.Any(i=>i.ItemId==material));
+            Check(store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false)
+                .Rows.Count(m=>m.Item is {ItemId:3055,Count:7})==1);
+            Console.WriteLine("PASS vending overflow: original prize mailed once, full stack retained");
+        }
         const string titleMachine="etc/pcroom4.vm";
         const int title=26526;
         var titleTokens=source.Tokens(titleMachine);

@@ -19,6 +19,7 @@ internal sealed record NativeDungeonMaze(int Index, int Width, int Height,
     IReadOnlyList<NativeDungeonClearCondition> ClearConditions)
 {
     internal bool EscapeHell { get; init; }
+    internal NativeRidableTable? Ridables { get; init; }
     internal void RequireCoordinateLayout()
     {
         if (Width is < 1 or > 255 || Height is < 1 or > 255 || Grids.Count != checked(Width * Height)
@@ -61,6 +62,9 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
     internal IReadOnlyList<NativeDungeonAssignedObjectItems> SpecialPassiveObjectItems { get; init; } = [];
     internal IReadOnlyList<NativeBossRoomHunt> BossRoomHunts { get; init; } = [];
     internal IReadOnlyList<ushort> DeathTowerMaps { get; init; } = [];
+    internal IReadOnlyDictionary<int,(ushort Map,int Weight)[]> BossTowerStages {get;init;} =
+        new Dictionary<int,(ushort,int)[]>();
+    internal bool IsBossTower => BossTowerStages.Count!=0;
     internal NativeTournamentRules? Tournament { get; init; }
     internal bool TowerItemDrop { get; init; } = true;
     internal bool LimitsTowerConsumables { get; init; } = true;
@@ -153,6 +157,9 @@ internal sealed class NativeDungeonCatalog
         int minimumDimensionMembers=1, worldMapFrame=0;
         bool hellEnabled=false;
         int? fixedDifficulty = null;
+        bool bossTower=false, explicitMaze=false;
+        int randomTowerStages=0;
+        var randomStages=new Dictionary<int,(ushort Map,int Weight)[]>();
         bool eventMonsterRandomMap = false;
         int eventMonsterAttempts = 0;
         uint eventMonsterChance = 0;
@@ -212,7 +219,34 @@ internal sealed class NativeDungeonCatalog
                     break;
                 case "[dungeon type]":
                     if (at >= tokens.Count || tokens[at].Type != 7) throw new InvalidDataException(resource);
-                    deathTower = tokens[at++].Text == "tower of death";
+                    string dungeonType=tokens[at++].Text!;
+                    deathTower=dungeonType=="tower of death";
+                    bossTower=dungeonType=="tower of boss";
+                    if(deathTower || bossTower)
+                    {
+                        maze??=new();
+                        maze.Width=maze.Height=2;
+                        Array.Resize(ref maze.Grids,4);
+                    }
+                    break;
+                case "[tower random map indexes]":
+                    randomTowerStages=Int(ref at);
+                    if(randomTowerStages<=0) throw new InvalidDataException($"{resource} 随机塔层数无效：{randomTowerStages}。");
+                    break;
+                case "[tower stage]":
+                    int randomStage=Int(ref at);
+                    if(randomStage<1 || randomStage>randomTowerStages) throw new InvalidDataException($"{resource} 随机塔楼层 {randomStage} 超出 1–{randomTowerStages}。");
+                    var candidates=new List<(ushort,int)>();
+                    while(at<tokens.Count && !(tokens[at].Type==5 && tokens[at].Text=="[/tower stage]"))
+                    {
+                        int map=Int(ref at),rate=Int(ref at);
+                        if(map is <=0 or >ushort.MaxValue || rate<=0) throw new InvalidDataException($"{resource} 随机塔地图或权重无效。");
+                        candidates.Add(((ushort)map,rate));
+                    }
+                    if(at>=tokens.Count || candidates.Count==0)
+                        throw new InvalidDataException($"{resource} 第 {randomStage} 层缺少地图或结束标记。");
+                    randomStages.TryAdd(randomStage,candidates.ToArray()); // Native map::insert keeps the first block for each stage.
+                    at++;
                     break;
                 case "[tower item drop]": towerItemDrop = Int(ref at) == 1; break;
                 case "[blood dungeon]": bloodDungeonType = unchecked((byte)Int(ref at)); break;
@@ -388,7 +422,10 @@ internal sealed class NativeDungeonCatalog
                         assignedObjectItems.Add(new(dungeonLevel, pairs));
                     }
                     break;
-                case "[maze info]": Commit(); maze = new(); break;
+                case "[maze info]":
+                    if(explicitMaze) { Commit(); maze=new(); }
+                    else { maze??=new(); explicitMaze=true; }
+                    break;
                 case "[size]":
                     var sized = Maze(); sized.Width = Int(ref at); sized.Height = Int(ref at);
                     if (sized.Width is < 1 or > 255 || sized.Height is < 1 or > 255)
@@ -446,6 +483,8 @@ internal sealed class NativeDungeonCatalog
                 case "[golden commerce dungeon]": goldenCommerce = Int(ref at) != 0; break;
                 case "[quest npc dungeon]": questNpcDungeon = Int(ref at) != 0; break;
                 case "[randomized object creation]":
+                    Maze().Ridables=NativeRidableTable.Read(tokens,ref at,resource);
+                    break;
                 case "[map move monster]":
                 case "[rank type]":
                     // Retain the feature in DeclaredTags without interpreting
@@ -458,6 +497,8 @@ internal sealed class NativeDungeonCatalog
         }
         Commit();
         if (deathTower && towerMaps == null) throw new InvalidDataException($"死亡之塔缺少楼层表：{resource}");
+        if(bossTower && !explicitMaze && (randomTowerStages==0 || randomStages.Count!=randomTowerStages))
+            throw new InvalidDataException($"{resource} 首领塔随机楼层表不完整。");
         if (minimum is < 0 or > 255 || basis is < 1 or > 255 || !float.IsFinite(experience) || experience < 0
             || fixedDifficulty is < 0 or > 4 || partyLimit is < 1 or > 255 || champions.Any(value => value < 0)
             || requiredItem is { } item && (item.Item1 <= 0 || item.Item2 <= 0))
@@ -471,6 +512,7 @@ internal sealed class NativeDungeonCatalog
             IndividualMapMovement = individualMapMovement,
             Tournament = tournament ? new(tokens,resource) : null,
             DeathTowerMaps = deathTower ? Array.AsReadOnly(towerMaps!) : [],
+            BossTowerStages = bossTower ? randomStages : new Dictionary<int,(ushort,int)[]>(),
             TowerItemDrop = towerItemDrop,
             BloodDungeonType = bloodDungeonType,
             HellEnabled=hellEnabled,
@@ -496,6 +538,7 @@ internal sealed class NativeDungeonCatalog
         internal int Width = 1, Height = 1, QuestType = -1, QuestId = -1, QuestDifficulty = -1, SealMap = -1, SealX = -1, SealY = -1;
         internal int[] Grids = [];
         internal bool EscapeHell;
+        internal NativeRidableTable? Ridables;
         internal List<(int, int)> Starts = [], Bosses = [];
         internal readonly Dictionary<(int, int), int[]> Maps = [], BossMaps = [], LayeredMaps = [];
         internal readonly List<NativeDungeonClearCondition> Conditions = [];
@@ -510,7 +553,8 @@ internal sealed class NativeDungeonCatalog
             return new(index, Width, Height, Grids.Select((value, at) => (value, at))
                 .ToDictionary(pair => (pair.at % Width, pair.at / Width), pair => pair.value),
                 Starts.ToArray(), Bosses.ToArray(), Maps, BossMaps, LayeredMaps,
-                QuestType, QuestId, QuestDifficulty, SealMap, SealX, SealY, Conditions.ToArray()) { EscapeHell = EscapeHell };
+                QuestType, QuestId, QuestDifficulty, SealMap, SealX, SealY, Conditions.ToArray())
+                { EscapeHell = EscapeHell, Ridables = Ridables };
         }
     }
 }

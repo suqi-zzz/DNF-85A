@@ -49,7 +49,7 @@ internal static class Program
             Console.WriteLine("--recover-dungeon-clears 已有85A数据库：先备份，再依据历史PVF恢复已到期结算；不启动游戏或网络监听。");
             return 0;
         }
-        if (args[0] is not ("--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-stamina" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-account-cargo" or "--selftest-cargo-transport" or "--selftest-friends" or "--selftest-party-routing" or "--selftest-player-drop" or "--selftest-party-seats" or "--selftest-recruitment" or "--selftest-quick-party" or "--selftest-tower-settlement" or "--selftest-death-tower" or "--selftest-member-relations" or "--selftest-dungeon-metadata" or "--selftest-map-apc" or "--selftest-despair-tower" or "--selftest-tower-apc" or "--selftest-acceleration" or "--selftest-mercenary" or "--selftest-quest-shop" or "--selftest-machine" or "--selftest-achievement" or "--selftest-growth-quest" or "--selftest-profession" or "--selftest-town-disguise" or "--selftest-clone-title" or "--selftest-title-book" or "--selftest-guild" or "--selftest-private-store" or "--selftest-party-teleport" or "--selftest-item-links" or "--selftest-world-chat" or "--selftest-party-revival" or "--selftest-party-dungeon" or "--selftest-player-trade" or "--selftest-craft" or "--selftest-creature-feed" or "--selftest-creature-name" or "--selftest-pet-equipment" or "--selftest-collection-box" or "--selftest-striker" or "--selftest-pet-compound" or "--selftest-disjoint-avatar" or "--selftest-emblem-compound" or "--selftest-avatar-emblems" or "--selftest-avatar-sockets" or "--selftest-avatar-mail" or "--selftest-avatar" or "--selftest-dungeon-mission" or "--selftest-extraction" or "--selftest-secret-shop" or "--selftest-marble-finish" or "--selftest-war-rooms" or "--selftest-war-finish" or "--selftest-war-points" or "--selftest-war-battle" or "--selftest-war-seats" or "--selftest-blood-battle" or "--selftest-blood-entry" or "--selftest-time-spiral" or "--selftest-dragon-ranking" or "--selftest-normal-hell-maps" or "--selftest-blood-settlement" or "--selftest-active-hell" or "--selftest-party-hell" or "--selftest-hell-picker" or "--selftest-party-spawns" or "--selftest-otherverse" or "--selftest-blood-route" or "--selftest-blood-waves" or "--selftest-tower-picker" or "--selftest-pvp-quest-actions" or "--selftest-town-quest-actions" or "--selftest-quest-dungeons" or "--selftest-marble-room" or "--selftest-selection-booster" or "--selftest-open-cera-package" or "--selftest-cera-package" or "--selftest-limited-avatar" or "--selftest-limited-shop" or "--selftest-dimension-rental" or "--selftest-crane" or "--selftest-vending" or "--selftest-sealed-drop" or "--selftest-kiri-cargo" or "--selftest-option-give" or "--selftest-tournament-wire" or "--selftest-escort-settlement" or "--selftest-escort-cargo" or "--selftest-escort-rooms" or "--selftest-entry-counts" or "--selftest-tournament-bracket" or "--selftest-chronicle-ticket" or "--selftest-pvp-buddies" or "--selftest-attendance-panel" or "--selftest-attendance" or "--selftest-avatar-compound" or "--selftest-creature-evolution" or "--selftest-premium-contract" or "--selftest-limit-cube" or "--selftest-lottery-pot" or "--selftest-growth-equipment" or "--selftest-expert-modifiers" or "--selftest-commission-enchant" or "--selftest-altar-gauge" or "--selftest-altar-clear" or "--selftest-altar-waves" or "--selftest-altar-room" or "--selftest-altar-entry" or "--selftest-altar-stages" or "--selftest-daily-coins" or "--selftest-daily-schedule" or "--selftest-shusia" or "--selftest-booster" or "--selftest-pvp-room-settings" or "--selftest-effect-bonuses" or "--selftest-altar-reward" or "--selftest-altar-slots" or "--selftest-altar-upgrades" or "--selftest-fair-skill-reset" or "--selftest-skill-reset" or "--selftest-combo-skills" or "--selftest-global-effects" or "--selftest-quick-pvp" or "--selftest-manual-pvp" or "--selftest-option-reset" or "--selftest-card-bind" or "--selftest-guild-roles" or "--selftest-guild-departure" or "--selftest-guild-applications" or "--selftest-guild-growth" or "--selftest-guild-messages" or "--selftest-guild-info" or "--selftest-guild-books" or "--selftest-guild-attendance" or "--selftest-guild-community" or "--selftest-guild-roster" or "--selftest-capacity-ticket" or "--selftest-character-link" or "--selftest-npc-gift" or "--selftest-rename" or "--selftest-equipment-set" or "--selftest-item-dictionary" or "--selftest-bead" or "--selftest-disassembly" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
+        if (args[0] is not ("--selftest-initial-quest" or "--selftest-daily-stacks" or "--selftest-zombie-channel" or "--inspect-pvf" or "--verify-pvf" or "--selftest-pvf-runtime" or "--selftest" or "--selftest-wire" or "--selftest-stamina" or "--selftest-equipment-wire" or "--selftest-town-wire" or "--selftest-quest" or "--selftest-town" or "--selftest-town-skills" or "--selftest-services" or "--selftest-account-cargo" or "--selftest-cargo-transport" or "--selftest-friends" or "--selftest-party-routing" or "--selftest-player-drop" or "--selftest-party-seats" or "--selftest-recruitment" or "--selftest-quick-party" or "--selftest-tower-settlement" or "--selftest-death-tower" or "--selftest-member-relations" or "--selftest-dungeon-metadata" or "--selftest-map-apc" or "--selftest-despair-tower" or "--selftest-tower-apc" or "--selftest-acceleration" or "--selftest-mercenary" or "--selftest-quest-shop" or "--selftest-machine" or "--selftest-achievement" or "--selftest-growth-quest" or "--selftest-profession" or "--selftest-town-disguise" or "--selftest-clone-title" or "--selftest-title-book" or "--selftest-guild" or "--selftest-private-store" or "--selftest-party-teleport" or "--selftest-item-links" or "--selftest-world-chat" or "--selftest-party-revival" or "--selftest-party-dungeon" or "--selftest-player-trade" or "--selftest-craft" or "--selftest-creature-feed" or "--selftest-creature-name" or "--selftest-pet-equipment" or "--selftest-collection-box" or "--selftest-striker" or "--selftest-pet-compound" or "--selftest-disjoint-avatar" or "--selftest-emblem-compound" or "--selftest-avatar-emblems" or "--selftest-avatar-sockets" or "--selftest-avatar-mail" or "--selftest-avatar" or "--selftest-dungeon-mission" or "--selftest-extraction" or "--selftest-secret-shop" or "--selftest-marble-finish" or "--selftest-war-rooms" or "--selftest-war-finish" or "--selftest-war-points" or "--selftest-war-battle" or "--selftest-war-seats" or "--selftest-blood-battle" or "--selftest-blood-entry" or "--selftest-time-spiral" or "--selftest-dragon-ranking" or "--selftest-normal-hell-maps" or "--selftest-blood-settlement" or "--selftest-active-hell" or "--selftest-party-hell" or "--selftest-hell-picker" or "--selftest-party-spawns" or "--selftest-otherverse" or "--selftest-blood-route" or "--selftest-blood-waves" or "--selftest-tower-picker" or "--selftest-pvp-quest-actions" or "--selftest-town-quest-actions" or "--selftest-quest-dungeons" or "--selftest-marble-room" or "--selftest-selection-booster" or "--selftest-open-cera-package" or "--selftest-cera-package" or "--selftest-limited-avatar" or "--selftest-limited-shop" or "--selftest-dimension-rental" or "--selftest-crane" or "--selftest-vending" or "--selftest-sealed-drop" or "--selftest-kiri-cargo" or "--selftest-option-give" or "--selftest-tournament-wire" or "--selftest-escort-settlement" or "--selftest-escort-cargo" or "--selftest-escort-rooms" or "--selftest-entry-counts" or "--selftest-tournament-bracket" or "--selftest-chronicle-ticket" or "--selftest-pvp-buddies" or "--selftest-attendance-panel" or "--selftest-attendance" or "--selftest-avatar-compound" or "--selftest-creature-evolution" or "--selftest-premium-contract" or "--selftest-limit-cube" or "--selftest-lottery-pot" or "--selftest-growth-equipment" or "--selftest-expert-modifiers" or "--selftest-commission-enchant" or "--selftest-altar-gauge" or "--selftest-altar-clear" or "--selftest-altar-waves" or "--selftest-altar-room" or "--selftest-altar-entry" or "--selftest-altar-stages" or "--selftest-daily-coins" or "--selftest-daily-schedule" or "--selftest-shusia" or "--selftest-booster" or "--selftest-pvp-room-settings" or "--selftest-effect-bonuses" or "--selftest-altar-reward" or "--selftest-altar-slots" or "--selftest-altar-upgrades" or "--selftest-fair-skill-reset" or "--selftest-skill-reset" or "--selftest-combo-skills" or "--selftest-global-effects" or "--selftest-quick-pvp" or "--selftest-manual-pvp" or "--selftest-option-reset" or "--selftest-card-bind" or "--selftest-guild-roles" or "--selftest-guild-departure" or "--selftest-guild-applications" or "--selftest-guild-growth" or "--selftest-guild-messages" or "--selftest-guild-info" or "--selftest-guild-books" or "--selftest-guild-attendance" or "--selftest-guild-community" or "--selftest-guild-roster" or "--selftest-capacity-ticket" or "--selftest-character-link" or "--selftest-npc-gift" or "--selftest-rename" or "--selftest-equipment-set" or "--selftest-item-dictionary" or "--selftest-bead" or "--selftest-disassembly" or "--selftest-object-drops" or "--selftest-inventory" or "--serve" or "--recover-tutorial-reward" or "--recover-dungeon-clears" or "--grant-initial-quest"))
         {
             Console.Error.WriteLine("未知命令；请使用 --help。不会回退启动旧 A21 实验端。");
             return 2;
@@ -168,6 +168,7 @@ internal static class Program
                 using var workspace = new Verification.NativeSelfTestWorkspace();
                 var templates = CharacterTemplates.Load(archive);
                 Verification.NativeInventorySelfTest.Run(archive, Path.Combine(workspace.Root, "inventory"), templates[11]);
+                Verification.NativeDungeonSelfTest.VerifyClearStore(archive,Path.Combine(workspace.Root,"clear-store"),templates[0]);
                 await Verification.NativePeriodExperienceSelfTest.Run(archive, Path.Combine(workspace.Root, "period-item"));
                 await Verification.NativeRevivalPotionSelfTest.Run(archive,Path.Combine(workspace.Root,"revival-item"));
                 workspace.Complete();
@@ -427,8 +428,8 @@ internal static class Program
             if (args[0] == "--selftest-sealed-drop")
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
-                Verification.NativeMonsterGroundPickupSelfTest.SealedDrop(archive,workspace.Root);
                 await Verification.NativeNetworkEquipmentPickupSelfTest.IndependentSealed(archive,Path.Combine(workspace.Root,"independent"));
+                Verification.NativeMonsterGroundPickupSelfTest.SealedDrop(archive,workspace.Root);
                 workspace.Complete();
             }
             if (args[0] == "--selftest-kiri-cargo")
@@ -507,7 +508,7 @@ internal static class Program
             if (args[0] == "--selftest-creature-evolution")
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
-                Verification.NativeCreatureNameSelfTest.VerifyEvolution(archive,workspace.Root);
+                await Verification.NativeCreatureNameSelfTest.VerifyEvolution(archive,workspace.Root);
                 workspace.Complete();
             }
             if (args[0] == "--selftest-premium-contract")
@@ -630,6 +631,26 @@ internal static class Program
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
                 await Verification.NativeVendingSelfTest.GlobalEffects(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-daily-stacks")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeDailyScheduleSelfTest.RefillStacks(archive,workspace.Root);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-initial-quest")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                var templates = CharacterTemplates.Load(archive);
+                var quests = NativeQuestCatalog.Load(archive);
+                Verification.NativeInitialQuestSelfTest.Run(archive, workspace.Root, templates, quests);
+                workspace.Complete();
+            }
+            if (args[0] == "--selftest-zombie-channel")
+            {
+                using var workspace = new Verification.NativeSelfTestWorkspace();
+                await Verification.NativeChannelReadinessSelfTest.Zombie(archive,workspace.Root);
                 workspace.Complete();
             }
             if (args[0] == "--selftest-quick-pvp")
@@ -985,7 +1006,8 @@ internal static class Program
             "三个服务器组全部 98 频道及 PvP 端口无冲突");
         var enabledChannels = LocalChannelTable.Channels;
         string enabledScript = Encoding.ASCII.GetString(LocalChannelTable.Script);
-        Require(enabledChannels.Count == 21 && enabledChannels.All(channel => channel.ChannelId != 10) && enabledChannels.All(channel => channel.ServerGroup == 3)
+        Require(enabledChannels.Count == 22 && enabledChannels.Any(c=>c.ChannelId==186 && c.Environment==19)
+            && enabledChannels.All(channel => channel.ChannelId != 10) && enabledChannels.All(channel => channel.ServerGroup == 3)
             && enabledScript.Contains("[server]\n3\n") && !enabledScript.Contains("[server]\n1\n")
             && !enabledScript.Contains("[server]\n2\n"), "运行频道和脚本只发布真实希罗克大区");
         var templates = CharacterTemplates.Load(archive);

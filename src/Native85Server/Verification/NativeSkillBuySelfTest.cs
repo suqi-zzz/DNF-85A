@@ -3,6 +3,8 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Native85Server.Data;
 using Native85Server.Protocol;
+using Native85Server.Runtime;
+using Client = Native85Server.Verification.NativeNetworkRecoverySelfTest.Client;
 
 namespace Native85Server.Verification;
 
@@ -256,7 +258,116 @@ internal static class NativeSkillBuySelfTest
                 && beforePoints - afterPoints == pointCost,
                 $"profession-{job} learns a PVF-owned skill level using its correct SP/SFP pool");
         }
+        VerifyStealingMission(archive,Path.Combine(directory,"stealing-mission")).GetAwaiter().GetResult();
         Console.WriteLine("PASS native skill costs, level/awakening/prerequisite gates, SP/SFP accounting, ordered batches and atomic persistence");
+    }
+
+    private static async Task VerifyStealingMission(NativePvfArchive archive,string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string database=Path.Combine(directory,"native85.db"), live=Path.Combine(directory,"live.pvf");
+        File.Copy(archive.Path,live);
+        using var resources=new NativePvfResources(archive.Path,1);
+        var template=resources.Templates[0];
+        var store=new LocalStore(database);
+        var account=store.Login("stealing-mission",20,1);
+        Check(store.Create(account,"StealMission"u8.ToArray(),template)==0,"create isolated swordman");
+        var role=store.Characters(account.Id).Single();
+        LoadedCharacter Reload()=>store.LoadCharacter(account.Id,role.Id,template,archive);
+        var leveled=NativeExperience.Add(Reload(),NativeCharacterInitialData.LevelExperience(archive,60),template,archive);
+        PersistProgress(database,role.Id,leveled);
+        var ranked=store.GmSetPvpGrade(leveled.Character,resources,10);
+        var list=store.GmPvpMission(ranked.Character,resources,NativeGmOperation.ResetMissionList,0,0);
+        int mission=list.Missions.Active[6].Id;
+        const byte skill=50;
+        var rules=resources.Skills.Get(role.Job,skill).Learning;
+        Check(rules.IsStealable(0,0) && !ranked.State.Skills.Any(s=>s.Id==skill) && ranked.State.ClearedQuests[355]==0,
+            "untrained Grand Wave and no legacy quest clearance");
+        var other=store.GmPvpMission(ranked.Character,resources,NativeGmOperation.ClearMissionKind,1,0);
+        Check(other.Cleared && !other.Missions.Cleared.Contains(mission),"unrelated mission cleared, stealing mission still active");
+        using var input=new NativePvfArchive(live);
+        using var log=File.CreateText(Path.Combine(directory,"session.log"));
+        await using var host=new ServerHost(input,directory,log);
+        input.Dispose();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var channel=resources.Channels.Single(c=>c.ChannelId==11);
+        async Task<Client> Login()
+        {
+            var client=await Client.Connect(host,channel,timeout.Token);
+            await client.Login(account.Login);await client.Select();return client;
+        }
+        async Task<byte[]> Buy(Client client)
+        {
+            await client.Send(29,[0,1,skill,0,1]);return (await client.ReadUntil(1,29)).Body;
+        }
+        await using var town=await Login();
+        int before=Reload().State.Sp;
+        Check((await Buy(town)).AsSpan(0,3).SequenceEqual(new byte[]{0,18,skill}) && Reload().State.Sp==before,
+            "active stealing mission and unrelated clearance do not unlock learning");
+        var clear=store.GmPvpMission(ranked.Character,resources,NativeGmOperation.ClearMissionKind,6,0);
+        Check(clear.Cleared && clear.Missions.Cleared.Contains(mission),"actual mission clearance persisted");
+        int firstCost=rules.Cost(0,1,0,0);
+        Check((await Buy(town))[0]==1 && Reload().State.Sp==before-firstCost,"mission clearance unlocks the paid skill without quest 355");
+        await town.DisposeAsync();
+        await using var relog=await Login();
+        var learned=Reload();
+        Check(learned.State.Skills.Single(s=>s.Id==skill).Level==1 && learned.State.Sp==before-firstCost &&
+            relog.Seen.Last(p=>p.Class==0 && p.Id==19).Body.AsSpan().StartsWith(WorldPackets.Skills(learned,resources.Skills)),
+            "learned skill and charged balance reach the next selection");
+        var index=NativeCharacterInitialData.Index(archive,"pvp_mission/mission.lst");
+        string script="pvp_mission/"+index[mission];
+        var series=clear.Missions.Active[1];
+        string seriesPath="pvp_mission/"+index[series.Id];
+        ushort revisedTarget=checked((ushort)(series.Target+3));
+        string next=Path.Combine(directory,"reclassified.pvf");
+        NativePvfFixture.Write(archive,next,new Dictionary<string,byte[]>{
+            [script]=NativePvfFixture.ChangeAfter(archive,script,"[kind]",1,7),
+            [seriesPath]=NativePvfFixture.ChangeAfter(archive,seriesPath,"[condition]",3,revisedTarget)
+        });
+        File.Move(next,live,true);
+        Check((await Buy(relog)).AsSpan(0,3).SequenceEqual(new byte[]{0,18,skill}) && Reload().State.Sp==before-firstCost,
+            "a newly reclassified mission no longer authorizes a purchase");
+        var quests=(byte[])learned.State.ClearedQuests.Clone();quests[355]=1;
+        PersistProgress(database,role.Id,learned with {State=learned.State with {ClearedQuests=quests}});
+        Check((await Buy(relog))[0]==1 && Reload().State.Skills.Single(s=>s.Id==skill).Level==2 &&
+            Reload().State.Sp==before-firstCost-rules.Cost(1,2,0,0),"legacy quest independently permits the next paid level");
+        Console.WriteLine($"PASS town CMD29 stealing: mission {mission}, skill {skill}, first rank costs {firstCost} SP, relog, PVF reclassification and quest 355");
+        await relog.DisposeAsync();
+        await using(var updatedLogin=await Login())
+        {
+            var notice=new PacketReader(updatedLogin.Seen.Single(p=>p.Class==0 && p.Id==320).Body);
+            int count=notice.Byte();
+            var rows=Enumerable.Range(0,count).Select(_=>(Id:notice.U16(),Current:notice.U16(),Target:notice.U16())).ToArray();
+            var row=rows.Single(x=>x.Id==series.Id);
+            Check(row.Current==series.Current && row.Target==revisedTarget,
+                $"mission {series.Id} on reselect expected progress {series.Current}/{revisedTarget}, received {row.Current}/{row.Target}");
+            Check((notice.Bytes(32)[mission/8] & (1<<(mission%8)))!=0,"mission notice preserves the original clearance");
+            notice.EndWithCipherTail();
+            Console.WriteLine($"PASS town NOTI320: mission {series.Id} target {series.Target}->{row.Target}, prior progress {row.Current} preserved");
+        }
+        using var runtime=new NativePvfRuntime(live);
+        using var bound=runtime.Acquire();
+        void RejectMissionEdit(string path,string tag,uint value,string diagnostic)
+        {
+            NativePvfFixture.Write(archive,next,new Dictionary<string,byte[]>{[path]=NativePvfFixture.ChangeAfter(archive,path,tag,1,value)});
+            File.Move(next,live,true);
+            bool refused=false;
+            try { using var invalid=runtime.Acquire(); }
+            catch(InvalidDataException e) when(e.Message.Contains(diagnostic,StringComparison.OrdinalIgnoreCase)) { refused=true; }
+            Check(refused,$"invalid mission {path} {tag}={value} must reject the candidate before publication");
+        }
+        RejectMissionEdit(script,"[kind]",36,script);
+        int absent=Enumerable.Range(1,255).First(id=>!index.ContainsKey(id));
+        string successor="pvp_mission/"+index[2];
+        RejectMissionEdit(successor,"[prev mission]",(uint)absent,$"[prev mission] {absent}");
+        Check(!bound.Resources.PvpMissions.HasClearedStealingMission(clear.Missions),
+            "a bound generation continues using its reclassified mission");
+        File.Copy(archive.Path,next);File.Move(next,live,true);
+        using var restored=runtime.Acquire();
+        Check(restored.Resources.Generation==bound.Resources.Generation+1 &&
+            restored.Resources.PvpMissions.HasClearedStealingMission(clear.Missions),
+            "only the repaired candidate publishes a generation and restores eligibility");
+        Console.WriteLine($"PASS mission candidate: invalid kind and absent predecessor {absent} refused; old lease retains kind 7, repaired generation restores kind 6");
     }
 
     private static void VerifyPrerequisiteSlots(NativePvfArchive archive, string database, LocalStore store,
