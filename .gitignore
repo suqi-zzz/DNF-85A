@@ -20,4 +20,3 @@ __pycache__/
 docs/migration-*.json
 CrashDNF2.cra
 reviews/incoming/*
-!reviews/incoming/README.md

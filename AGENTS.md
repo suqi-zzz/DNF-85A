@@ -11,7 +11,6 @@
 ## 所有权与目标
 
 - 主工作区为 `D:\Users\苏柒\Documents\Codex\DNF 85A`，Codex 负责主线实现、代码审核、合入和客户端验收。
-- DSH 后续只处理明确分配的零散问题；提交到 `reviews/incoming/` 的补丁、说明和验证证据，经 Codex 审核后才可并入主源码。不得直接修改主线或替换运行产物。
 - 目标是纯 Windows 本地运行，完成 85A 台服正常选择频道、创建和选择角色、进入游戏；Linux 源码只作协议和业务参考。
 - 最终本地运行目录仿 A13 standalone-server，结构简洁，开发源码与运行数据分开。
 
@@ -23,7 +22,6 @@
 - `tools/legacy-probes/`：迁来的 DSH 探针，包含旧绝对路径和进程终止副作用，审查后才能复用。
 - `docs/handoff/`：历史交接和会话摘录；其中旧路径是迁移前快照。
 - `docs/migration-2026-11-05.json`：迁移源、目标和逐文件 SHA-256。
-- `reviews/incoming/`：DSH 待审核交付；`reviews/accepted/`：已并入记录。
 - `_tmp/`、`artifacts/`：隔离实验、构建与抓包产物。
 
 ## 实施与验证
