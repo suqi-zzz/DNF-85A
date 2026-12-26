@@ -10,6 +10,10 @@ internal static class NativeObjectDropSelfTest
     internal static void Run(NativePvfArchive archive)
     {
         var drops = NativeMonsterDropRules.For(archive, NativeClearRewardRules.Load(archive));
+        var artifact=NativeItemCatalog.For(archive).Get(63501);
+        var artifactDrop=NativeItemFactory.Standalone.CreateObjectSpecificEquipment(artifact,0,archive);
+        Check(artifact.IsCreatureArtifact && artifactDrop.HasGroundEquipmentLayout(artifact) &&
+            artifactDrop.Attributes==0 && artifactDrop.AmplifyType==0,"PVF creature artifact uses its own drop layout");
         Check(drops.Object.Probabilities.Count == 4 && drops.Object.PartyMemberBonusRates.Length == 20
             && drops.Object.PartyMemberBonusRates.All(rate => rate == 1.0f),
             "object-drop PVF uses four probability ranges and the native default 5x4 party rate");

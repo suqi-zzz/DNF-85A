@@ -17,8 +17,11 @@ internal static class NativeComboSkillSelfTest
         for(int i=0;i<channelTokens.Count;i++)
         {
             if(channelTokens[i].Text=="[server]") { group=channelTokens[++i].ScanInt(channels); continue; }
-            if(group==3 && i+3<channelTokens.Count && channelTokens[i].Type==2 && channelTokens[i].Integer==11 &&
-                channelTokens[i+1].Type==9) { environment=i+3;break; }
+            if(group!=3 || channelTokens[i].Type==5) continue;
+            int row=i;
+            var def=ChannelCatalog.ReadRow(channelTokens,ref row,group,out var nameTable);
+            if(def.ChannelId==11) { environment=i+(nameTable.HasValue ? 3 : 2);break; }
+            i=row-1;
         }
         Check(environment>=0);
         string path=Path.Combine(directory,"fair.pvf");
@@ -53,6 +56,9 @@ internal static class NativeComboSkillSelfTest
         }
         await using(var client=await Login())
         {
+            await client.Send(439,[]);await client.ReadUntil(1,439);
+            var fairTown=settings.Towns.Towns.Values.Single(t=>t.Resource.Equals("town/Fair_PVP.twn",StringComparison.OrdinalIgnoreCase));
+            Check(client.Seen.Last(p=>p.Class==0 && p.Id==24).Body.AsSpan().StartsWith(new byte[]{(byte)fairTown.Id,(byte)fairTown.GateArea}));
             await client.Send(489,[0]);var r=new PacketReader((await client.ReadUntil(1,489)).Body);
             Check(r.Byte()==1 && r.Byte()==0); await client.ReadUntil(0,19);
         }

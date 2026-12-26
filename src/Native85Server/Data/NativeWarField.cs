@@ -24,6 +24,7 @@ internal sealed class NativeWarField
     internal int MonsterExperience(byte group)=>_experience[group];
     internal int Fatigue {get;}
     internal int BattleMilliseconds {get;}
+    internal ushort PlayerKillPoints {get;}
     internal int Steps => _budgets.Length;
 
     internal NativeWarField(NativePvfArchive archive,NativeDungeonDefinition dungeon)
@@ -43,6 +44,7 @@ internal sealed class NativeWarField
         _baseInterval=Value("[monster spawn base interval]");
         _randomInterval=Value("[monster spawn random interval]");
         Fatigue=Value("[fatigue]"); BattleMilliseconds=Value("[battle spawn time]");
+        PlayerKillPoints=checked((ushort)Value("[player kc]"));
         float Scalar(string tag)=>Section(tag).Single().ScanFloat(dungeon.Resource);
         _killBonus=Scalar("[monster exp bonus per user decrease]");
         _resultBonus=Scalar("[result exp bonus per user decrease]");

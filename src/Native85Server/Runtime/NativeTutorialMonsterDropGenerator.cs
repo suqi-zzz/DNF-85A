@@ -189,7 +189,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
         return _itemFactory.CreateObjectSpecificEquipment(definition, _itemFarming.DamagedEquipmentRatio, _archive);
     }
 
-    private static bool CanDropGear(NativeItemDefinition item) => item.InventoryCategory==1 &&
+    private static bool CanDropGear(NativeItemDefinition item) => item.IsCreatureArtifact || item.InventoryCategory==1 &&
         (item.EquipmentSlot==11 || item.EquipmentSlot is >=13 and <=22) &&
         item.AttachType is "[free]" or "[sealing]" or "[trade]" or "[account]" or "[trade delete]";
 
@@ -239,11 +239,17 @@ internal sealed class NativeTutorialMonsterDropGenerator
         if (growthMembers>0 && monster.Kind==3 && monster.HellGroupOrder==0 && dungeon.BloodDungeonType==0 &&
             !dungeon.DeclaredTags.Overlaps(["[ancient dungeon]","[dimension dungeon]","[tower of despair]"]))
             premiumRate=NativeCeraCatalog.For(_archive).GrowthContract.IndependentDropPercent[growthMembers-1];
+        int[]? upgradeBonus=null;
+        foreach(var buff in scene.ChampionBuffs.Values)
+        {
+            if(buff.Effect=="unique_rarity_item_drop_rate") premiumRate=Math.Max(premiumRate,buff.Values[1]);
+            if(buff.Effect=="upgrade_random_item_drop_rate") upgradeBonus=buff.Values;
+        }
         // _MakeDropItems fills the generator's character_level field from the monster.
         var context = new NativeMonsterDropContext(monster.Level, role, scene.BasisLevel,
             scene.Difficulty, partyLuck?.Count ?? 1, bourgeoisRate, standardDropRate,tableRatio,premiumRate);
         var luckContext = new NativeLuckContext(lootLuck?.Points ?? partyLuck ?? [characterLuckPoint], 0, 0);
-        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false,finishedHellGroup,pcDrops);
+        return GenerateKillDrops(dungeon,monster,context,luckContext,characterLuckPoint,lootLuck,markCompleted,onUnsupportedEquipment,false,finishedHellGroup,pcDrops,upgradeBonus);
     }
 
     internal IReadOnlyList<WorldItem> TournamentDrops(NativeTournamentRun run,LoadedCharacter owner,NativeLootLuck luck,
@@ -269,15 +275,18 @@ internal sealed class NativeTutorialMonsterDropGenerator
 
     private IReadOnlyList<WorldItem> GenerateKillDrops(NativeDungeonDefinition dungeon,TutorialMonster monster,NativeMonsterDropContext context,
         NativeLuckContext luckContext,int? characterLuckPoint,NativeLootLuck? lootLuck,bool markCompleted,Action<string>? onUnsupportedEquipment,bool warArea,
-        bool finishedHellGroup=false,(bool First,bool Second) pcDrops=default)
+        bool finishedHellGroup=false,(bool First,bool Second) pcDrops=default,int[]? upgradeBonus=null)
     {
         var generated=new List<WorldItem>();
         ConsumeSpecialRoutes(context, monster.RandomDropCount, onUnsupportedEquipment);
-        for (int attempt = 0; attempt < monster.RandomDropCount; attempt++)
+        int attempts=monster.RandomDropCount;
+        if(upgradeBonus!=null && _itemFactory.Random.GetRandInt(100)<upgradeBonus[2]) attempts++;
+        for (int attempt = 0; attempt < attempts; attempt++)
         {
+            bool extra=attempt==monster.RandomDropCount;
             int goldThreshold = NativeMonsterDropThresholds.Gold(_rules.Normal, context);
             uint goldDraw = _streams.Normal.Draw(0, 10000);
-            if (NativeMonsterDropThresholds.PassesGoldDraw(goldThreshold, goldDraw))
+            if (!extra && NativeMonsterDropThresholds.PassesGoldDraw(goldThreshold, goldDraw))
                 GenerateGold(monster, context, generated);
 
             for (int dropType = 1; dropType <= 4; dropType++)
@@ -288,6 +297,7 @@ internal sealed class NativeTutorialMonsterDropGenerator
                 if (probabilityDraw > (uint)threshold) continue;
 
                 uint rarityDraw = _streams.Normal.Draw(1, 1_000_000);
+                if(extra && dropType!=2) continue;
                 if (dropType == 2 && characterLuckPoint == null)
                 {
                     onUnsupportedEquipment?.Invoke($"missing-luckpoint level={context.CharacterLevel}");
@@ -318,7 +328,10 @@ internal sealed class NativeTutorialMonsterDropGenerator
                         onUnsupportedEquipment?.Invoke($"item={definition.Id} category={definition.InventoryCategory} attach={definition.AttachType}");
                         continue;
                     }
-                    generated.Add(_itemFactory.CreateFarmingEquipment(definition,context.CharacterLevel,_archive,_itemFarming,_upgradeRandom));
+                    var equipment=_itemFactory.CreateFarmingEquipment(definition,context.CharacterLevel,_archive,_itemFarming,_upgradeRandom);
+                    int upgrade=equipment.Attributes&31;
+                    if(extra && (upgrade<upgradeBonus![0] || upgrade>upgradeBonus[1])) continue;
+                    generated.Add(equipment);
                     lootLuck?.Spend(definition,_luck);
                     continue;
                 }

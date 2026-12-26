@@ -68,6 +68,10 @@ internal sealed class NativeDailySchedules
 
 internal sealed partial class LocalStore
 {
+    internal bool EventDungeonOpen(NativeDungeonDefinition dungeon,NativePvfResources settings,DateTimeOffset now) =>
+        !(dungeon.EventDungeon || dungeon.SouthernDale && dungeon.DeclaredTags.Contains("[schedule]")) ||
+        settings.Schedules.Active(now,id=>IsScheduleEventActive(id,now.ToUnixTimeSeconds())).ContainsKey(new(0,dungeon.Id));
+
     internal bool IsScheduleEventActive(int eventId, long now)
     {
         using var db = Open();

@@ -113,6 +113,52 @@ internal static class NativeNetworkGlobalTutorialSelfTest
             }
         }
 
+        {
+            var fixture=Create("global-life","GlobalLife",0);
+            var clock=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            await using var lifeHost=new ServerHost(archive,directory,log,clock,
+                snapshotTempRootForTest:Path.Combine(directory,"life-snapshots"));
+            await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(lifeHost,channel,timeout.Token);
+            WorldState Reload()=>Load(fixture.Account,fixture.Character,0).State;
+            var seeded=Reload().CreditPaidCoins(1);
+            using(var db=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                {DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+            {
+                db.Open();using var grant=db.CreateCommand();
+                grant.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+                grant.Parameters.AddWithValue("$state",JsonSerializer.Serialize(seeded));
+                grant.Parameters.AddWithValue("$id",fixture.Character);grant.ExecuteNonQuery();
+            }
+            await client.Login(fixture.Login);await client.Select();
+            ushort uid=WorldUid(client.Seen);
+            await Start(client,catalog.Definitions[0].DungeonId);await Finish(client,true);
+            async Task Fall()
+            {
+                int start=client.Seen.Count;
+                await client.Send(40,[1,0,2,0]);await Barrier(client);
+                Check(client.Seen.Skip(start).Count(p=>p.Class==0 && p.Id==32 && p.Body[2]==0 &&
+                    BitConverter.ToUInt16(p.Body)==uid)==1,"GlobalTutorial death must identify the selected character");
+            }
+            await Fall();
+            clock.Advance(9999);
+            var frame=client.Encode(41,BitConverter.GetBytes(uid));await client.Write(frame);
+            var ack=(await client.ReadUntil(1,41)).Body;
+            Check(ack[0]==1 && BitConverter.ToUInt16(ack,1)==uid && ack[3]==0 &&
+                client.Seen.Last(p=>p.Class==0 && p.Id==32).Body[2]==1,"GlobalTutorial revival before timeout");
+            await client.Write(frame);
+            Check((await client.ReadUntil(1,41)).Body[0]==0 && Reload().Coins==seeded.Coins-1,"GlobalTutorial single debit on replay");
+            int mark=client.Seen.Count;
+            clock.Advance(1);await Barrier(client);
+            Check(!client.Seen.Skip(mark).Any(IsTown),"GlobalTutorial successful revival cancels the old deadline");
+            await Fall();
+            clock.Advance(10000);await Barrier(client);
+            var returned=client.Seen.Skip(mark).ToArray();
+            CheckTown(returned,uid,0);CheckNoReward(returned,0);
+            CheckRestoredSkills(returned,seeded,0,NativeSkillCatalog.For(archive));
+            Check(Reload().Coins==seeded.Coins-1 && store.PendingDungeonRounds(fixture.Account.Id,fixture.Character).Count==0,
+                "GlobalTutorial defeat cannot spend another coin or create a reward");
+        }
+
         // GlobalTutorial CMD72 is an actual native early-return exception,
         // even before a room has finished loading or a clear has been earned.
         {

@@ -17,6 +17,7 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeCharacterManageRules CharacterManage { get; }
     internal NativeMercenaryRules Mercenaries { get; }
     internal NativeFatigueAcceleration Acceleration { get; }
+    internal NativeChampionBreak ChampionBreak {get;}
     internal IReadOnlyDictionary<byte, CharacterTemplate> Templates { get; }
     internal TutorialScene Tutorial { get; }
     internal NativeTutorialInfo TutorialInfo { get; }
@@ -122,6 +123,7 @@ internal sealed class NativePvfResources : IDisposable
             CharacterManage = new NativeCharacterManageRules(Archive);
             Mercenaries = new NativeMercenaryRules(Archive);
             Acceleration = NativeFatigueAcceleration.For(Archive);
+            ChampionBreak=new(Archive);
             Templates = CharacterTemplates.Load(Archive);
             NativeCharacterSkillGrants.For(Archive).ValidateJobs(Templates.Keys);
             Tutorial = NativeTutorial.Load(Archive, 11, Maps);
@@ -166,6 +168,7 @@ internal sealed class NativePvfResources : IDisposable
             MonsterDrops = NativeMonsterDropRules.For(Archive, ClearRewards);
             ItemFarming = NativeItemFarmingRules.For(Archive);
             Fatigue = NativeFatigueRules.Load(Archive);
+            _=NativeFatigueBattery.For(Archive);
             const string capsule = "event/growthcapsule.evt";
             var capsuleTokens = Archive.Tokens(capsule);
             for (int at = 0; at < capsuleTokens.Count; at++)

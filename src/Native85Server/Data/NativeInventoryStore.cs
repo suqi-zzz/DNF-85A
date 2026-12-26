@@ -245,8 +245,13 @@ internal sealed partial class LocalStore
         }
     }
     internal LoadedCharacter? ConsumeItems(int accountId, int characterId, CharacterTemplate template,
-        NativePvfArchive archive, InventoryConsumeRequest request)
+        NativePvfArchive archive, InventoryConsumeRequest request) =>
+        ConsumeItems(accountId,characterId,template,archive,request,out _);
+
+    internal LoadedCharacter? ConsumeItems(int accountId, int characterId, CharacterTemplate template,
+        NativePvfArchive archive, InventoryConsumeRequest request,out byte[]? titleComplete)
     {
+        titleComplete=null;
         lock (_gate)
         {
             using var db = Open(); using var transaction = db.BeginTransaction();
@@ -254,23 +259,45 @@ internal sealed partial class LocalStore
             if (request.Space != 0 || request.Items.Length is 0 or > 100
                 || request.Items.Select(item => item.Slot).Distinct().Count() != request.Items.Length) return null;
             var items = loaded.State.Items.ToList();
+            var redeem = loaded.State.RedeemItems;
             foreach (var consume in request.Items)
             {
                 // Native DeleteItem's use branch owns the decrement. Item
                 // effects use the client's PVF; eligibility comes from the
                 // actual owned stack and its current native definition.
                 var item = items.SingleOrDefault(item => item.Location == "main" && item.Slot == consume.Slot);
-                if (consume.DeleteType is not (0 or 2 or 3 or 4) || consume.Count <= 0 || item == null || !item.Stackable
+                if (consume.DeleteType is < 0 or > 4 || consume.Count <= 0 || item == null
                     || consume.ItemId != item.ItemId || item.Count < consume.Count
                     || item.UnlockAtUtc.HasValue) return null;
                 var definition = NativeItemCatalog.For(archive).Get(item.ItemId);
-                if (!definition.Stackable || consume.DeleteType != 0 && definition.StackableType != "[material]") return null;
+                if (consume.DeleteType == 1)
+                {
+                    if (item.RentalType != 0 || item.Stackable != definition.Stackable) return null;
+                    // VM 0x859CCE0 calls Add_RedeemInfo(item,0,false) for town discards.
+                    if (CanRedeemItem(item, definition))
+                        redeem = [..redeem.TakeLast(20), new(Guid.NewGuid(),1000,item with {Count=consume.Count})];
+                }
+                else if (!item.Stackable || !definition.Stackable ||
+                    consume.DeleteType != 0 && definition.StackableType != "[material]") return null;
                 items.Remove(item);
                 if (item.Count > consume.Count) items.Add(item with { Count = item.Count - consume.Count });
             }
-            var updated = loaded.State with { Items = items.ToArray() };
+            var updated = loaded.State with { Items = items.ToArray(), RedeemItems = redeem };
+            bool posted=false;
+            long cubes=request.Items.Where(i=>i.ItemId==3037 && i.DeleteType!=1).Sum(i=>(long)i.Count);
+            if(cubes>0 && NativeQuestCatalog.Load(archive).ClearCubeTitle is { } quest &&
+                loaded.Character.Level>=quest.MinimumLevel && loaded.Character.Level<=quest.MaximumLevel &&
+                updated.Achievements.GetValueOrDefault(quest.Id)?.Complete!=true)
+            {
+                int remaining=updated.Achievements.GetValueOrDefault(quest.Id)?.First ?? quest.AchievementCounts[0];
+                var progress=new WorldAchievement((ushort)Math.Max(0,remaining-cubes),0,0);
+                updated=updated with {Achievements=new(updated.Achievements){[quest.Id]=progress}};
+                if(progress.Complete)
+                    (updated,titleComplete,posted)=CompleteAchievement(db,transaction,characterId,archive,quest,updated,_clock.GetUtcNow());
+            }
             ValidateWorldState(loaded.Character, updated);
             SaveWorldAndItems(db, transaction, characterId, updated); transaction.Commit();
+            if(posted) QuestMailDelivered?.Invoke(accountId,characterId);
             return loaded with { State = updated };
         }
     }
@@ -361,7 +388,8 @@ internal sealed partial class LocalStore
         var effects = loaded.State.EffectItems;
         if (useDefinition.EffectItemEnabled)
         {
-            if (useDefinition.ExperienceBonusRate <= 0 && !useDefinition.HasStatChange
+            // 0x91BF20 applies both PC room scrolls locally. Their STKs supply duration but no [stat change].
+            if (useDefinition.ExperienceBonusRate <= 0 && !useDefinition.HasStatChange && item.ItemId is not (8495 or 8496)
                 && !NativeExpertJobCatalog.IsQuestDropPotion(item.ItemId) && item.ItemId!=NativeExpertJobCatalog.ReinforcementPotion
                 || useDefinition.EffectDurationMilliseconds is not int duration || duration <= 0) return Reject(19);
             var remaining = effects.Where(effect => effect.ExpireUtcSecond > nowSecond).ToList();

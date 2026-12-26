@@ -24,6 +24,9 @@ internal sealed record AvatarEmblemRequest(ushort AvatarSlot, int AvatarItem, Av
 internal sealed partial class LocalStore
 {
     private const string RechargePath="etc/emblemrenewal/avatar_recharge_jpn.etc";
+    // Inven_Item +0x0f is the high word of extend_info. +0x0b holds the chosen avatar ability.
+    private static int ChargeOf(WorldItem item)=>item.Enchantment >>> 16;
+    private static WorldItem SetCharge(WorldItem item,int value)=>item with {Enchantment=(item.Enchantment&0xffff)|(value<<16)};
     private static int AvatarChargeLimit(IReadOnlyList<ScriptToken> tokens,byte[] sockets)
     {
         int index=NativePvfSections.FindUnique(tokens,RechargePath,"[avatar recharge limit]")+1;
@@ -63,10 +66,11 @@ internal sealed partial class LocalStore
         if (gear?.Avatar==null) return (null,4,0,0);
         if (stone.UnlockAtUtc.HasValue || gear.UnlockAtUtc.HasValue) return (null,213,0,0);
         int maximum=AvatarChargeLimit(tokens,gear.Avatar.Sockets);
-        if (gear.Durability>=maximum) return (null,216,0,0);
-        int added=Math.Min(amount,maximum-gear.Durability);
-        int current=gear.Durability+added;
-        items[items.IndexOf(gear)]=gear with {Durability=current};
+        int previous=ChargeOf(gear);
+        if (previous>=maximum) return (null,216,0,0);
+        int added=Math.Min(amount,maximum-previous);
+        int current=previous+added;
+        items[items.IndexOf(gear)]=SetCharge(gear,current);
         if (stone.Count==1) items.Remove(stone);
         else items[items.IndexOf(stone)]=stone with {Count=stone.Count-1};
         var state=owner.State with { Items=items.ToArray() };
@@ -93,7 +97,7 @@ internal sealed partial class LocalStore
             var sockets = target.Avatar.Sockets.ToArray();
             var recharge=resources.Archive.Tokens(RechargePath);
             int maximum=AvatarChargeLimit(recharge,sockets);
-            int charge=target.Durability;
+            int charge=ChargeOf(target);
             var seen = new HashSet<byte>();
             var counts = new Dictionary<ushort,int>();
             var firstSeen = new List<WorldItem>();
@@ -124,7 +128,7 @@ internal sealed partial class LocalStore
                 else items[items.IndexOf(material)] = material with { Count = left };
                 remaining.Add((slot,left));
             }
-            items[items.IndexOf(target)] = target with { Durability=charge, Avatar = target.Avatar with { Sockets = sockets } };
+            items[items.IndexOf(target)] = SetCharge(target,charge) with { Avatar = target.Avatar with { Sockets = sockets } };
             var state = owner.State with { Items = items.ToArray() };
             ValidateWorldState(role,state);
             SaveWorldAndItems(db,tx,role.Id,state);

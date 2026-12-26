@@ -16,7 +16,7 @@ internal sealed record PrivateStorePosition(byte Village, byte Area, short X, sh
 
 internal sealed partial class NativeWorldSessions
 {
-    private sealed record PreparingStore(Binding Seller, PrivateStorePosition Position, int DollId)
+    private sealed record PreparingStore(Binding Seller, PrivateStorePosition Position, int? DollId)
     {
         internal byte[]? Title { get; set; }
     }
@@ -47,7 +47,7 @@ internal sealed partial class NativeWorldSessions
                 w.Byte(1); w.U16(stall.Seller.WorldUid); w.Dstr(stall.Title ?? []);
                 w.Byte((byte)(stall.Title == null ? 0 : 1));
                 w.Byte(stall.Position.Village); w.Byte(stall.Position.Area);
-                w.U16(unchecked((ushort)stall.Position.X)); w.U16(unchecked((ushort)stall.Position.Y)); w.Byte(1);
+                w.U16(unchecked((ushort)stall.Position.X)); w.U16(unchecked((ushort)stall.Position.Y)); w.Byte(stall.DollId.HasValue ? (byte)1 : (byte)0);
             }
             Notify(recipient, NotificationType.ENUM_NOTIPACKET_VILLAGE_OBJECT_LIST, w.ToArray());
         }
@@ -128,20 +128,26 @@ internal sealed partial class NativeWorldSessions
                     || !town.Areas.TryGetValue(pos.Area, out var area)) return 62;
                 if (owner._preparingStores.ContainsKey(binding.SelectionId) || owner._storeVisitors.ContainsKey(binding.SelectionId) || owner._trades.ContainsKey(binding.SelectionId)
                     || owner._machines.ContainsKey(binding.SelectionId) || CurrentParty?.Dungeon != null) return 60;
-                // Ordinary local accounts have no active premium type 8.
-                if (pos.DollSlot == ushort.MaxValue) return 63;
+                // VM 0x85BCE30 uses 0xffff exclusively for premium 8, never for a shop doll.
+                bool permit=owner.DungeonStore.ActiveContracts(character.Character.AccountId,owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds()).Any(c=>c.Type==8);
+                if (permit != (pos.DollSlot==ushort.MaxValue)) return 63;
                 if (!area.PrivateStoreEnabled) return 62;
                 var map = settings.TownTravel.Areas[(pos.Village, pos.Area)].ServerMap;
                 if (map.NpcPositions.Any(npc => Math.Abs((long)npc.X - pos.X) < 80 && Math.Abs((long)npc.Y - pos.Y) < 150))
                     return 82;
                 if (area.Type == "[dungeon gate]") return 62;
-                var doll = character.State.Items.SingleOrDefault(i => i.Location == "main" && i.Slot == pos.DollSlot);
-                if (doll is not { Stackable: true, Count: > 0 } ||
-                    NativeItemCatalog.For(settings.Archive).Get(doll.ItemId).ShopDollIndex == -1) return 22;
+                int? dollId=null;
+                if(!permit)
+                {
+                    var doll = character.State.Items.SingleOrDefault(i => i.Location == "main" && i.Slot == pos.DollSlot);
+                    if (doll is not { Stackable: true, Count: > 0 } ||
+                        NativeItemCatalog.For(settings.Archive).Get(doll.ItemId).ShopDollIndex == -1) return 22;
+                    dollId=doll.ItemId;
+                }
                 if (owner._preparingStores.Values.Any(s => s.Seller.ServerGroup == binding.ServerGroup &&
                     s.Seller.ChannelId == binding.ChannelId && s.Position.Village == pos.Village && s.Position.Area == pos.Area
                     && Math.Abs(s.Position.X - pos.X) < 50 && Math.Abs(s.Position.Y - pos.Y) < 80)) return 56;
-                var stall = new PreparingStore(binding, pos, doll.ItemId);
+                var stall = new PreparingStore(binding, pos, dollId);
                 owner._preparingStores.Add(binding.SelectionId, stall);
                 owner.PublishStore(stall, true);
                 owner.LeaveRecruitment(binding);
@@ -160,7 +166,7 @@ internal sealed partial class NativeWorldSessions
                 if (result.Error != 0) return result;
                 stall.Title = display.Title;
                 using var w = new PacketWriter();
-                w.U16(_binding.WorldUid); w.Dstr(display.Title); w.Byte(1);
+                w.U16(_binding.WorldUid); w.Dstr(display.Title); w.Byte(stall.DollId.HasValue ? (byte)1 : (byte)0);
                 var body = w.ToArray();
                 foreach (var peer in owner._inWorld.Values.Select(v => v.Member))
                     if (!peer.InDungeon && peer.ServerGroup == serverGroup && peer.ChannelId == channelId &&

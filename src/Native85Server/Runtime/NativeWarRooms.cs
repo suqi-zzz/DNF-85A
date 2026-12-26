@@ -3,7 +3,7 @@ using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
-internal sealed record WarRoomJoined(Guid Selection, byte[] Reply) : NativeDungeonPublication;
+internal sealed record WarRoomReply(Guid Selection,CommandType Command,byte[] Reply) : NativeDungeonPublication;
 internal sealed record WarRoomExit(Guid Selection,ushort Room) : NativeDungeonPublication;
 
 internal sealed partial class NativeWorldSessions
@@ -14,6 +14,9 @@ internal sealed partial class NativeWorldSessions
         internal readonly NativePvpParticipant Player = player;
         internal byte State;
         internal int Points;
+        internal bool Dead;
+        internal int CoinsUsed;
+        internal long? LastLifeRequest;
     }
 
     private sealed class WarRoom(NativeWarRoomSlot slot, NativePvfRuntime.Lease lease)
@@ -25,6 +28,10 @@ internal sealed partial class NativeWorldSessions
         internal byte State;
         internal int Step;
         internal long? Due;
+        internal long? DefeatDue;
+        internal bool WaveTimedOut;
+        internal bool PenaltySent;
+        internal bool Closing;
         internal ushort NextUid;
         internal readonly NativeWarField Field = new(lease.Resources.Archive,lease.Resources.Dungeons.Get(slot.Dungeon));
         internal WarFieldMonster[] Monsters=[];
@@ -37,6 +44,7 @@ internal sealed partial class NativeWorldSessions
     }
 
     private readonly Dictionary<(int Port, ushort Index), WarRoom> _warRooms = [];
+    private readonly Dictionary<(int Port,ushort Room,int Account),long> _warBans=[];
     private void WarFailure(int dungeon,int code)=>log?.Invoke($"WARROOM entry deferred dungeon={dungeon} sqlite={code}");
 
     internal sealed partial class Selection
@@ -45,7 +53,14 @@ internal sealed partial class NativeWorldSessions
         private int WarPort => serverGroup * 10000 + channelId;
         internal bool InWarRoom => _warRoom != null;
         internal bool InWarRoomIndex(ushort index)=>_warRoom?.Slot.Index==index;
-        internal long? WarDue { get { lock(owner._worldGate) return _warRoom?.Due; } }
+        internal long? WarDue
+        {
+            get
+            {
+                lock(owner._worldGate)
+                    return _warRoom is {DefeatDue:long fail,Due:long wave} ? Math.Min(fail,wave) : _warRoom?.Due;
+            }
+        }
         private int WarHour => owner.DungeonTime.GetUtcNow().ToOffset(TimeSpan.FromHours(8)).Hour;
         internal byte[] WarRoomList(NativeWarRoomSchedule rules)
         {
@@ -65,10 +80,17 @@ internal sealed partial class NativeWorldSessions
                 var resources = room?.Lease.Resources ?? request.Resources;
                 var rules = resources.WarRooms;
                 var listed = rules.Rooms(WarPort,WarHour).FirstOrDefault(r => r.Slot.Index == index);
-                if (listed.Slot == null || listed.State == byte.MaxValue || room?.State>=2) return 19;
+                if (listed.Slot == null || listed.State == byte.MaxValue || room?.Closing==true) return 19;
                 var slot = listed.Slot;
                 long now = owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
                 var role = character.Character;
+                var ban=(WarPort,index,role.AccountId);
+                if(owner._warBans.TryGetValue(ban,out long failed))
+                {
+                    if(now-failed<rules.BanSeconds) return 30;
+                    owner._warBans.Remove(ban);
+                }
+                if(room?.State>=2) return 19;
                 if (owner.DungeonStore.MercenaryRoster(role.AccountId,resources.PvpChannels.MinimumMercenaryLevel)
                     .Any(m => m.Character == role.Id && m.End > now)) return 21;
                 if (character.State.Money < rules.EntryFee(slot.Number)) return 10;
@@ -93,7 +115,7 @@ internal sealed partial class NativeWorldSessions
                 }
                 using var ack = new PacketWriter();
                 ack.Byte(1); ack.I32(character.State.Money); ack.U16(unchecked((ushort)(now - (room.Started ?? 0))));
-                _binding.Queue.TryWrite(new WarRoomJoined(_binding.SelectionId,ack.ToArray()));
+                _binding.Queue.TryWrite(new WarRoomReply(_binding.SelectionId,CommandType.ENUM_CMDPACKET_ENTER_WARROOM,ack.ToArray()));
                 PublishWarSeat(room,seat);
                 var area=WorldPackets.TutorialEntryVanished(character,worldUid,player.VisibleValues);
                 area[3]=254;
@@ -139,7 +161,21 @@ internal sealed partial class NativeWorldSessions
         {
             lock(owner._worldGate)
             {
-                if(_warRoom is not {Due:long due} room || due>now) return;
+                if(_warRoom is not {Due:long due} room) return;
+                if(room.DefeatDue is long failed && failed<=now && failed<=due)
+                {
+                    room.DefeatDue=null;room.Due=null;room.Closing=true;room.State=0;room.Step=0;
+                    foreach(var seat in room.Seats.OfType<WarSeat>())
+                    {
+                        if(owner.DungeonStore.GameMasterLevel(seat.Player.Account) is not >0)
+                            owner._warBans[(WarPort,room.Slot.Index,seat.Player.Account)]=now/1000;
+                        Notify(seat.Member,NotificationType.ENUM_NOTIPACKET_WALKOUT,[0,4]);
+                        seat.Member.Queue.TryWrite(new WarRoomExit(seat.Member.SelectionId,room.Slot.Index));
+                    }
+                    PublishWarState(room);
+                    return;
+                }
+                if(due>now) return;
                 if(room.State==1)
                 {
                     room.State=2;PublishWarState(room);room.Step=1;
@@ -161,6 +197,7 @@ internal sealed partial class NativeWorldSessions
                         owner.WarFailure(room.Slot.Dungeon,e.SqliteErrorCode);
                         return;
                     }
+                    room.WaveTimedOut=false;room.PenaltySent=false;
                     room.State=3;room.Monsters=wave.Monsters;room.NextUid=wave.NextUid;
                     PublishWarState(room);
                     foreach(var seat in seats)
@@ -176,6 +213,7 @@ internal sealed partial class NativeWorldSessions
                 }
                 else if(room.State==5)
                 {
+                    ReviveWarSeats(room);
                     var kicked=room.Ranking!;
                     room.State=0;room.Due=null;room.Step=0;room.Started=null;
                     Array.Clear(room.ResultWeights);
@@ -184,7 +222,7 @@ internal sealed partial class NativeWorldSessions
                         var member=room.Seats[index]!;
                         member.Member.Queue.TryWrite(new WarRoomExit(member.Member.SelectionId,room.Slot.Index));
                     }
-                    foreach(var seat in room.Seats.OfType<WarSeat>()) seat.Points=0;
+                    foreach(var seat in room.Seats.OfType<WarSeat>()) {seat.Points=0;seat.CoinsUsed=0;}
                     room.Ranking=null;PublishWarState(room);
                     if(room.Seats.OfType<WarSeat>().Count()-kicked.Length>2)
                     {
@@ -197,8 +235,11 @@ internal sealed partial class NativeWorldSessions
 
         private void CompleteWarWave(WarRoom room,long now,bool timeout)
         {
+            room.WaveTimedOut=timeout;
+            room.DefeatDue=null;
             if(room.Step<room.Field.Steps)
             {
+                ReviveWarSeats(room);
                 room.Monsters=[];room.State=4;PublishWarState(room);room.Step++;room.Due=now+10000;
                 return;
             }
@@ -212,17 +253,14 @@ internal sealed partial class NativeWorldSessions
             var result=owner.DungeonStore.CreditWarExperience(resources,channel,resources.Dungeons.Get(room.Slot.Dungeon),awards,true);
             room.Monsters=[];room.State=5;room.Due=now+24000;PublishWarState(room);
             using var ranks=new PacketWriter();ranks.Byte((byte)seats.Length);
-            using var penalty=new PacketWriter();penalty.Byte((byte)seats.Length);
             int minimum=totals.Values.Min();
             var kick=new List<int>();
             for(int n=0;n<seats.Length;n++)
             {
                 int i=seats[n]; var member=room.Seats[i]!;
                 member.Points=totals[i];if(member.Points==0) member.State=6;
-                penalty.Byte((byte)i);penalty.I32(member.Points);
             }
-            if(timeout)
-                foreach(var seat in room.Seats.OfType<WarSeat>()) Notify(seat.Member,NotificationType.ENUM_NOTIPACKET_WARROOM_PENALTY_WP,penalty.ToArray());
+            if(timeout) PublishWarPenalty(room);
             foreach(int i in seats.OrderByDescending(i=>totals[i]).ThenByDescending(i=>i))
             {
                 byte reason=(byte)(seats.Length>4 && totals[i]==minimum ? 10 : totals[i]<resources.WarRooms.KickPoint ? 9 : 0);
@@ -236,6 +274,88 @@ internal sealed partial class NativeWorldSessions
                 Notify(member.Member,(NotificationType)92,result[n].Result!);
                 Notify(member.Member,(NotificationType)96,ranks.ToArray());
                 member.Member.Queue.TryWrite(new NativeTradeInventoryReload(member.Member.SelectionId));
+            }
+        }
+
+        private static void PublishWarPenalty(WarRoom room)
+        {
+            using var penalty=new PacketWriter();
+            penalty.Byte((byte)room.Seats.Count(s=>s!=null));
+            for(int i=0;i<room.Seats.Length;i++)
+                if(room.Seats[i] is { } seat) { penalty.Byte((byte)i);penalty.I32(seat.Points); }
+            var packet=penalty.ToArray();
+            foreach(var peer in room.Seats.OfType<WarSeat>())
+                Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_WARROOM_PENALTY_WP,packet);
+            room.PenaltySent=true;
+        }
+        private static void WarLife(WarRoom room,int index,bool alive,bool byCoin,ushort points,ushort killer)
+        {
+            room.Seats[index]!.Dead=!alive;
+            using var w=new PacketWriter();
+            w.Byte((byte)index);w.Byte(alive ? (byte)1 : (byte)0);w.Byte(byCoin ? (byte)1 : (byte)0);
+            w.U16(points);w.U16(killer);
+            var packet=w.ToArray();
+            foreach(var peer in room.Seats.OfType<WarSeat>())
+                Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_WARROOM_DIE_STATE,packet);
+        }
+        private static void ReviveWarSeats(WarRoom room)
+        {
+            room.DefeatDue=null;
+            for(int i=0;i<room.Seats.Length;i++)
+                if(room.Seats[i] is {Dead:true}) WarLife(room,i,true,false,0,0);
+        }
+        internal byte WarDeath(byte killer,long sequence)
+        {
+            lock(owner._worldGate)
+            {
+                if(_warRoom is not {State:3 or 4 or 5,Closing:false} room) return 19;
+                int index=Array.FindIndex(room.Seats,s=>s?.Member.SelectionId==SelectionId);
+                var seat=room.Seats[index]!;
+                if(seat.Dead || sequence<=seat.LastLifeRequest) return 18;
+                var attacker=killer==255 ? null : room.Seats[killer];
+                ushort points=attacker==null || room.State==5 && !room.WaveTimedOut ? (ushort)0 : room.Field.PlayerKillPoints;
+                seat.LastLifeRequest=sequence;
+                WarLife(room,index,false,false,points,attacker?.Member.WorldUid ?? ushort.MaxValue);
+                if(attacker!=null)
+                {
+                    attacker.Points=checked(attacker.Points+points);
+                    foreach(var peer in room.Seats.OfType<WarSeat>())
+                        peer.Member.Queue.TryWrite(new WarRoomReply(peer.Member.SelectionId,CommandType.ENUM_CMDPACKET_DIE_WARROOM_CHARACTER,[1,killer]));
+                }
+                // Only HandleTimerTimeBomb enables immediate revival for a new death during intermission.
+                if(room.WaveTimedOut)
+                {
+                    ReviveWarSeats(room);
+                    if(room.Step!=room.Field.Steps && !room.PenaltySent)
+                    {
+                        int penalty=room.Lease.Resources.WarRooms.Penalty;
+                        foreach(var peer in room.Seats.OfType<WarSeat>())
+                            peer.Points=Math.Max(0,peer.Points-penalty);
+                        PublishWarPenalty(room);
+                    }
+                }
+                else if(room.Seats.OfType<WarSeat>().All(s=>s.Dead))
+                    room.DefeatDue=owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds()+10000;
+                return 0;
+            }
+        }
+        internal (byte Error,LoadedCharacter? Owner) ReviveWarMember(ushort uid,long sequence)
+        {
+            lock(owner._worldGate)
+            {
+                if(_warRoom is not {State:3 or 4,Closing:false} room) return (19,null);
+                var payer=room.Seats.Single(s=>s?.Member.SelectionId==SelectionId)!;
+                int index=Array.FindIndex(room.Seats,s=>s?.Member.WorldUid==uid);
+                var resources=room.Lease.Resources;
+                int limit=resources.Dungeons.Get(room.Slot.Dungeon).CoinLimit;
+                byte error=index<0 ? (byte)21 : !room.Seats[index]!.Dead || sequence<=payer.LastLifeRequest ? (byte)18 :
+                    payer.CoinsUsed>=limit ? (byte)22 : (byte)0;
+                var role=owner._inWorld[SelectionId].Character.Character;
+                var paid=owner.DungeonStore.ReviveSoloCharacter(role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive,false,error);
+                if(paid.Error!=0) return (paid.Error,null);
+                payer.CoinsUsed++;payer.LastLifeRequest=sequence;room.DefeatDue=null;
+                WarLife(room,index,true,true,0,0);
+                return (0,paid.Owner);
             }
         }
 
@@ -287,7 +407,7 @@ internal sealed partial class NativeWorldSessions
         {
             lock(owner._worldGate)
             {
-                if(_binding==null || _warRoom is not {} room || !room.Ground.TryGet(id,out var drop) || drop==null) return 21;
+                if(_binding==null || _warRoom is not {Closing:false} room || !room.Ground.TryGet(id,out var drop) || drop==null) return 21;
                 if(owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds()-room.DroppedAt[id]<=9 &&
                     drop.MonsterType!=ushort.MaxValue && drop.MonsterType!=worldUid) return 28;
                 var resources=room.Lease.Resources;

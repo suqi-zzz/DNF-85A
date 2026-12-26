@@ -33,8 +33,10 @@ internal sealed partial class LocalStore
         return reader.Read() ? new(reader.GetInt32(0),(byte[])reader[1],(byte[])reader[2],reader.GetInt32(3),reader.GetInt32(4)) : null;
     }
 
-    internal byte[]? ApplyToGuild(LocalCharacter actor, byte[]? name, byte[]? memo)
+    internal byte[]? ApplyToGuild(LocalCharacter actor, byte[]? name, byte[]? memo,
+        out (int Guild,HashSet<int> Officers)? notification)
     {
+        notification=null;
         lock (_gate)
         {
             using var db = Open();
@@ -62,6 +64,11 @@ internal sealed partial class LocalStore
                 cmd.Parameters.AddWithValue("$now",_clock.GetUtcNow().ToUnixTimeSeconds());
                 cmd.CommandText = "INSERT INTO native_guild_application VALUES($applicant,$guild,$memo,$now)";
                 cmd.ExecuteNonQuery();
+                cmd.CommandText = "SELECT character_id FROM native_guild_roles WHERE guild_id=$guild AND grade IN (1,2)";
+                var officers=new HashSet<int>();
+                using var rows=cmd.ExecuteReader();
+                while(rows.Read()) officers.Add(rows.GetInt32(0));
+                notification=(guild.Id,officers);
             }
             tx.Commit();
             return guild.Packet(name == null || memo != null);
@@ -95,6 +102,17 @@ internal sealed partial class LocalStore
             }
         using var w = new PacketWriter(); w.Byte(1); w.I32(count); w.Bytes(rows.ToArray());
         return w.ToArray();
+    }
+    internal int PendingGuildApplications(int character)
+    {
+        using var db=Open();using var cmd=db.CreateCommand();
+        cmd.CommandText="""
+            SELECT COUNT(*) FROM native_guild_application p JOIN characters c ON c.id=p.character_id
+            JOIN native_guild_roles r ON r.guild_id=p.guild_id
+            WHERE r.character_id=$role AND r.grade IN (1,2) AND c.slot>=0
+            """;
+        cmd.Parameters.AddWithValue("$role",character);
+        return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
     internal (byte[]? Reply, LoadedCharacter? Joined) ResolveGuildApplication(LocalCharacter actor, int target,

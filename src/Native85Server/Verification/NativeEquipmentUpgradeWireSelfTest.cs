@@ -75,6 +75,13 @@ internal static class NativeEquipmentUpgradeWireSelfTest
                 Stock(14,8);
                 Stock(2660238,1);
                 Stock(2660835,1);
+                Stock(690000113,6);
+                Stock(690001442,1);
+                Stock(15,2);
+                Stock(897,1);
+                Stock(690000114,1);
+                seeded.Add(necklace with {Slot=48, SealState=0, Attributes=3});
+                seeded.Add(necklace with {Slot=49, SealState=0, Attributes=35});
                 Stock(3326,100);
             }
             var before = initial.State with
@@ -286,6 +293,33 @@ internal static class NativeEquipmentUpgradeWireSelfTest
                     && sealedItems.All(i=>i.ItemId!=2660238) && sealedItems.Single(i=>i.ItemId==14).Count==1,
                     "wax charges and equipment state survive reload with reinforcement intact");
                 Console.WriteLine("PASS CMD81 wax cost, rollback, retry, seven-seal limit, one-shot wax and persistent equipment update");
+                foreach(int box in new[]{15,897,690000114})
+                {
+                    WorldItem Target()=>store.LoadCharacter(account.Id,role.Id,templates[job],archive).State.Items.Single(i=>i.Location=="main" && i.Slot==47);
+                    var prior=Target();
+                    var boxSlot=(ushort)seeded.Single(i=>i.ItemId==box).Slot;
+                    using var gradeRequest=new PacketWriter();
+                    gradeRequest.U16(47);gradeRequest.I32(prior.ItemId);gradeRequest.U16(boxSlot);
+                    var command=client.Encode(81,gradeRequest.ToArray());
+                    int firstGrade=client.Seen.Count;
+                    await client.Write(command);await Barrier(client);
+                    var ack=client.Seen.Skip(firstGrade).Single(p=>p.Class==1 && p.Id==81).Body;
+                    Check(ack[0]==1 && BitConverter.ToUInt16(ack,1)==boxSlot &&
+                        BitConverter.ToInt32(ack,3)==(box==15 ? 1 : 0) && BitConverter.ToUInt16(ack,7)==2,$"CMD81 grade box {box}: {Convert.ToHexString(ack)}");
+                    var rolled=Target();
+                    Check(rolled.AdditionalInfo!=prior.AdditionalInfo && rolled==prior with {AdditionalInfo=rolled.AdditionalInfo} &&
+                        client.Seen.Skip(firstGrade).Any(p=>p.Class==0 && p.Id==14 && BitConverter.ToUInt16(p.Body,3)==47 &&
+                        BitConverter.ToInt32(p.Body,9)==rolled.AdditionalInfo),"grade box only updates seed");
+                    await client.Write(command);await Barrier(client);
+                    Check(Target()==rolled,"grade box replay");
+                }
+                Check((await Wax(48,690000113))[0]==1 && (await Wax(49,690001442))[0]==1,"event wax and one-shot wax");
+                var eventState=store.LoadCharacter(account.Id,role.Id,templates[job],archive).State;
+                Check(eventState.Items.Single(i=>i.Location=="main" && i.Slot==48) is {SealState:1,Attributes:35} &&
+                    eventState.Items.Single(i=>i.Location=="main" && i.Slot==49) is {SealState:1,Attributes:67} &&
+                    eventState.Items.All(i=>i.ItemId is not (690000113 or 690001442 or 897 or 690000114)) &&
+                    eventState.Items.Single(i=>i.ItemId==15).Count==1,"event wax, grade box persistence");
+                Console.WriteLine("PASS CMD81 15/897/690000114 grade seed, options, replay and both event waxes");
                 var ore=seeded.Single(i=>i.ItemId==3326);
                 using var forge=new PacketWriter();
                 forge.U16((ushort)targetSlot); forge.I32(target.ItemId); forge.U16((ushort)ore.Slot); forge.Ascii("");

@@ -59,6 +59,17 @@ internal static class NativeDespairTowerSelfTest
         await using var host=new ServerHost(resources.Archive,directory,log,clock);
         var channel=resources.Channels.First(c=>c.ChannelId==11);
         byte[] selectFloor=[(byte)(resources.Tower.BaseDungeon&255),(byte)(resources.Tower.BaseDungeon>>8),0,0,0];
+        ushort SelectedUid(NativeNetworkRecoverySelfTest.Client client)
+        {
+            ushort uid=BinaryPrimitives.ReadUInt16LittleEndian(client.Seen.Single(p=>p.Class==1 && p.Id==4).Body.AsSpan(9));
+            // Existing users are sent before the selected character's own minimum record.
+            var own=client.Seen.First(p=>p.Class==0 && p.Id==2 && p.Body[0]==0 &&
+                p.Body.AsSpan(9).StartsWith(role.Name));
+            var party=client.Seen.Last(p=>p.Class==0 && p.Id==2 && p.Body[0]==1);
+            if(BitConverter.ToUInt16(own.Body,3)!=uid || BitConverter.ToUInt16(party.Body,3)!=uid)
+                throw new InvalidDataException($"Tower UID differs between selection {uid}, town and dungeon");
+            return uid;
+        }
         async Task ToGate(NativeNetworkRecoverySelfTest.Client client,string? login=null)
         {
             await client.Login(login ?? account.Login);await client.Select();
@@ -70,6 +81,8 @@ internal static class NativeDespairTowerSelfTest
         if (!namedFloor)
         {
             byte[] selectSao=[..BitConverter.GetBytes((ushort)3600),0,0,0];
+            if(DungeonRewardPackets.ReadSelect([2,1])!=new NativeCardSelectRequest(1,1))
+                throw new InvalidDataException("SAO keyboard lower card");
             using var report=new PacketWriter();
             report.Byte(0);report.U16(37);report.Byte(1);report.U16(1);report.U32(0);report.Byte(95);
             report.Byte(95);report.I32(1);report.I32(0);report.Zeros(20);report.Byte(0);
@@ -134,6 +147,8 @@ internal static class NativeDespairTowerSelfTest
                 await climb.Send(40,[1,0,2,0]);await climb.Send(439,[]);await climb.ReadUntil(1,439);
                 var death=climb.Seen.LastOrDefault(p=>p.Class==0 && p.Id==32 && p.Body[2]==0);
                 if(death==null) throw new InvalidDataException("SAO death missing");
+                if(BinaryPrimitives.ReadUInt16LittleEndian(death.Body)!=SelectedUid(climb))
+                    throw new InvalidDataException("SAO death UID differs from selected character");
                 var target=death.Body[..2];
                 await climb.Send(41,target);
                 if(!(await climb.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{0,17}))
@@ -167,6 +182,8 @@ internal static class NativeDespairTowerSelfTest
                 await climb.Write(buy);await climb.ReadUntil(1,71);await climb.Write(buy);
                 await climb.Send(439,[]);await climb.ReadUntil(1,439);
                 var afterCards=Reload();
+                if(!climb.Seen.Any(p=>p.Class==0 && p.Id==260 && p.Body[0]==9))
+                    throw new InvalidDataException("SAO next floor with a ticket must not report exhausted fatigue");
                 if(afterCards.Items.Single(i=>i.ItemId==10086505).Count!=awards.Normal.Item!.Count+awards.Paid.Item!.Count ||
                     afterCards.Money!=beforeCards.Money-awards.PaidCost || !store.LoadDungeonRound(prepared.Document.RunId,resources.Archive).Settled)
                     throw new InvalidDataException("SAO duplicate card charge or incorrect reward");
@@ -245,6 +262,18 @@ internal static class NativeDespairTowerSelfTest
                 throw new InvalidDataException("SAO disconnected score must settle once without purchasing a paid card");
             Console.WriteLine("PASS SAO paid selection, 2/3/4s timeout, two first clears, disconnect recovery and replay");
         }
+        if(!namedFloor)
+        {
+            await using var denied=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await ToGate(denied);await denied.Send(16,selectFloor);
+            await denied.Send(439,[]);await denied.ReadUntil(1,439);
+            if(!denied.Seen.Any(p=>p.Class==1 && p.Id==16 && p.Body.AsSpan().StartsWith(new byte[]{0,19})) ||
+                denied.Seen.Any(p=>p.Class==0 && p.Id==29) || Reload().Despair.Entries!=0)
+                throw new InvalidDataException("TOD first entry without 4473 must be refused");
+        }
+        var ticket=NativeItemCatalog.For(resources.Archive).Get(4473);
+        if(store.PickupMonsterStackable(account.Id,role.Id,template,resources.Archive,
+            NativeItemFactory.Standalone.CreateDefault(ticket,2,0)).Error!=0) throw new InvalidDataException("TOD tickets");
         if (namedFloor)
         {
             var modelAccount=store.Login("tower-model",20,1);
@@ -308,7 +337,9 @@ internal static class NativeDespairTowerSelfTest
                 throw new InvalidDataException("选层或入场计次时机有误。");
             var room=(await first.ReadUntil(0,29)).Body;
             await first.Send(37,new byte[8]);await first.ReadUntil(0,30);
-            if (Reload().Despair.Entries!=1) throw new InvalidDataException("首次免费进塔未计次。");
+            await first.Send(37,new byte[8]);await first.Send(439,[]);await first.ReadUntil(1,439);
+            if (Reload().Despair.Entries!=1 || Reload().Items.Single(i=>i.ItemId==4473).Count!=1)
+                throw new InvalidDataException("首次进塔计次或扣票错误。");
             ushort boss=BinaryPrimitives.ReadUInt16LittleEndian(room.AsSpan(23));
             await first.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(boss,suppressDrops:true));
             await first.ReadUntil(0,38);
@@ -328,6 +359,9 @@ internal static class NativeDespairTowerSelfTest
         await using var tomorrow=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await ToGate(tomorrow);
         var rollover=Reload().Despair;
+        int refill=NativeDailyItemRules.For(resources.Archive).ActiveRefills(clock.Now.ToUnixTimeSeconds()).Single(i=>i.Id==4473).Count;
+        if(Reload().Items.Single(i=>i.ItemId==4473).Count!=refill)
+            throw new InvalidDataException("TOD next-day refill did not match the active PVF");
         if (rollover.Entries!=0 || rollover.LastFloor!=1 || rollover.WeeklyEntries!=saved.Despair.WeeklyEntries ||
             rollover.LastClearRun!=saved.Despair.LastClearRun || rollover.LastClear!=saved.Despair.LastClear)
             throw new InvalidDataException("跨日后未独立重置每日进塔次数。");
@@ -342,7 +376,54 @@ internal static class NativeDespairTowerSelfTest
         if (entered.Entries!=1 || entered.WeeklyEntries!=rollover.WeeklyEntries+1 || entered.LastFloor!=1 ||
             Owned(Reload())!=before+5)
             throw new InvalidDataException("第二层首次加载计次或已有奖励异常。");
-        Console.WriteLine("PASS next-day reset, retained clear progress and free admission to configured second floor");
-        Console.WriteLine("PASS tower selector, free entry, load accounting, boss death, disconnect before result, relog and five rewards once");
+        if(Reload().Items.Single(i=>i.ItemId==4473).Count!=refill-resources.Dungeons.Get(resources.Tower.Dungeon(2)).RequiredItem!.Value.Count)
+            throw new InvalidDataException("TOD second day debit");
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=database}.ToString()))
+        {
+            db.Open();using var grant=db.CreateCommand();
+            grant.CommandText="UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            grant.Parameters.AddWithValue("$state",JsonSerializer.Serialize(Reload().CreditPaidCoins(4)));
+            grant.Parameters.AddWithValue("$id",role.Id);grant.ExecuteNonQuery();
+        }
+        int towerCoins=Reload().Coins;
+        ushort selectedUid=SelectedUid(tomorrow);
+        var floorRule=resources.Dungeons.Get(resources.Tower.Dungeon(2));
+        if(floorRule.CoinLimit!=3) throw new InvalidDataException("TOD floor 2 coin limit");
+        for(int n=0;n<=floorRule.CoinLimit;n++)
+        {
+            int mark=tomorrow.Seen.Count;
+            await tomorrow.Send(40,[1,0,2,0]);var dead=(await tomorrow.ReadUntil(0,32)).Body;
+            await tomorrow.Send(439,[]);await tomorrow.ReadUntil(1,439);
+            if(dead[2]!=0 || Reload().Despair!=entered) throw new InvalidDataException("TOD death state");
+            if(BinaryPrimitives.ReadUInt16LittleEndian(dead)!=selectedUid)
+                throw new InvalidDataException($"TOD death expected UID {selectedUid}, got {BitConverter.ToUInt16(dead)}");
+            if(n<floorRule.CoinLimit) clock.Now=clock.Now.AddMilliseconds(9999);
+            var revive=tomorrow.Encode(41,dead[..2]);await tomorrow.Write(revive);
+            var response=(await tomorrow.ReadUntil(1,41)).Body;
+            if(n==floorRule.CoinLimit)
+            {
+                if(response[0]!=0 || response[1]!=22 || Reload().Coins!=towerCoins-n)
+                    throw new InvalidDataException("TOD coin limit failed");
+            }
+            else
+            {
+                if(!response.AsSpan().StartsWith(new byte[]{1,dead[0],dead[1],0}) || Reload().Coins!=towerCoins-n-1 ||
+                    tomorrow.Seen.Last(p=>p.Class==0 && p.Id==32).Body[2]!=1)
+                    throw new InvalidDataException($"TOD paid revival {n+1}");
+                if(tomorrow.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==32 &&
+                    BinaryPrimitives.ReadUInt16LittleEndian(p.Body)==selectedUid && p.Body[2]==1)!=1)
+                    throw new InvalidDataException($"TOD revival {n+1} missing or repeated for UID {selectedUid}");
+                await tomorrow.Write(revive);
+                if((await tomorrow.ReadUntil(1,41)).Body[0]!=0 || Reload().Coins!=towerCoins-n-1)
+                    throw new InvalidDataException("TOD duplicate revival charged again");
+            }
+            string message=n==floorRule.CoinLimit ? "复活次数已用尽" : $"剩余复活次数 {floorRule.CoinLimit-n}";
+            if(!tomorrow.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id==12 &&
+                p.Body.AsSpan().IndexOf(System.Text.Encoding.UTF8.GetBytes(message))>=0))
+                throw new InvalidDataException($"TOD missing death notice: {message}");
+        }
+        clock.Now=clock.Now.AddSeconds(10);await tomorrow.Send(439,[]);await tomorrow.ReadUntil(0,23);
+        if(Reload().Despair!=entered || Owned(Reload())!=before+5) throw new InvalidDataException("TOD defeat credited rewards");
+        Console.WriteLine("PASS TOD admission, repeat loading, next day debit, death timeout, first floor paid once");
     }
 }

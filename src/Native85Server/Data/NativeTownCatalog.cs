@@ -29,6 +29,21 @@ internal sealed class NativeTownCatalog
 {
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeTownCatalog> Catalogs = new();
     internal IReadOnlyDictionary<int, NativeTownDefinition> Towns { get; }
+    internal NativeTownDefinition? ChannelTown(ChannelDefinition channel)
+    {
+        // VM getCurCharacVill 0x861BFC0 resolves the channel town independently of the saved village.
+        string? resource=channel.Environment switch
+        {
+            19=>"town/ZombiMode.twn",
+            >=14 and <=16=>"town/Fair_PVP.twn",
+            // Ordinary PvP uses the separate pvp_village_ initialized to Hendon Myre.
+            8 or 13=>"town/HendonMyre.twn",
+            _=>null
+        };
+        if(resource==null) return null;
+        return Towns.Values.SingleOrDefault(t=>t.Resource.Equals(resource,StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidDataException($"频道 {channel.ChannelId} 缺少专属城镇 {resource}");
+    }
     internal static bool IsSeriaRoom(NativeTownDefinition town, int area)
         => town.Id >= 12 && town.Areas.Count != 0 && town.GateArea == area;
     internal static NativeTownCatalog For(NativePvfArchive archive) => Catalogs.GetValue(archive, value => new(value));

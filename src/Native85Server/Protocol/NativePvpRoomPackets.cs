@@ -39,24 +39,27 @@ internal static class NativePvpRoomPackets
     internal readonly record struct RankedPlayer(byte Seat, ushort Uid, int Score, int Kills, bool Won, NativePvpWalletReceipt Wallet,
         int DeathmatchKills = 0, int DeathmatchDeaths = 0);
 
-    // Normal-mode PvP_Room::pvp_reward, verified against the 85A VM at 0x8456EB0.
-    internal static byte[] End(RankedPlayer recipient, IReadOnlyList<RankedPlayer> ranking, NativePvpGrades grades,
+    // Paired 85A VM PvP_Room::pvp_reward at 0x84941B0, client reader at 0x593EE0.
+    internal static byte[] End(RankedPlayer recipient, IReadOnlyList<RankedPlayer> ranking, NativePvpBattleRules rules,
         ushort sweepUid = ushort.MaxValue, byte relayKills = byte.MaxValue)
     {
         using var w = new PacketWriter();
         byte winner = ranking.Where(p => p.Won).Select(p => p.Seat).DefaultIfEmpty(byte.MaxValue).Min();
         var ace = ranking.OrderByDescending(p => p.Kills).ThenByDescending(p => p.Score).ThenBy(p => p.Seat).First();
-        w.Byte(winner); w.I32(recipient.Wallet.WinPoints); w.Byte(recipient.Wallet.Record.Grade);
+        bool fairWithoutSeals=rules.Environment is 14 or 16;
+        w.Byte(winner); w.I32(fairWithoutSeals ? 0 : recipient.Wallet.WinPoints); w.Byte(recipient.Wallet.Record.Grade);
         w.I32(recipient.Wallet.RatingDelta); w.Byte(checked((byte)ranking.Count));
         foreach (var player in ranking)
         {
             var record = player.Wallet.Record;
-            var range = grades.Range(record.Grade);
+            var range = rules.Grades.Range(record.Grade);
             w.U16(player.Uid); w.I32(player.Score); w.Byte(record.Grade); w.I32(record.Points);
             w.I32(range.Current); w.I32(range.Next);
             w.I32(player.DeathmatchKills); w.I32(player.DeathmatchDeaths);
         }
         w.U16(ace.Uid); w.U16(sweepUid); w.I32(0); w.Byte(winner == byte.MaxValue ? (byte)1 : (byte)0);
+        // The client also reads both seal fields on preliminary channels (0x93F330).
+        if(fairWithoutSeals) { w.U16(0);w.U16(0); }
         w.Byte(recipient.Wallet.Within != 0 ? (byte)1 : (byte)0); w.Byte(relayKills);
         return w.ToArray();
     }

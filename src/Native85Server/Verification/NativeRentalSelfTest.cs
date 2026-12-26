@@ -13,13 +13,17 @@ internal static class NativeRentalSelfTest
         var t=source.Tokens(file);
         int at=NativePvfSections.FindUnique(t,file,"[section]");
         byte[] raw=NativePvfFixture.ChangeToken(source,file,t[at+2],0);
+        int coin=NativePvfSections.FindUnique(t,file,"[coin info]")+1;
+        int medium=Enumerable.Range(coin,t.Count-coin).First(i=>t[i].Text=="[medium]");
+        NativePvfFixture.ChangeToken(source,file,t[medium+2],0,raw);
         int first=Enumerable.Range(at,t.Count-at).First(i=>t[i].Text=="[package selection]")+1;
         NativePvfFixture.ChangeToken(source,file,t[first+1],7,raw);
         string path=Path.Combine(directory,"rental.pvf");
         NativePvfFixture.Write(source,path,new Dictionary<string,byte[]> { [file]=raw });
         using var resources=new NativePvfResources(path,1);
         string database=Path.Combine(directory,"native85.db");
-        var store=new LocalStore(database);
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime((NativeChannelSchedule.Load(directory).DayStart(DateTimeOffset.UtcNow)+3600)*1000);
+        var store=new LocalStore(database,clock);
         var account=store.Login("dimension-rent",20,1);
         var template=resources.Templates[0];
         if(store.Create(account,"Renter"u8.ToArray(),template)!=0) throw new InvalidDataException("rental fixture");
@@ -30,9 +34,18 @@ internal static class NativeRentalSelfTest
         sql.Parameters.AddWithValue("$id",role.Id); sql.ExecuteNonQuery();
         using var limit=new CancellationTokenSource(TimeSpan.FromSeconds(50));
         using var log=File.CreateText(Path.Combine(directory,"rental-session.log"));log.AutoFlush=true;
-        await using var host=new ServerHost(resources.Archive,directory,log);
+        await using var host=new ServerHost(resources.Archive,directory,log,clock);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token);
-        await client.Login(account.Login);await client.Select();
+        async Task CheckRoster(NativeNetworkRecoverySelfTest.Client connection,byte expected)
+        {
+            await connection.Send(8,[0,0,2]);
+            var list=(await connection.ReadUntil(0,2)).Body;
+            int equipment=10+2+4+role.Name.Length+6;
+            int pcFlag=equipment+1+list[equipment]*22+5;
+            if(list[pcFlag]!=expected || BitConverter.ToInt32(list,pcFlag+1)!=expected)
+                throw new InvalidDataException($"PC room roster expected {expected}, got {list[pcFlag]}/{BitConverter.ToInt32(list,pcFlag+1)}");
+        }
+        await client.Login(account.Login);await CheckRoster(client,0);await client.Select();
         var missions=store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.PvpMissions!;
         if(!missions.Active.Keys.Any(k=>k is 31 or 32)) throw new InvalidDataException("missing combo fixture");
         if(client.Seen.Any(p=>p.Class==0 && p.Id==320))
@@ -50,6 +63,32 @@ internal static class NativeRentalSelfTest
         if(denied.Byte()!=0 || denied.Byte()!=8) throw new InvalidDataException("rental event inactive");
         var noPc=await Rent(1,0);
         if(noPc.Byte()!=0 || noPc.Byte()!=8) throw new InvalidDataException("rental without PC room");
+        async Task Claim(NativeNetworkRecoverySelfTest.Client player,LocalCharacter actor,int item,byte error,byte remaining)
+        {
+            int start=player.Seen.Count;
+            var frame=player.Encode(697,BitConverter.GetBytes(item));
+            await player.Write(frame);
+            await player.Send(439,[]);await player.ReadUntil(1,439);
+            var notices=player.Seen.Skip(start).Where(p=>p.Class==1 && p.Id==697 || p.Class==0 && p.Id is 14 or 654).ToArray();
+            if(error!=0)
+            {
+                if(notices.Length!=1 || notices[0].Id!=697 || !notices[0].Body.AsSpan().StartsWith(new byte[]{0,error}))
+                    throw new InvalidDataException($"CMD697 expected refusal {error}, received {string.Join(',',notices.Select(p=>p.Id))}");
+                return;
+            }
+            if(!notices.Select(p=>p.Id).SequenceEqual(new ushort[]{697,14,654}) || notices[0].Body[0]!=1 ||
+                notices[2].Body[0]!=remaining || BitConverter.ToInt32(notices[1].Body,5)!=item)
+                throw new InvalidDataException($"CMD697 missing award {item}, remaining {remaining}");
+            int slot=BitConverter.ToUInt16(notices[1].Body,3);
+            var saved=store.LoadCharacter(actor.AccountId,actor.Id,template,resources.Archive).State;
+            if(saved.Items.Single(i=>i.ItemId==item && i.Location=="main") is not {Count:1} granted || granted.Slot!=slot)
+                throw new InvalidDataException("PC scroll not saved at announced slot");
+            start=player.Seen.Count;
+            await player.Write(frame);await player.Send(439,[]);await player.ReadUntil(1,439);
+            if(player.Seen.Skip(start).Any(p=>p.Class==0 && p.Id is 14 or 654 || p.Class==1 && p.Id==697 && p.Body[0]==1))
+                throw new InvalidDataException("duplicate PC scroll grant");
+        }
+        await Claim(client,role,8495,7,0);
         store.GmSetPvpGrade(role,resources,20);
         var pc=store.GmPcRoomDay(role,resources);
         var frame=client.Encode(491,[1,1,0,0]);
@@ -57,12 +96,16 @@ internal static class NativeRentalSelfTest
         var pcReply=(await client.ReadUntil(1,491)).Body;
         WorldItem PcGear()=>store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Single(i=>i.RentalType==1);
         var pcFields=new PacketReader(pcReply);
-        if(pcFields.Byte()!=1 || pcFields.Byte()!=0 || PcGear().ItemId!=27164 || PcGear().Attributes%32!=7)
-            throw new InvalidDataException($"PC room rental with active contract: {Convert.ToHexString(pcReply)}");
+        if(resources.PcRoomRental.Resolve(role,new(1,0,0),20)?.Single().Item!=27164 ||
+            resources.PcRoomRental.Resolve(role,new(1,0,1),20)?.Single().Item!=27361 ||
+            resources.PcRoomRental.Resolve(role,new(1,0,0),0)!=null)
+            throw new InvalidDataException("PC room rental PVF section boundaries");
+        if(pcFields.Byte()!=1 || pcFields.Byte()!=0 || PcGear().ItemId!=27169 || PcGear().Attributes%32!=7)
+            throw new InvalidDataException($"PC room rental level 65, PVP 20: {Convert.ToHexString(pcReply)}, actual={PcGear().ItemId}");
         pcFields.EndWithCipherTail();
         await client.Write(frame);
         var bad=await Rent(1,255);
-        if(bad.Byte()!=0 || bad.Byte()!=1 || PcGear().ItemId!=27164) throw new InvalidDataException("PC rental replay or invalid choice");
+        if(bad.Byte()!=0 || bad.Byte()!=1 || PcGear().ItemId!=27169) throw new InvalidDataException("PC rental replay or invalid choice");
         var held=PcGear();
         var wearing=store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items
             .SingleOrDefault(i=>i.Location=="equipment" && i.Slot==11);
@@ -78,15 +121,30 @@ internal static class NativeRentalSelfTest
         var savedReserve=store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Where(i=>i.Location=="reserve_equipment").ToArray();
         if(reserveSwap.Byte()!=1 || reserveSwap.Byte()!=0 || reserve[2]!=0 || reserve[3]!=expectedReserve.Length ||
             !savedReserve.OrderBy(i=>i.Slot).SequenceEqual(expectedReserve.OrderBy(i=>i.Slot).Select(i=>i with {Location="reserve_equipment"})) ||
-            PcGear().ItemId!=27361)
+            PcGear().ItemId!=27366)
             throw new InvalidDataException($"PC replacement must retain {expectedReserve.Length} unrelated pieces, received {reserve[3]}, set {reserve[2]}");
         var swap=await Rent(1,1);
-        if(swap.Byte()!=1 || swap.Byte()!=1 || PcGear().ItemId!=27361) throw new InvalidDataException("PC rental replacement");
+        if(swap.Byte()!=1 || swap.Byte()!=1 || PcGear().ItemId!=27366) throw new InvalidDataException("PC rental replacement");
         store.GmSetPvpGrade(role,resources,0);
+        var now=clock.GetUtcNow();
+        var reselected=store.EnterTownOnSelection(account.Id,role.Id,template,resources.Archive,resources.Towns,
+            pc.State.FatigueDayStartUtc!.Value,resources.Fatigue.Maximum(store.MaximumFatigueFactor,store.WeekendFatigueEvent),
+            resources.Blacklist,now.ToUnixTimeSeconds());
+        if(reselected.State.Items.Any(i=>i.RentalType==1) || reselected.Character.PcRoomUntil<=now.ToUnixTimeSeconds())
+            throw new InvalidDataException("PC rental must return on selection without removing entitlement");
         var below=await Rent(1,0);
-        if(below.Byte()!=0 || below.Byte()!=1 || PcGear().ItemId!=27361) throw new InvalidDataException("PC rental below first section");
+        if(below.Byte()!=1 || below.Byte()!=0 || PcGear().ItemId!=27169) throw new InvalidDataException("PC rental level 65, PVP 0");
+        var renewed=PcGear();
         sql.CommandText="INSERT INTO dnf_event_log(event_type,server_id,start_time,end_time,parameter1,parameter2) VALUES(94,0,0,0,0,0)";
         sql.ExecuteNonQuery();
+        var life=new NativeRevivalState();
+        var dimension=resources.Dungeons.Get(62);
+        long current=now.ToUnixTimeSeconds();
+        if(life.Rules(dimension,1,1,resources,store,current)!=(true,(int?)null) ||
+            life.Rules(dimension,2,3,resources,store,current)!=(false,(int?)null) ||
+            life.Rules(resources.Dungeons.Get(1500),1,1,resources,store,current).Free)
+            throw new InvalidDataException("event 94 free revival must follow the active difficulty and dungeon");
+        Console.WriteLine("PASS event 94 changed PVF: medium free, hard paid, ancient dungeon unaffected");
         var rented=await Rent(2,0);
         if(rented.Byte()!=1 || rented.Byte()!=0) throw new InvalidDataException("rental acquisition");
         WorldItem[] Gear()=>store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Where(i=>i.RentalType==2).ToArray();
@@ -98,13 +156,99 @@ internal static class NativeRentalSelfTest
         var replaced=await Rent(2,1);
         if(replaced.Byte()!=1 || replaced.Byte()!=before.Length || Gear().Length!=before.Length ||
             Gear().Any(i=>i.ItemId==t[first].ScanInt(file))) throw new InvalidDataException("rental replacement");
-        if(PcGear().ItemId!=27361) throw new InvalidDataException("dimension rental removed PC gear");
+        if(PcGear()!=renewed) throw new InvalidDataException("dimension rental changed PC gear");
+        await client.DisposeAsync();
+        await using var reconnect=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token);
+        await reconnect.Login(account.Login);
+        await CheckRoster(reconnect,1);
+        await reconnect.Select();
+        await reconnect.Send(439,[]);await reconnect.ReadUntil(1,439);
+        if(!reconnect.Seen.Any(p=>p.Class==0 && p.Id==654 && p.Body[0]==4))
+            throw new InvalidDataException("missing four daily PC scrolls on login");
+        await Claim(reconnect,role,3037,1,4);
+        sql.CommandText="CREATE TRIGGER refuse_scroll BEFORE INSERT ON event_ingame_history WHEN NEW.type=-697 BEGIN SELECT RAISE(ABORT,'scroll quota'); END";
+        sql.ExecuteNonQuery();
+        try
+        {
+            await Claim(reconnect,role,8495,1,4);
+            if(store.PcScrollsLeft(account.Id)!=4 || store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Any(i=>i.ItemId==8495))
+                throw new InvalidDataException("PC scroll transaction did not roll back");
+        }
+        finally {sql.CommandText="DROP TRIGGER refuse_scroll";sql.ExecuteNonQuery();}
+        await Claim(reconnect,role,8495,0,3);
+        await Claim(reconnect,role,8495,4,3);
+        await Claim(reconnect,role,8496,0,2);
+        var ownedScroll=store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Single(i=>i.ItemId==8495);
+        using var use=new PacketWriter();
+        use.U16((ushort)ownedScroll.Slot);use.Byte(0);use.I32(1);use.I32(8495);use.I32(0);
+        await reconnect.Send(44,use.ToArray());
+        if(!(await reconnect.ReadUntil(1,44)).Body.AsSpan().StartsWith(new byte[]{0,19}))
+            throw new InvalidDataException("PC battle scroll accepted in town");
+        if(store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Any(i=>i.RentalType==1) ||
+            Gear().Length!=before.Length) throw new InvalidDataException("PC rental return on reconnect changed dimension gear or left weapon");
+        await reconnect.Send(491,[1,1,0,0]);
+        if((await reconnect.ReadUntil(1,491)).Body[0]!=1 || PcGear().ItemId!=27169)
+            throw new InvalidDataException("PC rental not available directly after login");
+        await reconnect.Send(15,[]);await reconnect.ReadUntil(0,27);
+        await reconnect.Send(16,[..BitConverter.GetBytes((ushort)NativeTutorial.DungeonIdFor(role.Job)),0,0,0]);
+        await reconnect.ReadUntil(0,29);
+        await reconnect.Send(37,new byte[8]);await reconnect.ReadUntil(0,30);
+        await Claim(reconnect,role,8496,1,2);
+        await reconnect.Send(44,use.ToArray());
+        var used=(await reconnect.ReadUntil(1,44)).Body;
+        if(used[0]!=1) throw new InvalidDataException($"PC scroll use refused {used[1]}");
+        var applied=store.LoadCharacter(account.Id,role.Id,template,resources.Archive).State;
+        if(applied.Items.Any(i=>i.ItemId==8495) || !applied.EffectItems.Any(e=>e.ItemId==8495 && e.ExpireUtcSecond==clock.GetUtcNow().ToUnixTimeSeconds()+1800))
+            throw new InvalidDataException("PC scroll consumption or PVF duration");
+        await reconnect.DisposeAsync();
+        await using(var restored=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token))
+        {
+            await restored.Login(account.Login);await restored.Select();await restored.Send(439,[]);await restored.ReadUntil(1,439);
+            var effect=new PacketReader(restored.Seen.Single(p=>p.Class==0 && p.Id==174).Body);
+            if(effect.Byte()!=1 || effect.I32()!=8495 || effect.I32()!=1800)
+                throw new InvalidDataException("PC scroll effect missing after reconnect");
+        }
+        if(store.Create(account,"ScrollAlt"u8.ToArray(),template)!=0) throw new InvalidDataException("PC scroll alt");
+        var alt=store.Characters(account.Id).Single(c=>c.Id!=role.Id);
+        await using(var switched=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token))
+        {
+            await switched.Login(account.Login);await switched.Select(1);
+            await switched.Send(439,[]);await switched.ReadUntil(1,439);
+            if(!switched.Seen.Any(p=>p.Class==0 && p.Id==654 && p.Body[0]==2))
+                throw new InvalidDataException("PC remaining not shared on relog");
+            await Claim(switched,alt,8495,0,1);
+            await Claim(switched,alt,8496,0,0);
+            await Claim(switched,alt,8495,22,0);
+            var day=NativeChannelSchedule.Load(directory).DayStart(clock.GetUtcNow());
+            int atReset=switched.Seen.Count;
+            clock.Advance((day+86400)*1000-clock.GetUtcNow().ToUnixTimeMilliseconds());
+            await switched.Send(439,[]);await switched.ReadUntil(1,439);
+            if(!switched.Seen.Skip(atReset).Any(p=>p.Class==0 && p.Id==654 && p.Body[0]==4))
+                throw new InvalidDataException("PC scrolls not refreshed at fatigue reset");
+            if(store.PcScrollsLeft(account.Id)!=4) throw new InvalidDataException("PC scroll quota not reset in storage");
+            clock.Advance(pc.Character.PcRoomUntil*1000-clock.GetUtcNow().ToUnixTimeMilliseconds());
+            await switched.Send(439,[]);await switched.ReadUntil(1,439);
+            if(switched.Seen.Last(p=>p.Class==0 && p.Id==654).Body[0]!=0) throw new InvalidDataException("PC scroll eligibility not cleared");
+            await Claim(switched,alt,8495,7,0);
+            using var gm=db.CreateCommand();
+            gm.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($id,1)";
+            gm.Parameters.AddWithValue("$id",account.Id);gm.ExecuteNonQuery();
+            foreach(string text in new[]{resources.GameMasterCommands.StartMode!,"pcroom on"})
+            {
+                using var message=new PacketWriter();message.Ascii("//"+text);
+                await switched.Send(176,message.ToArray());
+            }
+            await switched.Send(439,[]);await switched.ReadUntil(1,439);
+            if(switched.Seen.Last(p=>p.Class==0 && p.Id==654).Body[0]!=4)
+                throw new InvalidDataException("PC room realm activation left online character at zero scrolls");
+        }
+        Console.WriteLine("PASS daily PC scrolls: entitlement, two choices, duplicate, shared quota, reconnect and online reset");
         var later=new LocalStore(database,new NativeNetworkRecoverySelfTest.ManualTime(pc.Character.PcRoomUntil*1000));
         var expired=later.RefreshContractSkills(role,resources);
         if(expired.State.Items.Any(i=>i.RentalType==1) || Gear().Length!=before.Length ||
             later.LoadCharacter(account.Id,role.Id,template,resources.Archive).State.Items.Any(i=>i.RentalType==1))
             throw new InvalidDataException("PC rental expiry");
         Console.WriteLine($"PASS dimension rental: event gating, active PVF weapon +7 and {before.Length-1} class items, invalid choice and replacement");
-        Console.WriteLine("PASS PC room rental: contract, grade, replay, swap, expiry and dimension isolation");
+        Console.WriteLine("PASS PC room rental: contract, level, replay, swap, reselection, expiry and dimension isolation");
     }
 }

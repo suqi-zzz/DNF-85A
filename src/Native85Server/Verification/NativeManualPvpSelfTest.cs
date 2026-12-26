@@ -197,6 +197,19 @@ internal static class NativeManualPvpSelfTest
 
     internal static async Task Run(NativePvfArchive archive, string directory)
     {
+        var rules=new NativePvpBattleRules(new(archive),new(archive),8,0);
+        NativePvpRoomPackets.RankedPlayer winner=new(1,101,120,2,true,new(1,789,new(1,0,0,0,0),0,1,false));
+        NativePvpRoomPackets.RankedPlayer loser=new(2,102,60,1,false,new(2,500,new(0,1,0,0,0),0,0,false));
+        foreach(int environment in new[]{8,13,16,14})
+        {
+            byte[] packet=NativePvpRoomPackets.End(winner,[winner,loser],rules with {Environment=environment},101,2);
+            bool fair=environment is 14 or 16;
+            int tail=11+27*2+9;
+            if(BitConverter.ToInt32(packet,1)!=(fair ? 0 : 789) || packet[10]!=2 ||
+                packet.Length!=tail+(fair ? 6 : 2) || fair && BitConverter.ToUInt32(packet,tail)!=0 ||
+                packet[^2]!=1 || packet[^1]!=2)
+                throw new InvalidDataException($"NOTI47 channel type {environment}: balance={BitConverter.ToInt32(packet,1)}, size={packet.Length}");
+        }
         var store = new LocalStore(Path.Combine(directory, "native85.db"));
         var accounts = new[] {store.Login("arena-owner",20,0), store.Login("arena-member",20,1)};
         var templates = CharacterTemplates.Load(archive);

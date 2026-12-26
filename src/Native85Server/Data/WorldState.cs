@@ -187,6 +187,12 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public byte Direction { get; init; }
     internal const ushort DefaultMaximumFatigue = 156; // 85A DEFAULT_MAX_FATIGUE
     public ushort Fatigue { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public ushort BatteryCharge {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public ushort GrowthBuff {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public int PendingChampionBuff {get;init;}
     public long? FatigueDayStartUtc { get; init; }
     internal WorldState AtFatigueDay(long dayStart, ushort maximum, NativeQuestCatalog quests)
     {

@@ -41,6 +41,8 @@ internal sealed record LotteryOutcome(byte Error, LoadedCharacter? Owner = null,
     byte[]? Broadcast = null)
 {
     internal (string Location,int Slot)[] BoxChanges { get; init; } = [];
+    internal IReadOnlyList<byte[]> MailResults {get;init;}=[];
+    internal IReadOnlyList<NativePremiumTime> ActivatedContracts {get;init;}=[];
 }
 
 internal sealed partial class LocalStore

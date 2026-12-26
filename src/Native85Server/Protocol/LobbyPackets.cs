@@ -76,8 +76,8 @@ internal static class LobbyPackets
         if (tutorialFlags.Count > byte.MaxValue) throw new InvalidDataException("教程标志数量超出原生 CMD4 范围。");
         writer.Byte(checked((byte)tutorialFlags.Count));
         writer.Bytes(tutorialFlags.ToArray());
-        writer.U16(0); // fatigue battery charging
-        writer.U16(0); // grown-up fatigue buff
+        writer.U16(state.BatteryCharge);
+        writer.U16(state.GrowthBuff);
         writer.Byte(0); // trade punishment over thirty days
         byte[] result = writer.ToArray();
         if (result.Length != 170 + 5 * (contracts?.Count ?? 0) + tutorialFlags.Count)
@@ -154,7 +154,7 @@ internal static class LobbyPackets
         return request;
     }
     internal static byte[] Roster(LocalAccount account, IReadOnlyList<LocalCharacter> characters, NativeCharacterNames names,
-        CharacterManageInfo manage, bool suppressUpgrades = false)
+        CharacterManageInfo manage, bool suppressUpgrades = false, bool privateStorePermit=false, bool pcRoom=false)
     {
         using var writer = new PacketWriter();
         writer.Byte(2); writer.Byte(account.SlotLimit); writer.Byte(account.SlotEffectCount);
@@ -168,7 +168,8 @@ internal static class LobbyPackets
             writer.Byte(c.Job); writer.Byte(c.GrowType); writer.Byte(c.Level);
             writer.Byte(0); writer.Byte(c.RenamePending ? (byte)8 : (byte)0);
             InventoryPackets.CompactEquipment(writer, c.EquipmentView, false, suppressUpgrades);
-            writer.I32(0); writer.Byte(0); writer.Byte(0); writer.I32(0);
+            writer.I32(c.RosterGuildId); writer.Byte(privateStorePermit ? (byte)1 : (byte)0);
+            writer.Byte(pcRoom ? (byte)1 : (byte)0); writer.I32(pcRoom ? 1 : 0);
             writer.Byte((byte)(NativeGameOptionPackets.CharacterBaseVisible |
                 (c.RosterGrowAvatarVisible ? NativeGameOptionPackets.GrowAvatarVisibleFlag : 0)));
             int adjacent = index ^ 1;

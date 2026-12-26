@@ -38,6 +38,17 @@ internal sealed partial class NativeWorldSessions
                 foreach(var peer in owner._inWorld.Values.Where(p=>p.Member.ServerGroup==serverGroup && p.Character.State.GuildId==guild))
                     Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_GUILD_MESSAGE_TO_GUILD_MEMBER,body);
         }
+        internal void NotifyGuildApplication(int guild,IReadOnlySet<int> officers,byte[] applicant)
+        {
+            using var text=new PacketWriter();text.U32(0);
+            text.Dstr([..applicant,.." 申请加入公会，请在公会申请列表中审核。"u8]);
+            var body=text.ToArray();
+            lock(owner._worldGate)
+                foreach(var peer in owner._inWorld.Values)
+                    if(peer.Member.ServerGroup==serverGroup && peer.Character.State.GuildId==guild &&
+                        officers.Contains(peer.Member.CharacterId))
+                        Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_MESSAGE,body);
+        }
         internal void PublishGuildAttendance(GuildAttendanceInfo attendance)
         {
             using var w=new PacketWriter(); w.I32(attendance.CurrentTarget); w.I32(attendance.CurrentExperience);

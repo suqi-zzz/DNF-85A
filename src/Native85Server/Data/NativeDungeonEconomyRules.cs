@@ -66,7 +66,7 @@ internal sealed class NativeDungeonEconomyRules
 
     internal NativeHuntingExperience SoloMonsterExperience(NativeDungeonDefinition dungeon, byte difficulty,
         TutorialMonster monster, int characterLevel, NativeMonsterRewardTable table, bool weekendEvent, int members = 1,
-        bool accelerated = false, int guildRate = 0, int premiumRate = 0, int advantageRate=0)
+        bool accelerated = false, int guildRate = 0, int premiumRate = 0, int advantageRate=0,int championRate=0)
     {
         // CParty::kill_monster uses the character-level reference in dungeon 100.
         bool characterBased = dungeon.Id == 100;
@@ -75,14 +75,16 @@ internal sealed class NativeDungeonEconomyRules
         if (!characterBased && monster.IsNamed) kindRate *= 3;
         float partyWeight = PartyWeight(members);
         int monsterTotal = Truncate(basis / 2.0 * partyWeight * DifficultyExperience[difficulty] * dungeon.ExperienceWeight * kindRate);
-        int earned = characterBased ? monsterTotal / members : Truncate(monsterTotal * (double)BaseLevelPenalty(characterLevel, dungeon.BasisLevel) / members);
+        int earned = characterBased || dungeon.RiskDungeon ? monsterTotal / members :
+            Truncate(monsterTotal * (double)BaseLevelPenalty(characterLevel, dungeon.BasisLevel) / members);
         int weekend = weekendEvent ? checked((int)((long)earned * _weekendExperiencePercent / 100)) : 0;
         earned=checked(earned+(int)((long)earned*advantageRate/100));
         int partyBonus = partyWeight == 0 ? 0 : checked(earned - Truncate(earned / (double)partyWeight));
         int acceleration = accelerated ? checked((int)((long)earned*30/100)) : 0;
         int guild = checked((int)((long)earned * guildRate / 100));
         int premium = checked((int)((long)earned * premiumRate / 100));
-        return new(checked(earned + weekend + acceleration + guild + premium), partyBonus, weekend, acceleration, premium);
+        int champion=checked((int)((long)earned*championRate/100));
+        return new(checked(earned + weekend + acceleration + guild + premium + champion), partyBonus, weekend, acceleration, premium);
     }
 
     internal uint BaseClearExperience(NativeDungeonDefinition dungeon, NativeMonsterRewardTable table, NativeClearExpContext context)

@@ -34,6 +34,40 @@ internal static class NativeVendingSelfTest
         var used=store.OpenBooster(vip,settings,(ushort)gift.DestinationSlot,true,new Dictionary<int,long>(),BitConverter.GetBytes(gift.DestinationSlot));
         Check(used.Error==0 && used.Owner!.Character.PcRoomUntil==vipState.Character.PcRoomUntil+2592000);
         Console.WriteLine("PASS 10207 direct 30-day activation, replay, reload and legacy box renewal");
+        foreach(var (reward,days) in new[]{(3017951,1),(690017004,30)})
+        {
+            var prior=store.LoadCharacter(buyer.Id,vip.Id,starter,archive).Character.PcRoomUntil;
+            Check(store.GmMailItem(vip,settings,reward));
+            long epoch=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var mail=store.MailPage(buyer.Id,vip.Id,epoch,new(),false).Rows.Single(m=>m.Item?.ItemId==reward);
+            var claim=store.ClaimMail(buyer.Id,vip.Id,starter,archive,(uint)mail.Id,epoch);
+            Check(claim.Error==0 && claim.Loaded.Character.PcRoomUntil==prior+days*86400 &&
+                claim.Loaded.State.Items.All(i=>i.ItemId!=reward) && store.ClaimMail(buyer.Id,vip.Id,starter,archive,(uint)mail.Id,epoch).Error!=0);
+            Check(store.LoadCharacter(buyer.Id,vip.Id,starter,archive).Character.PcRoomUntil==prior+days*86400);
+        }
+        Console.WriteLine("PASS contract mail direct and boxed, repeated claim and reload");
+        var recipient=store.Login("gift-terms",20,1);
+        Check(store.Create(recipient,"GiftTerms"u8.ToArray(),starter)==0);
+        var other=store.Characters(recipient.Id).Single();
+        store.LoadCharacter(recipient.Id,other.Id,starter,archive);
+        var offers=NativeCeraCatalog.For(archive);
+        var term=offers.Goods.Values.First(g=>g.Group==9 && !g.GiftDisallowed && g.Sticker!=99 &&
+            g.Cera==0 && g.Mileage==0 && g.WinPoint==0 && g.Gold>0 && offers.Contracts.GetValueOrDefault(g.ItemId)?.Type==92);
+        var credit=store.PickupMonsterGold(buyer.Id,vip.Id,starter,archive,term.Gold);
+        var giftRequest=new NativeCeraBuyRequest(0,1,other.Name,[new(0,0,term.GoodsNo,[],[])]);
+        var sent=store.BuyCeraItems(buyer.Id,vip.Id,starter,archive,giftRequest,"gift-terms");
+        if(sent.GiftDelivery?.Character.Id!=other.Id)
+            throw new InvalidDataException($"contract gift {term.GoodsNo} rejected recipient={sent.RecipientError} error={sent.Lines.FirstOrDefault()?.Error}");
+        Check(sent.Loaded.State.Money==credit.Loaded.State.Money-term.Gold && sent.ActivatedContracts.Count==0 &&
+            store.BuyCeraItems(buyer.Id,vip.Id,starter,archive,giftRequest,"gift-terms").Replayed);
+        long sentAt=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Check(store.ActiveContracts(recipient.Id,sentAt).Count==0);
+        var parcel=store.MailPage(recipient.Id,other.Id,sentAt,new(),false).Rows.Single(m=>m.Item?.ItemId==term.ItemId);
+        var received=store.ClaimMail(recipient.Id,other.Id,starter,archive,(uint)parcel.Id,sentAt);
+        Check(received.Error==0 && received.ActivatedContracts.Single().Type==92 &&
+            store.ActiveContracts(recipient.Id,sentAt).Single().Seconds==offers.Contracts[term.ItemId].Days*term.Count*86400 &&
+            store.ClaimMail(recipient.Id,other.Id,starter,archive,(uint)parcel.Id,sentAt).Error!=0);
+        Console.WriteLine("PASS contract gift: debit once, recipient-only activation on claim, no duplicate mail or term");
         var account=store.Login("aura-bonus",20,1);
         var template=settings.Templates[0];
         Check(store.Create(account,"AuraBonus"u8.ToArray(),template)==0);
@@ -372,6 +406,8 @@ internal static class NativeVendingSelfTest
             Check(paid.Items.Single(i=>i.ItemId==3055).Count==prize.StackLimit && !paid.Items.Any(i=>i.ItemId==material));
             Check(store.MailPage(account.Id,role.Id,DateTimeOffset.UtcNow.ToUnixTimeSeconds(),new(),false)
                 .Rows.Count(m=>m.Item is {ItemId:3055,Count:7})==1);
+            Check(client.Seen.Count(p=>p.Class==0 && p.Id==12 &&
+                p.Body.AsSpan().IndexOf("×7，已通过邮件发放"u8)>=0)==1);
             Console.WriteLine("PASS vending overflow: original prize mailed once, full stack retained");
         }
         const string titleMachine="etc/pcroom4.vm";

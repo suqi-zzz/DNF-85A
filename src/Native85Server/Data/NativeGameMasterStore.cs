@@ -34,23 +34,24 @@ internal sealed partial class LocalStore
         tx.Commit();return owner;
     }
 
-    internal (LoadedCharacter Owner,int Parts) GmGiveSet(LocalCharacter role,NativePvfResources resources,int top)
+    internal (LoadedCharacter Owner,int Parts,int[] AvatarSlots) GmGiveSet(LocalCharacter role,NativePvfResources resources,int top)
     {
         var gear=NativeEquipmentPartSets.For(resources.Archive).Resolve(top,role.Job);
         using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
         var owner=LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
-        if(gear==null) return (owner,0);
+        if(gear==null) return (owner,0,[]);
         var state=owner.State;
+        int[] slots=[];
         if(gear[0].Avatar!=null)
         {
-            var slots=Enumerable.Range(0,105).Except(state.Items.Where(i=>i.Location=="avatar").Select(i=>i.Slot)).Take(gear.Length).ToArray();
-            if(slots.Length!=gear.Length) return (owner,0);
+            slots=Enumerable.Range(0,105).Except(state.Items.Where(i=>i.Location=="avatar").Select(i=>i.Slot)).Take(gear.Length).ToArray();
+            if(slots.Length!=gear.Length) return (owner,0,[]);
             var result=state.Items.ToList();
             for(int i=0;i<gear.Length;i++)
             {
                 var definition=gear[i].Avatar!;
                 var option=definition.Options.FirstOrDefault(o=>o.Days is 0 or 365);
-                if(option==null) return (owner,0);
+                if(option==null) return (owner,0,[]);
                 byte ability=definition.AbilityKeys.Order().FirstOrDefault();
                 result.Add(CreateAvatar(db,tx,gear[i],role.Id,slots[i],ability,option,_clock.GetUtcNow().ToUnixTimeSeconds()));
             }
@@ -64,13 +65,13 @@ internal sealed partial class LocalStore
                 if(!item.RandomOption) instances.Add(NativeItemFactory.Standalone.CreateDefault(item,1,0));
                 else if(resources.OptionGive.Generate(item) is { } options)
                     instances.Add(NativeItemFactory.Standalone.CreateRandomOptionEquipment(item,0,options));
-                else return (owner,0);
+                else return (owner,0,[]);
             }
-            if(!TryInsertPreparedItems(state,instances,NativeItemCatalog.For(resources.Archive),out var inserted)) return (owner,0);
+            if(!TryInsertPreparedItems(state,instances,NativeItemCatalog.For(resources.Archive),out var inserted)) return (owner,0,[]);
             state=inserted.State;
         }
         SaveWorldAndItems(db,tx,role.Id,state); tx.Commit();
-        return (owner with {State=state},gear.Length);
+        return (owner with {State=state},gear.Length,slots);
     }
 
     internal LoadedCharacter? GmSetItemSkill(LocalCharacter role, NativePvfResources resources, int category, int points)

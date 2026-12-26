@@ -35,6 +35,16 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     IReadOnlyDictionary<int, string> PassiveObjectResources)
 {
     internal IReadOnlyList<int> StartMaps { get; init; } = [];
+    internal IReadOnlyDictionary<(int X,int Y),int[]> LayeredMaps {get;init;}=new Dictionary<(int,int),int[]>();
+    internal (int X,int Y)[] NamedMonsterPositions {get;init;}=[];
+    internal (int X,int Y)[] DummyPath {get;init;}=[];
+    internal bool EventDungeon {get;init;}
+    internal bool Practice {get;init;}
+    internal NativeChampionBreak? ChampionBreak {get;init;}
+    internal Dictionary<int,ChampionBuff> ChampionBuffs {get;init;}=[];
+    internal int ChampionRate(int role,string effect)=>ChampionBuffs.TryGetValue(role,out var active) && active.Effect==effect
+        ? active.Values[0] : 0;
+    internal IReadOnlyDictionary<(int X,int Y),int[]> DummyMaps {get;init;}=new Dictionary<(int,int),int[]>();
     internal IReadOnlyDictionary<(int X, int Y), int[]> BossMaps { get; init; } = new Dictionary<(int, int), int[]>();
     internal IReadOnlySet<(int X, int Y)> RandomMapCells { get; init; } = new HashSet<(int, int)>();
     internal IReadOnlyDictionary<int, NativeSpecialPassiveItemDrop[]> SpecialPassiveItemDrops { get; init; }
@@ -61,6 +71,7 @@ internal sealed record TutorialScene(byte Job, int DungeonId, ushort MazeIndex,
     }
     internal IReadOnlyDictionary<int, HashSet<int>> MapPassiveObjectIds { get; init; } = new Dictionary<int, HashSet<int>>();
     internal bool OrdinaryDungeon { get; init; }
+    internal bool VillageFight {get;init;}
     internal NativeRidable[] Ridables { get; init; }=[];
     internal bool RegenerateRidables { get; init; }
     internal NativeTimeSpiral? TimeSpiral { get; init; }

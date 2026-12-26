@@ -34,6 +34,7 @@ internal static class NativeExperience
                         loaded.Character.FirstGrowType, loaded.Character.SecondGrowType) }
         };
         if (level == loaded.Character.Level) return result;
+        if(level==MaximumLevel) result=result with {State=result.State with {BatteryCharge=0,GrowthBuff=0}};
         var state = NativeCharacterSkillGrants.For(archive).ReconcileAwakening(result.Character, result.State);
         if(loaded.Character.Level<20 && level>=20)
             state=LocalStore.RefillTowerInvitations(state,NativeItemCatalog.For(archive));

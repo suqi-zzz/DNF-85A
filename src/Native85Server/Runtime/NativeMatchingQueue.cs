@@ -410,7 +410,7 @@ internal sealed partial class NativeMatchingQueue(Action<NotificationType, byte[
             member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_REMATCH_REMAIN_COUNT, remaining.ToArray()));
             member.SendWinPoints?.Invoke(match.Token, player.Wallet, match.BattleRules.Grades);
             member.SendRoomPacket?.Invoke(match.Token, new(0, (ushort)NotificationType.ENUM_NOTIPACKET_END_PVP,
-                NativePvpRoomPackets.End(player, publishedRanking, match.BattleRules.Grades,
+                NativePvpRoomPackets.End(player, publishedRanking, match.BattleRules,
                     sweep < 0 ? ushort.MaxValue : match.Occupant(sweep).Uid,
                     match.BattleMode == 3 ? (byte)match.RelayKills[player.Seat] : byte.MaxValue)));
         }

@@ -24,7 +24,7 @@ internal sealed record StoreDisplay(byte[] Title, StoreListing[] Rows, ushort Do
 
 internal sealed partial class LocalStore
 {
-    internal (byte Error, LoadedCharacter? Character) DisplayStoreGoods(LocalCharacter role, int dollId,
+    internal (byte Error, LoadedCharacter? Character) DisplayStoreGoods(LocalCharacter role, int? dollId,
         StoreDisplay display, NativePvfResources resources)
     {
         if (display.Title.Contains((byte)0) || resources.CharacterNames.HasInvalidByte(display.Title)
@@ -37,9 +37,16 @@ internal sealed partial class LocalStore
             var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
             var items = owner.State.Items.ToList();
             var catalog = NativeItemCatalog.For(resources.Archive);
-            var doll = items.SingleOrDefault(i => i.Location == "main" && i.Slot == display.DollSlot);
-            if (doll == null || doll.ItemId != dollId || !doll.Stackable || doll.Count <= 0) return (22, null);
-            int slotLimit = NativeExpertJobCatalog.For(resources.Archive).ShopDollSlots(catalog.Get(dollId).ShopDollIndex);
+            if(owner.Character.PrivateStorePermit!=(!dollId.HasValue) || (display.DollSlot==ushort.MaxValue)!=(!dollId.HasValue))
+                return (63,null);
+            int slotLimit=7;
+            if(dollId is int id)
+            {
+                var doll = items.SingleOrDefault(i => i.Location == "main" && i.Slot == display.DollSlot);
+                if (doll == null || doll.ItemId != id || !doll.Stackable || doll.Count <= 0) return (22, null);
+                slotLimit=Math.Min(7,NativeExpertJobCatalog.For(resources.Archive).ShopDollSlots(catalog.Get(id).ShopDollIndex));
+                Deduct(doll,1);
+            }
             var strings = NativeScriptStrings.For(resources.Archive);
             byte[] name = strings.Lookup(4, "game_server_msg_183"u8, true).ToArray();
             byte[] text = strings.Lookup(4, "game_server_msg_186"u8, true).ToArray();
@@ -56,11 +63,10 @@ internal sealed partial class LocalStore
                 if (row.Count == quantity) items.Remove(row);
                 else items[items.IndexOf(row)] = row with { Count = row.Count - quantity };
             }
-            Deduct(doll, 1);
             long total = 0;
             foreach (var row in display.Rows)
             {
-                if (row.Space != 0 || row.Slot >= slotLimit || row.Slot > 6 || row.Price <= 0) return (17, null);
+                if (row.Space != 0 || row.Slot >= slotLimit || row.Price <= 0) return (17, null);
                 var original = items.SingleOrDefault(i => i.Location == "main" && i.Slot == row.Source);
                 if (original == null || row.Quantity <= 0 || row.Quantity > original.Count) return (17, null);
                 total += (long)row.Price * row.Quantity;

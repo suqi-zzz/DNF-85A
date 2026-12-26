@@ -98,7 +98,7 @@ internal sealed partial class LocalStore
         return (owner,award);
     }
 
-    internal (LoadedCharacter? Owner, TournamentSettlement? Selection, bool Paid) PickTournamentCard(LocalCharacter role,
+    internal (LoadedCharacter? Owner, TournamentSettlement? Selection, bool Paid, int[] Slots) PickTournamentCard(LocalCharacter role,
         NativePvfResources current,int group,int option,bool auto)
     {
         using var db=Open();
@@ -107,7 +107,7 @@ internal sealed partial class LocalStore
         find.Transaction=tx;
         find.CommandText="SELECT json_extract(document,'$.PendingTournament.Archive') FROM character_world_state WHERE character_id=$role";
         find.Parameters.AddWithValue("$role",role.Id);
-        if(find.ExecuteScalar() is not string hash) return (null,null,false);
+        if(find.ExecuteScalar() is not string hash) return (null,null,false,[]);
         using var historical=hash==current.Archive.ContentHash ? null : OpenDungeonArchive(hash);
         var archive=historical ?? current.Archive;
         var template=historical==null ? current.Templates[role.Job] : CharacterTemplates.Load(archive)[role.Job];
@@ -122,13 +122,14 @@ internal sealed partial class LocalStore
         else
         {
             if((uint)group>=pending.Cards.Length || (uint)option>=pending.Cards[group].Length || picks[group]>=0)
-                return (null,null,false);
+                return (null,null,false,[]);
             picks[group]=option;
         }
         var selected=pending with {Picks=picks};
         var state=owner.State with {PendingTournament=selected};
         bool pay=Enumerable.Range(0,picks.Length).All(i=>pending.Cards[i].Length==0 || picks[i]>=0);
         bool mailed=false;
+        var slots=new HashSet<int>();
         if(pay)
         {
             int maximum=NativeGoldLimits.Load(archive).AtLevel(owner.Character.Level);
@@ -137,13 +138,18 @@ internal sealed partial class LocalStore
             {
                 if(picks[i]<0) continue;
                 var card=pending.Cards[i][picks[i]];
-                if(card.Item==0) state=state with {Money=state.Money+Math.Min(card.Count,Math.Max(0,maximum-state.Money))};
+                if(card.Item==0)
+                {
+                    state=state with {Money=state.Money+Math.Min(card.Count,Math.Max(0,maximum-state.Money))};
+                    slots.Add(0);
+                }
                 else if(card.Item>0)
                 {
                     var reward=NativeItemFactory.Standalone.CreateDefault(items.Get(card.Item),card.Count,0);
                     if(TryInsertPreparedItems(state,[reward],items,out var inserted))
                     {
                         state=inserted.State;
+                        foreach(var grant in inserted.Changed) slots.Add(grant.Slot);
                         continue;
                     }
                     var title=NativeScriptStrings.For(archive).Lookup(4,"game_server_msg_250"u8,true);
@@ -159,6 +165,6 @@ internal sealed partial class LocalStore
         SaveWorldAndItems(db,tx,role.Id,state);
         tx.Commit();
         if(mailed) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
-        return (owner with {State=state},selected,pay);
+        return (owner with {State=state},selected,pay,slots.ToArray());
     }
 }

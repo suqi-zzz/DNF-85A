@@ -109,9 +109,7 @@ internal sealed partial class LocalStore
                     var items=state.Items.ToList();
                     var source=items.Find(i=>i.Location=="main" && i.Slot==slot && i.ItemId==request.Item);
                     if(source is not { Stackable:true, Count:>0 } || source.UnlockAtUtc.HasValue) return (21,null,-1);
-                    var definition=catalog.Get(source.ItemId);
-                    if(!definition.Stackable || (definition.PeriodDays!=0 || definition.ExpirationDate!=0) &&
-                        1151683200L+86400L*source.Durability<=now) return (21,null,-1);
+                    if(!catalog.Get(source.ItemId).Stackable || IsExpiredDailyItem(source,catalog,now)) return (21,null,-1);
                     if(add)
                     {
                         if(box.Beads.Contains(request.Item)) return (18,null,-1);

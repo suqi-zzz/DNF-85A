@@ -104,7 +104,24 @@ internal static class NativeLotteryPotSelfTest
                 store.MailPage(account.Id,role.Id,clock.GetUtcNow().ToUnixTimeSeconds(),new(),false)
                     .Rows.Count(m=>m.Item is {ItemId:3055,Count:3})==1,"896 second reward must be mailed without redrawing");
             Console.WriteLine("PASS 896 two 3055 draws: merged one, mailed one and consumed only one key");
+            Check(store.MailPage(account.Id,role.Id,clock.GetUtcNow().ToUnixTimeSeconds(),new(),false)
+                .Rows.Single(m=>m.Item is {ItemId:3055,Count:3}).SenderName.AsSpan().SequenceEqual("游戏管理员"u8),"896 overflow sender");
+            Check(client.Seen.Count(p=>p.Class==0 && p.Id==12 &&
+                p.Body.AsSpan().IndexOf("×3，已通过邮件发放"u8)>=0)==1,"896 overflow result");
         }
+        foreach(int i in Enumerable.Range(0,boxTokens.Count).Where(i=>boxTokens[i].Text=="[random list]"))
+            NativePvfFixture.ChangeToken(original,boxPath,boxTokens[i+5],690001354,boxData);
+        NativePvfFixture.Write(original,next,new Dictionary<string,byte[]>{[boxPath]=boxData});
+        File.Move(next,pvf,true);
+        short termsBox=Give(896,1),termsKey=Give(900,1);
+        var terms=client.Encode(208,[..BitConverter.GetBytes(termsBox),..BitConverter.GetBytes(termsKey)]);
+        long epoch=clock.GetUtcNow().ToUnixTimeSeconds();
+        int Prior()=>store.ActiveContracts(account.Id,epoch).Where(x=>x.Type==92).Sum(x=>x.Seconds);
+        int initialSeconds=Prior();
+        await client.Write(terms);Check((await client.ReadUntil(1,208)).Body[0]==1);
+        await client.Write(terms);await client.Send(439,[]);await client.ReadUntil(1,439);
+        Check(Prior()==initialSeconds+6*86400 && store.LoadCharacter(account.Id,role.Id,template,original).State.Items.All(i=>i.ItemId!=690001354),
+            "896 two pools grant three contract days each, once");
         var replies=new Dictionary<int,byte[]>();
         foreach(int pot in new[]{7486,7254})
         {

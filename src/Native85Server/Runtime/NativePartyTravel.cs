@@ -75,19 +75,24 @@ internal sealed partial class NativeWorldSessions
             party.Leader.Member.CharacterId,place,settings,true,travel.Gm,now);
         if(moved.Error!=0) { TravelStatus(party,2,moved.Error); party.Travel=null; return; }
         TravelStatus(party,1);
+        PublishTravelArrival(players,place);
+        party.Travel=null;
+    }
+
+    private void PublishTravelArrival(IReadOnlyList<WorldView> players,TownAreaRequest place)
+    {
         TravelEffect(players,1);
         foreach(var player in players)
             player.Member.Queue.TryWrite(new PartyTravelArrival(player.Member.SelectionId));
         // Include the arriving party even before their individual event loops publish the new location.
-        var arrived=players.Select(v=>v with {Member=v.Member with {Village=place.Village,Area=place.Area}}).ToList();
-        using var effect=new PacketWriter(); effect.Byte(2); effect.Byte((byte)arrived.Count);
-        foreach(var v in arrived) effect.U16(v.Member.WorldUid);
+        var origin=players[0].Member;
+        using var effect=new PacketWriter(); effect.Byte(2); effect.Byte((byte)players.Count);
+        foreach(var v in players) effect.U16(v.Member.WorldUid);
         var arrival=effect.ToArray();
         foreach(var peer in _inWorld.Values.Select(v=>v.Member))
-            if(travel.Members.Contains(peer.SelectionId) || (!peer.InDungeon && peer.ServerGroup==party.Leader.Member.ServerGroup &&
-                peer.ChannelId==party.Leader.Member.ChannelId && peer.Village==place.Village && peer.Area==place.Area))
+            if(players.Any(v=>v.Member.SelectionId==peer.SelectionId) || (!peer.InDungeon && peer.ServerGroup==origin.ServerGroup &&
+                peer.ChannelId==origin.ChannelId && peer.Village==place.Village && peer.Area==place.Area))
                 Notify(peer,NotificationType.ENUM_NOTIPACKET_SHOW_EFFECT,arrival);
-        party.Travel=null;
     }
 
     internal sealed partial class Selection
@@ -98,7 +103,23 @@ internal sealed partial class NativeWorldSessions
             {
                 int remaining=0;
                 byte error=19;
-                if (_binding!=null && CurrentParty is { Dungeon:null } party)
+                if (_binding!=null && CurrentParty==null)
+                {
+                    var solo=owner._inWorld[_binding.SelectionId];
+                    error=owner.CanTravel([solo]);
+                    if(error==0)
+                    {
+                        var moved=owner.DungeonStore.PartyTeleport([solo.Character.Character],_binding.CharacterId,target,settings,true,gm,now);
+                        error=moved.Error; remaining=moved.Remaining;
+                        if(error==0)
+                        {
+                            owner.TravelEffect([solo],3);
+                            owner.PublishTravelArrival([solo],target);
+                            return [1];
+                        }
+                    }
+                }
+                else if (_binding!=null && CurrentParty is { Dungeon:null } party)
                 {
                     var players=party.Members.Select(v=>owner._inWorld[v.Member.SelectionId]).ToList();
                     remaining=checked((int)Math.Max(0,players.Single(v=>v.Member.SelectionId==_binding.SelectionId).Character.State.PartyTeleportUntil-now));

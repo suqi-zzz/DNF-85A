@@ -65,5 +65,45 @@ internal static class NativeAccelerationSelfTest
         await client.Send(556,[0]);await client.ReadUntil(1,556);
         if(store.LoadCharacter(account.Id,role.Id,template,archive).State.AcceleratedFatigue)throw new InvalidDataException("关闭状态未保存。");
         Console.WriteLine("PASS fatigue toggle, modified PVF threshold, linked dungeon buff, cumulative room cap and return cleanup");
+        var batteryAccount=store.Login("battery",20,1);
+        if(store.Create(batteryAccount,"Battery"u8.ToArray(),template)!=0) throw new InvalidDataException("battery character");
+        var battery=store.Characters(batteryAccount.Id).Single();
+        var initialState=store.LoadCharacter(batteryAccount.Id,battery.Id,template,archive).State;
+        const long start=1796400000;
+        using var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+        conn.Open();using var update=conn.CreateCommand();
+        update.CommandText="UPDATE characters SET level=30 WHERE id=$id; UPDATE character_world_state SET document=$s WHERE character_id=$id";
+        update.Parameters.AddWithValue("$id",battery.Id);
+        update.Parameters.AddWithValue("$s",JsonSerializer.Serialize(initialState with {FatigueDayStartUtc=start,UsedFatigue=6,Fatigue=6}));
+        update.ExecuteNonQuery();
+        LoadedCharacter Enter(long day)=>store.EnterTownOnSelection(batteryAccount.Id,battery.Id,template,archive,resources.Towns,
+            day,156,resources.Blacklist,day+1);
+        var offline=Enter(start+86400);
+        int Bonus(WorldState state)=>BitConverter.ToUInt16(WorldPackets.Fatigue(state),6);
+        // VM 0x8297EE0 passes the reset-day difference as well as the unused points.
+        if(Bonus(offline.State)!=61 || Bonus(Enter(start+86400).State)!=61)
+            throw new InvalidDataException($"battery expected (156-6+156)/5=61 after one offline day, got {Bonus(offline.State)}");
+        var select=LobbyPackets.SelectResult(offline,start,1,0);
+        if(BitConverter.ToUInt16(select,select.Length-5)!=0 || BitConverter.ToUInt16(select,select.Length-3)!=61)
+            throw new InvalidDataException("battery selection fields");
+        var spent=store.EnterNewRoom(batteryAccount.Id,battery.Id,template,archive,resources.Luck,resources.Fatigue,1);
+        if(Bonus(spent.Owner.State)!=60 || Bonus(store.LoadCharacter(batteryAccount.Id,battery.Id,template,archive).State)!=60)
+            throw new InvalidDataException("battery room charge");
+        WorldState Reset(long day)=>store.RefreshDailyFatigue(batteryAccount.Id,battery.Id,template,archive,day,156,new HashSet<int>()).Character.State;
+        var online=Reset(start+2*86400);
+        var charging=LobbyPackets.SelectResult(offline with {State=online},start,1,0);
+        if(BitConverter.ToUInt16(charging,charging.Length-5)!=155 || Bonus(online)!=60 ||
+            Bonus(Reset(start+3*86400))!=122) throw new InvalidDataException("online battery reset/threshold");
+        update.CommandText="UPDATE character_world_state SET document=json_set(document,'$.UsedFatigue',120,'$.Fatigue',120) WHERE character_id=$id";
+        update.ExecuteNonQuery();
+        store.GmSetEvent(15,true,0,0);
+        var burning=store.EnterNewRoom(batteryAccount.Id,battery.Id,template,archive,resources.Luck,resources.Fatigue,1);
+        if(!burning.Refilled || burning.Owner.State is not {UsedFatigue:121,Fatigue:77} ||
+            !store.ClearRewardEvents.BurningFatigue || resources.Fatigue.BurningBonus(121)!=100)
+            throw new InvalidDataException("burning event 15 crossed 121 without PVF refill or bonus");
+        store.GmSetEvent(15,false,0,0);
+        if(store.ClearRewardEvents.BurningFatigue) throw new InvalidDataException("burning event did not end");
+        Console.WriteLine("PASS online battery accumulation and event 15 burning fatigue 121 -> 77");
+        Console.WriteLine("PASS fatigue battery offline activation, duplicate selection, CMD4 and NOTI36, room debit");
     }
 }

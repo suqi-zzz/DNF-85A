@@ -361,7 +361,21 @@ internal static class NativeAltarEntrySelfTest
                 if (!client.Seen.Skip(menuStart).Any(p=>p.Class==1 && p.Id==72 && p.Body.AsSpan().StartsWith(new byte[]{1,2,1}))
                     || client.Seen.Skip(menuStart).Any(p=>p.Class==0 && p.Id==24))
                     throw new InvalidDataException("Altar menu preview must leave the completed stage open");
+                async Task CheckShortcuts()
+                {
+                    int start=client.Seen.Count;
+                    await client.Send(439,[]); await client.ReadUntil(1,439);
+                    var restored=store.LoadCharacter(account.Id,role.Id,template,original).State;
+                    var updates=client.Seen.Skip(start).Where(p=>p.Class==0 && p.Id==14).ToArray();
+                    foreach(int slot in Enumerable.Range(3,6))
+                    {
+                        var expected=InventoryPackets.UpdatedSlot(restored,new(0,slot,0));
+                        if(updates.Count(p=>p.Body.AsSpan().StartsWith(expected))!=1)
+                            throw new InvalidDataException($"altar town return missing shortcut slot {slot}");
+                    }
+                }
                 await client.Send(132,[]); await client.ReadUntil(0,24);
+                await CheckShortcuts();
                 cmd.CommandText = "SELECT id FROM native_mail WHERE receiver_id=$role AND item IS NOT NULL";
                 int postal = Convert.ToInt32(cmd.ExecuteScalar());
                 await client.Send(95,BitConverter.GetBytes(postal));
@@ -384,6 +398,7 @@ internal static class NativeAltarEntrySelfTest
                     || client.Seen.Skip(failureStart).Any(p=>p.Class==0 && p.Id==588))
                     throw new InvalidDataException("Altar rider death must give one failure and no victory reward");
                 await client.Send(72,[1,2]); await client.ReadUntil(1,72); await client.ReadUntil(0,24);
+                await CheckShortcuts();
                 Console.WriteLine("PASS altar menu preview, rider death, replay and confirmed town return");
                 Console.WriteLine("PASS altar normal clear all enemies, failed commit retry, stars, ticket, mailed reward claim and next stage entry");
                 return;

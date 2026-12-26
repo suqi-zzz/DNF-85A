@@ -8,6 +8,21 @@ internal sealed record NativeCardMember(int AccountId, int CharacterId, int Norm
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool GoldCardDisabled { get; init; }
+    // Null is an ordinary card. Zero is a Champion Break card without a bonus buff.
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ChampionBuff {get;init;}
+    internal NativeCardMember PreviewPaid(WorldState state,NativeItemCatalog catalog,NativePaidCardCapacity capacity)
+    {
+        if(capacity.AllowOverflowMail) return this;
+        var reward=PaidReward.Preview(state,catalog);
+        if(capacity.RequireTwoEquipmentSlots && reward.Item is { Stackable:false } equipment)
+        {
+            int empty=catalog.Get(equipment.ItemId).StorageSlots(state.InventoryCapacity)
+                .Count(slot=>!state.Items.Any(item=>item.Location=="main" && item.Slot==slot));
+            if(empty<2) reward=reward with {Item=null};
+        }
+        return this with {PaidReward=reward};
+    }
 }
 internal sealed record NativePaidCardCapacity(bool AllowOverflowMail, bool RequireTwoEquipmentSlots);
 internal sealed record NativeCardRoundSnapshot(NativeCardMember?[] Members, byte[][] Owners,
@@ -18,13 +33,14 @@ internal sealed record NativeCardRoundChange(NativeDungeonCardRound Round, Loade
 /// <summary>Immutable ordinary-card transitions from the native party owner.
 /// A caller must commit the returned round and ChargedOwner in one transaction
 /// before publishing a reply. This class neither writes records nor dispatches
-/// success, and does not implement the separate ChampionBreak state9.</summary>
+/// success.</summary>
 internal sealed class NativeDungeonCardRound
 {
     private readonly NativeCardMember?[] _members;
     private readonly byte[][] _owners;
     private readonly int _received;
     internal byte Phase { get; }
+    internal bool Champion=>_members.Any(m=>m?.ChampionBuff!=null);
     internal long? CardDeadlineMilliseconds { get; }
     internal long? StageDeadlineMilliseconds { get; }
     internal NativeCardRoundSnapshot Snapshot() => new(_members.ToArray(), _owners.Select(group => group.ToArray()).ToArray(),
@@ -49,7 +65,9 @@ internal sealed class NativeDungeonCardRound
     {
         if (members == null || members.Count != 4 || members.All(member => member == null)
             || members.Any(member => member != null && (member.AccountId <= 0 || member.CharacterId <= 0
-                || member.NormalCost < 0 || member.PaidCost < 0 || member.PaidReward == null))
+                || member.NormalCost < 0 || member.PaidCost < 0 || member.PaidReward == null ||
+                member.ChampionBuff.HasValue && (member.ChampionBuff<0 || member.PaidCost!=0 || member.GoldCardDisabled)))
+            || members.OfType<NativeCardMember>().Select(m=>m.ChampionBuff.HasValue).Distinct().Count()!=1
             || members.Where(member => member != null).Select(member => member!.CharacterId).Distinct().Count()
                 != members.Count(member => member != null))
             throw new InvalidDataException("普通翻牌缺少真实成员或已准备费用/奖励。");
@@ -108,6 +126,7 @@ internal sealed class NativeDungeonCardRound
     {
         int seat = MemberSeat(user);
         if (seat < 0 || Phase > 4 || request.Type > 1 || request.Card > 3) return Unchanged();
+        if(Champion && Phase!=4) return Unchanged();
         // The native dispatcher skips SetCardNumber when both groups are
         // already complete, but still completes the party receive barrier.
         if (Complete(0) && Complete(1))
@@ -122,17 +141,7 @@ internal sealed class NativeDungeonCardRound
         if (user.State.Money < fee) return Unchanged();
         var owners = _owners.Select(group => group.ToArray()).ToArray(); owners[request.Type][request.Card] = (byte)seat;
         var members = _members.ToArray();
-        if (request.Type == 1 && !capacity.AllowOverflowMail)
-        {
-            var reward = member.PaidReward.Preview(user.State, catalog);
-            if (capacity.RequireTwoEquipmentSlots && reward.Item is { Stackable: false } equipment)
-            {
-                int empty = catalog.Get(equipment.ItemId).StorageSlots(user.State.InventoryCapacity)
-                    .Count(slot => !user.State.Items.Any(item => item.Location == "main" && item.Slot == slot));
-                if (empty < 2) reward = reward with { Item = null };
-            }
-            members[seat] = member with { PaidReward = reward };
-        }
+        if (request.Type == 1) members[seat]=member.PreviewPaid(user.State,catalog,capacity);
         var received = Receive(seat); var selected = Copy(received: received.Received, owners: owners, members: members);
         bool settle = received.All && selected.Complete(0) && selected.Complete(1);
         if (settle) selected = selected.Copy(phase: 5);
@@ -158,11 +167,18 @@ internal sealed class NativeDungeonCardRound
                 && !owners[0].Contains((byte)candidate), -1);
             if (seat >= 0) owners[0][card] = (byte)seat;
         }
-        // CompleteCardSelect assigns normal cards directly; it neither
-        // auto-buys paid cards nor calls the ordinary fee owner.
+        // Only the free Champion Break lower row is auto-assigned on timeout.
+        if(Champion)
+            for(int seat=0;seat<4;seat++)
+            {
+                if(_members[seat]==null || owners[1].Contains((byte)seat)) continue;
+                owners[1][Array.IndexOf(owners[1],byte.MaxValue)]=(byte)seat;
+                changed=true;
+            }
         return new(Copy(phase: 5, owners: owners), null, 0, false, false, changed, true);
     }
     internal IReadOnlyList<NativeCardSelectionRow> CardRows() => Enumerable.Range(0, 4).Select(card =>
         new NativeCardSelectionRow(_owners[0][card], _owners[1][card], _owners[1][card] == byte.MaxValue
-            ? null : _members[_owners[1][card]]!.PaidReward, _members[card]?.MemberState ?? 0)).ToArray();
+            ? null : _members[_owners[1][card]]!.PaidReward, _members[card]?.MemberState ?? 0)
+            {ChampionBuff=_owners[1][card]==byte.MaxValue ? 0 : _members[_owners[1][card]]!.ChampionBuff.GetValueOrDefault()}).ToArray();
 }

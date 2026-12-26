@@ -438,8 +438,11 @@ internal sealed partial class LocalStore
                 }
                 else if (catalog.Contracts.TryGetValue(goods.ItemId, out var contract))
                 {
-                    if (giftRecipient != null || goods.Group is not (2 or 7 or 9) || !contract.SupportsCheckout
+                    if (goods.Group is not (2 or 7 or 9) || !contract.SupportsCheckout
                         || !items.Contains(goods.ItemId)) error = 17;
+                    // CCeraShop routes gift orders to _processItemGift. The receiver activates the term on claim.
+                    else if (giftRecipient != null && (goods.Expiry!=0 || !items.Get(goods.ItemId).Stackable ||
+                        goods.Count>items.Get(goods.ItemId).StackLimit)) error=17;
                 }
                 else if(goods.ItemId==195)
                 {

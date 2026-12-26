@@ -566,6 +566,17 @@ internal static class NativeTownEconomySelfTest
             "the explicit -1 sale base uses the final price from the same PVF generation");
         var leaf = NativeItemCatalog.For(archive).Get(1004);
         var leaves = NativeItemFactory.Standalone.CreateDefault(leaf, 6, 4);
+        SetState(database, role.Id, initial with { Money = 2000, Items = [leaves] });
+        var discard = new InventoryConsumeRequest(0,[new(1,4,1004,2)],0);
+        var discarded = store.ConsumeItems(account.Id, role.Id, template, archive, discard)
+            ?? throw new InvalidDataException("CMD18 town discard rejected");
+        var buyback = discarded.State.RedeemItems.Single();
+        Check(discarded.State.Money==2000 && discarded.State.Items.Single().Count==4 &&
+            buyback.Price==1000 && buyback.Item.Count==2, "discard without sale proceeds");
+        var repurchased = store.RedeemNpcItem(account.Id,role.Id,template,archive,0,buyback.SaleId);
+        Check(repurchased.Error==0 && repurchased.Owner.State.Money==1000 &&
+            repurchased.Owner.State.Items.Sum(i=>i.Count)==6 && repurchased.Owner.State.RedeemItems.Length==0,
+            "discarded stack can be repurchased once");
         SetState(database, role.Id, initial with { Money = 38, Items = [leaves] });
         var leafSale = store.SellNpcItem(account.Id, role.Id, template, archive, new(0, 4, 6, 0));
         Check(leafSale.Error == 0 && leafSale.Price == 180 && leafSale.Loaded.State.Money == 218

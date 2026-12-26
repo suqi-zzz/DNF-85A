@@ -185,7 +185,10 @@ internal static class NativeDailyScheduleSelfTest
         async Task<NativeNetworkRecoverySelfTest.Client> Select()
         {
             var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
-            await client.Login(account.Login);await client.Select();return client;
+            await client.Login(account.Login);await client.Select();
+            // Combo missions are sent when the first position confirms the town actor exists.
+            await client.Send(35,[220,0,0,1,5,0,0]);await client.Send(439,[]);await client.ReadUntil(1,439);
+            return client;
         }
         WorldPvpMissions VerifyNotice(NativeNetworkRecoverySelfTest.Client client,int start)
         {
@@ -456,10 +459,29 @@ internal static class NativeDailyScheduleSelfTest
         using(var live=new NativePvfResources(pvf,1)) store.GmSetLevel(role,tower.MinimumRequiredLevel,live);
         var sold=store.SellNpcItem(account.Id,role.Id,template,source,new(0,(short)grant.DestinationSlot,checked((short)ticket.Count),0));
         if(sold.Error!=0) throw new InvalidDataException($"移除隔离角色的测试门票失败 {sold.Error}");
+        await using var noTicket=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await noTicket.Login(account.Login);await noTicket.Select();
+        await OpenSelector(noTicket);
+        await ExpectTowerDenial(noTicket,17,0);
+        // The tower dispatcher receives the dungeon and mode, not the selector's difficulty byte.
+        await noTicket.DisposeAsync();
+        await using(var defaultPick=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+        {
+            var pass=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(ticket.Id),ticket.Count,0);
+            if(store.PickupMonsterStackable(account.Id,role.Id,template,source,pass).Error!=0)
+                throw new InvalidDataException("首领塔普通选择测试补票失败");
+            await defaultPick.Login(account.Login);await defaultPick.Select();await OpenSelector(defaultPick);
+            await defaultPick.Send(16,[..BitConverter.GetBytes((ushort)bossTower),0,0,0]);
+            await defaultPick.Send(439,[]);await defaultPick.ReadUntil(1,439);
+            if(!defaultPick.Seen.Any(p=>p.Class==0 && p.Id==543) ||
+                store.LoadCharacter(account.Id,role.Id,template,source).State.Items.Any(i=>i.ItemId==ticket.Id))
+                throw new InvalidDataException("首领塔默认难度请求未进入首层并扣票");
+            await defaultPick.Send(37,new byte[8]);await defaultPick.ReadUntil(0,30);
+            await defaultPick.Send(42,[]);await defaultPick.ReadUntil(0,24);
+            Console.WriteLine("PASS boss tower default difficulty, one ticket, load and return");
+        }
         await using var qualified=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
         await qualified.Login(account.Login);await qualified.Select();
-        await OpenSelector(qualified);
-        await ExpectTowerDenial(qualified,17,0);
         var newTickets=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(ticket.Id),ticket.Count*2,0);
         if(store.PickupMonsterStackable(account.Id,role.Id,template,source,newTickets).Error!=0)
             throw new InvalidDataException("发放两次入场所需门票失败");

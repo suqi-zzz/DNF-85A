@@ -47,7 +47,14 @@ internal static class NativeRecruitmentSelfTest
         }
         if (dungeonTest || chatTest || quickPartyTest || playerDropTest || routingTest || teleportTest || revivalTest)
         {
-            foreach (var account in new[] { leader, observer })
+            var players=new List<LocalAccount>{leader,observer};
+            if(teleportTest)
+            {
+                var solo=store.Login("solo-aura",20,0);
+                Check(store.Create(solo,"SoloAura"u8.ToArray(),templates[0])==0);
+                players.Add(solo);
+            }
+            foreach (var account in players)
             {
                 var role = store.Characters(account.Id).Single();
                 store.LoadCharacter(account.Id, role.Id, templates[role.Job], archive);
@@ -68,7 +75,7 @@ internal static class NativeRecruitmentSelfTest
                 setup.CommandText = "UPDATE character_world_state SET document=$state WHERE character_id=$id";
                 if (quickPartyTest)
                     setup.CommandText += "; UPDATE characters SET level=60 WHERE id=$id";
-                if(teleportTest && account.Id==leader.Id)
+                if(teleportTest && account.Id!=observer.Id)
                 {
                     var aura=new WorldItem("equipment",9,42700,1,0) { AdditionalInfo=110,Avatar=new(0,new byte[30],0,false) };
                     leveled=leveled with {State=leveled.State with {Items=[..leveled.State.Items,aura]}};
@@ -354,6 +361,19 @@ internal static class NativeRecruitmentSelfTest
             await first.Send(432,travel.ToArray()); var failed=new PacketReader((await first.ReadUntil(1,432)).Body);
             Check(failed.Byte()==0 && failed.Byte()==22 && failed.Byte()==1 && failed.I32()>0);
             Console.WriteLine("PASS party aura teleport: leader-only request, refusal, all-member arrival, cooldown persisted only on equipped leader");
+            var solo=store.Login("solo-aura",20,0);
+            await using var alone=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+            await alone.Login(solo.Login);await alone.Select();
+            await alone.Send(432,travel.ToArray());
+            var ack=(await alone.ReadUntil(1,432)).Body;
+            if(ack[0]!=1) throw new InvalidDataException($"solo aura travel rejected {ack[1]}");
+            await alone.ReadUntil(0,378);
+            var arrived=TravelState(solo);
+            Check(arrived.Area==dest.Id && arrived.X==164 && arrived.Y==212 && arrived.PartyTeleportUntil>0);
+            await alone.Send(432,travel.ToArray());
+            var wait=new PacketReader((await alone.ReadUntil(1,432)).Body);
+            Check(wait.Byte()==0 && wait.Byte()==22 && wait.Byte()==1 && wait.I32() is >0 and <=600);
+            Console.WriteLine("PASS solo equipped aura 42700: movement, arrival and cooldown without recruitment");
             return;
         }
         if (linkTest)

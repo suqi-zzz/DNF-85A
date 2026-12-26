@@ -7,7 +7,10 @@ internal sealed record NativeClearRewardPresentation(NativeClearExperienceResult
     IReadOnlyList<NativeQuestClearItem> QuestItems, IReadOnlyList<NativeCardReward?> NormalCards,
     int PaidCardCost, IReadOnlyList<NativeCardReward?> SpecialCards, int HellPartyPercent,
     bool ReturnParty, bool EventCharacterParty, bool DeathPenalty);
-internal sealed record NativeCardSelectionRow(byte NormalOwner, byte PaidOwner, NativeCardReward? PaidReward, byte MemberState);
+internal sealed record NativeCardSelectionRow(byte NormalOwner, byte PaidOwner, NativeCardReward? PaidReward, byte MemberState)
+{
+    internal int ChampionBuff {get;init;}
+}
 internal sealed record NativeCardSelectRequest(byte Type, byte Card);
 
 /// <summary>Current EXE NOTI35/CMD70/CMD71 grammar. Callers must first finish
@@ -42,13 +45,13 @@ internal static class DungeonRewardPackets
         return writer.ToArray();
     }
 
-    internal static byte[] OrdinaryCardRights(IReadOnlyList<LoadedCharacter?> members)
+    internal static byte[] OrdinaryCardRights(IReadOnlyList<LoadedCharacter?> members,bool champion=false)
     {
         if (members.Count != 4) throw new InvalidDataException("原生翻牌权限须有四个真实队伍席位。");
         using var writer = new PacketWriter(); writer.Byte(1);
         foreach (var member in members)
-            writer.U16(member == null ? ushort.MaxValue : member.State.Fatigue == member.State.MaximumFatigue ? (ushort)0 : (ushort)1);
-        for (int index = 4; index < 8; index++) writer.U16(0);
+            writer.U16(member == null ? ushort.MaxValue : !champion && member.State.Fatigue == member.State.MaximumFatigue ? (ushort)0 : (ushort)1);
+        foreach(var member in members) writer.U16(!champion ? (ushort)0 : member==null ? ushort.MaxValue : (ushort)1);
         return writer.ToArray();
     }
 
@@ -61,7 +64,7 @@ internal static class DungeonRewardPackets
             if (row.NormalOwner is > 3 and < 255 || row.PaidOwner is > 3 and < 255
                 || (row.PaidOwner == byte.MaxValue) != (row.PaidReward == null))
                 throw new InvalidDataException("翻牌归属与真实成员奖励不符。");
-            writer.Byte(row.NormalOwner); writer.Byte(row.PaidOwner); WriteReward(writer, row.PaidReward);
+            writer.Byte(row.NormalOwner); writer.Byte(row.PaidOwner); WriteReward(writer, row.PaidReward,row.ChampionBuff);
             writer.Byte(row.MemberState);
         }
         for (int index = 4; index < 8; index++)
@@ -71,17 +74,20 @@ internal static class DungeonRewardPackets
 
     internal static NativeCardSelectRequest ReadSelect(byte[] body)
     {
-        var reader = new PacketReader(body); var request = new NativeCardSelectRequest(reader.Byte(), reader.Byte());
-        if (request.Type > 1 || request.Card > 3) throw new InvalidDataException("普通翻牌类型或卡片编号无效。");
+        var reader = new PacketReader(body);
+        // Dispatcher_Select_Card (0x8561170) maps keyboard row codes above one to the paid row.
+        var request = new NativeCardSelectRequest(reader.Byte()==0 ? (byte)0 : (byte)1, reader.Byte());
+        if (request.Card > 3) throw new InvalidDataException("普通翻牌卡片编号无效。");
         reader.EndWithCipherTail(); return request;
     }
 
-    private static void WriteReward(PacketWriter writer, NativeCardReward? reward)
+    private static void WriteReward(PacketWriter writer, NativeCardReward? reward,int championBuff=0)
     {
         if (reward == null) { writer.Byte(0); return; }
         if (reward.Gold < 0 || reward.Item is { ItemId: <= 0 }) throw new InvalidDataException("原生成品奖励无效。");
-        writer.Byte(reward.Item == null ? (byte)1 : (byte)2);
+        writer.Byte((byte)((reward.Item == null ? 1 : 2)+(championBuff>0 ? 1 : 0)));
         writer.I32(0); writer.I32(reward.Gold);
         if (reward.Item != null) { writer.I32(reward.Item.ItemId); writer.I32(reward.Item.WireAddInfo); }
+        if(championBuff>0) {writer.I32(-1);writer.I32(championBuff);}
     }
 }

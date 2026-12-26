@@ -64,7 +64,7 @@ internal sealed partial class LocalStore
         return [1,count,..rows.ToArray()];
     }
 
-    internal byte[]? GuildInfo(int characterId)
+    internal (byte Grade,byte[] Body)? GuildInfo(int characterId)
     {
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
@@ -125,7 +125,7 @@ internal sealed partial class LocalStore
         packet.Byte(joins);
         packet.I32(fund);
         packet.Dstr(master);
-        return packet.ToArray();
+        return (checked((byte)grade),packet.ToArray());
     }
 
     internal IReadOnlyList<(CommandType Type, byte[] Body)> GuildRoster(LocalCharacter viewer,

@@ -74,10 +74,25 @@ internal static class NativeSecretShopSelfTest
             {
                 using var enable=new PacketWriter(); enable.Ascii("//"+settings.GameMasterCommands.StartMode);
                 await client.Send(176,enable.ToArray());
+                foreach(var (npc,expected,offers) in new[]{(1004,"当前副本没有可售商品",0),(1000,"已关闭秘密商人",-1)})
+                {
+                    using var change=new PacketWriter();change.Ascii($"//shopnpc {npc}");
+                    int start=client.Seen.Count;
+                    await client.Send(176,change.ToArray());await client.Send(439,[]);await client.ReadUntil(1,439);
+                    var sent=client.Seen.Skip(start).Where(p=>p.Class==0).ToArray();
+                    var lists=sent.Where(p=>p.Id==277).ToArray();
+                    if(!sent.Any(p=>p.Id==12 && p.Body.AsSpan().IndexOf(System.Text.Encoding.UTF8.GetBytes(expected))>=0) ||
+                        BitConverter.ToInt32(sent.Single(p=>p.Id==276).Body)!=npc ||
+                        (offers<0 ? lists.Length!=0 : lists.Length!=1 || BitConverter.ToInt32(lists[0].Body)!=offers))
+                        throw new InvalidDataException($"shopnpc {npc} 应提示{expected}，商品列表数 {lists.Length}");
+                }
                 using var summon=new PacketWriter(); summon.Ascii("//shopnpc 1003");
                 int before=client.Seen.Count;
                 await client.Send(176,summon.ToArray()); await client.Send(439,[]); await client.ReadUntil(1,439);
                 var notices=client.Seen.Skip(before).Where(p=>p.Class==0 && p.Id is 276 or 277).ToArray();
+                if(!client.Seen.Skip(before).Any(p=>p.Class==0 && p.Id==12 &&
+                    p.Body.AsSpan().IndexOf("通关商人已切换为 1003"u8)>=0))
+                    throw new InvalidDataException("missing VM secret shop confirmation");
                 if (notices.Length!=2 || notices[0].Id!=276 || BitConverter.ToInt32(notices[0].Body)!=1003 ||
                     notices[1].Id!=277 || BitConverter.ToInt32(notices[1].Body)!=1)
                     throw new InvalidDataException("GM merchant must publish both NPC and stock before boss death");

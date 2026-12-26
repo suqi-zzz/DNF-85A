@@ -467,11 +467,7 @@ internal sealed partial class LocalStore
                 items[index] = item with { Count = item.Count - request.Count };
             else items.RemoveAt(index);
             var updated = loaded.State with { Items = items.ToArray(), Money = loaded.State.Money + price };
-            // VM CRedeemItem::isAddableFilter and AddRedeemList. The filter exclusions are executable rules.
-            bool eligible = item.ItemId is not (>= 6500 and <= 6999 or 3037 or 3313 or 4183 or 4350
-                or 4428 or 4439 or 4441 or 7905 or 2680688) && !definition.BanRedeem
-                && (item.Stackable || definition.Rarity != 0 || (item.Attributes & 31) != 0);
-            if (eligible)
+            if (CanRedeemItem(item, definition))
             {
                 if (price > int.MaxValue - 1000) return Reject(23);
                 var sale = new WorldRedeemItem(Guid.NewGuid(), checked(price + 1000), item with { Count = request.Count });
@@ -501,6 +497,12 @@ internal sealed partial class LocalStore
             return new(loaded with { State = updated }, 0, price);
         }
     }
+
+    // VM CRedeemItem::isAddableFilter applies to both NPC sales and town discards.
+    private static bool CanRedeemItem(WorldItem item, NativeItemDefinition definition) =>
+        item.ItemId is not (>= 6500 and <= 6999 or 3037 or 3313 or 4183 or 4350
+            or 4428 or 4439 or 4441 or 7905 or 2680688) && !definition.BanRedeem
+        && (item.Stackable || definition.Rarity != 0 || (item.Attributes & 31) != 0);
 
     internal (LoadedCharacter Owner, byte Error, int Slot) RedeemNpcItem(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, int index, Guid expectedSale)

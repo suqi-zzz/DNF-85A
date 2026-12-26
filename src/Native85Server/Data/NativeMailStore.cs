@@ -35,6 +35,7 @@ internal sealed record NativeMailClaimResult(LoadedCharacter Loaded, byte Error,
     internal int? AvatarSlot { get; init; }
     internal uint? AvatarCoins { get; init; }
     internal bool SkillStyleActivated { get; init; }
+    internal IReadOnlyList<NativePremiumTime> ActivatedContracts {get;init;}=[];
 }
 internal sealed record NativeMultiMailResult(LoadedCharacter Loaded, byte Error, NativeMailRecipient? Receiver,
     IReadOnlyList<(byte Space, short Slot)> ChangedSlots);
@@ -526,6 +527,7 @@ internal sealed partial class LocalStore
             var updated = loaded.State with { Money = checked(loaded.State.Money + row.Money) }; var slots = new List<int>();
             int? creatureSlot = null, avatarSlot = null;
             bool skillStyleActivated = false;
+            var contracts=new List<NativePremiumTime>();
             uint? avatarCoins = null;
             if (row.Item is { ItemId: 1 } coin)
             {
@@ -591,9 +593,17 @@ internal sealed partial class LocalStore
                     if (HasConflictingItemKind(updated.Items, definition))
                         return Reject(21) with { AttachmentIssue = new(row.Id, characterId, "attachment-storage",
                             $"背包中已存物品 {attachment.ItemId} 的堆叠类型与当前 PVF 冲突。") };
-                    if (!TryInsertPreparedItems(updated, [attachment], NativeItemCatalog.For(archive), out var inserted)) return Reject(4);
-                    updated = inserted.State;
-                    slots.AddRange(inserted.Changed.Select(change => change.Slot));
+                    if(attachment.Stackable && ActivateContractReward(db,tx,loaded.Character,archive,definition,attachment.Count,now,contracts))
+                    {
+                        loaded=ReconcileContractSkills(db,tx,loaded with {State=updated},archive);
+                        updated=loaded.State;
+                    }
+                    else
+                    {
+                        if (!TryInsertPreparedItems(updated, [attachment], NativeItemCatalog.For(archive), out var inserted)) return Reject(4);
+                        updated = inserted.State;
+                        slots.AddRange(inserted.Changed.Select(change => change.Slot));
+                    }
                 }
             }
             ValidateWorldState(loaded.Character, updated); SaveWorldAndItems(db, tx, characterId, updated);
@@ -602,7 +612,8 @@ internal sealed partial class LocalStore
             if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("邮件领取事务发生并发冲突。");
             tx.Commit(); if (row.Money != 0) slots.Insert(0, 0);
             return new(loaded with { State = updated }, 0, slots)
-                { CreatureSlot = creatureSlot, AvatarSlot = avatarSlot, SkillStyleActivated = skillStyleActivated, AvatarCoins = avatarCoins };
+                { CreatureSlot = creatureSlot, AvatarSlot = avatarSlot, SkillStyleActivated = skillStyleActivated,
+                    AvatarCoins = avatarCoins, ActivatedContracts=contracts };
         }
     }
     private static NativeItemDefinition? ResolveMailAttachmentDefinition(NativePvfArchive archive, int itemId,

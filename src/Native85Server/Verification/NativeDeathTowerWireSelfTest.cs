@@ -262,8 +262,16 @@ internal static class NativeDeathTowerWireSelfTest
         var apcKill=client.Encode(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(apcUid));
         await client.Write(apcKill); await client.ReadUntil(0,38);
         Check(Reload().WinPoints==beforePoints+17 && HasStackNotice(client,beforeKill,2,beforePoints+17));
+        var awardPackets=client.Seen.Skip(beforeKill).Where(p=>p.Class==0).ToList();
+        int expIndex=awardPackets.FindIndex(p=>p.Id==37);
+        int pointsSlot=awardPackets.FindIndex(p=>p.Id==14 && p.Body[0]==0 && BitConverter.ToUInt16(p.Body,3)==2);
+        int displayedPoints=BitConverter.ToInt32(awardPackets[expIndex].Body,21);
+        if(displayedPoints!=beforePoints+17 || expIndex>=pointsSlot)
+            throw new InvalidDataException($"APC win points expected {beforePoints+17} in EXP before slot 2, received {displayedPoints}, order {expIndex}/{pointsSlot}");
         await client.Write(apcKill); await client.ReadUntil(1,39);
         Check(Reload().WinPoints==beforePoints+17);
+        Check(client.Seen.Skip(beforeKill).Count(p=>p.Class==0 && p.Id==12 &&
+            p.Body.AsSpan().IndexOf("胜点 +17"u8)>=0)==1);
         Console.WriteLine("PASS tower floor 2 APC 600: isolated PVF +17 win points, wallet update, replay rejection");
         var baseline=new NativeDeathTowerStages(source);
         var enemy=new TutorialMonster(600,20,5,100,0);
@@ -279,6 +287,9 @@ internal static class NativeDeathTowerWireSelfTest
                 store.AwardDeathTowerKill(role,settings,towerId,0,enemy,0,points,channel,store.CharacterManage(account.Id,settings.CharacterManage),null);
                 balance+=expected;
                 if(Reload().WinPoints!=balance) throw new InvalidDataException($"tower {towerId} expected balance {balance}");
+                var current=store.LoadCharacter(account.Id,role.Id,settings.Templates[role.Job],settings.Archive);
+                if(BitConverter.ToInt32(WorldPackets.Experience(current),21)!=balance)
+                    throw new InvalidDataException($"tower {towerId} subsequent EXP reset the win point balance");
             }
         }
         VerifyTowerPoints(1);
@@ -301,8 +312,14 @@ internal static class NativeDeathTowerWireSelfTest
             if(Award(17)!=balance+42) throw new InvalidDataException("ended event must restore base win points");
             Console.WriteLine("PASS death tower event 39: zero stays zero, 17 to 25, end restored 17");
         }
+        int leaving=client.Seen.Count;
         await client.Send(42, []); await client.ReadUntil(0, 23);
         Check(!Reload().InDeathTower && !Reload().Items.Any(i => i.ItemId == 6500));
+        Check(Reload().WinPoints==balance+42);
+        var inventory=client.Seen.Skip(leaving).Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==0).Body;
+        if(BitConverter.ToInt32(inventory,5+2*32+6)!=balance+42)
+            throw new InvalidDataException("tower exit inventory lost win points");
+        Console.WriteLine("PASS APC win points in EXP, slot update, subsequent EXP and exit inventory");
         Check(Reload().Fatigue == state.Fatigue);
         int afterTower=client.Seen.Count;
         clock.Advance(86400000);await client.Send(439,[]);await client.ReadUntil(1,439);

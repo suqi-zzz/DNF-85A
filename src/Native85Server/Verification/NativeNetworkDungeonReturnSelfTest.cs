@@ -40,6 +40,8 @@ internal static class NativeNetworkDungeonReturnSelfTest
             Check(saved.Fatigue == saved.MaximumFatigue - 8, "default GM command persists without a manual grant");
             int pcStart=client.Seen.Count;
             await client.Send(176,Gm("add item -1")); await Barrier(client);
+            Check(client.Seen.Skip(pcStart).Any(p=>p.Class==0 && p.Id==654 && p.Body[0]==4),
+                "GM PC room activation immediately publishes the account's daily scroll count");
             uint baseWeight=BitConverter.ToUInt32(saved.Stats,58);
             Check(client.Seen.Skip(pcStart).Any(p=>p.Class==0 && p.Id==2 && p.Body[0]==1 &&
                 BitConverter.ToUInt32(p.Body,71)==baseWeight+baseWeight*20/100),"GM PC room weight refresh");
@@ -171,6 +173,13 @@ internal static class NativeNetworkDungeonReturnSelfTest
                     Check((await client.ReadUntil(1, 37)).Body[0] == 1,
                         $"job {job}: ignored active-run CMD132 retains the real dungeon owner");
                     await client.ReadUntil(0, (ushort)NotificationType.ENUM_NOTIPACKET_FINISH_LOADING);
+                    int beforeDeath=client.Seen.Count;
+                    await client.Send(40,[1,0,2,0]);await Barrier(client);
+                    Check(client.Seen.Skip(beforeDeath).Count(p=>p.Class==0 && p.Id==32 &&
+                        BitConverter.ToUInt16(p.Body)==uid && p.Body[2]==0)==1,
+                        $"job {job}: loaded introduction reports the selected character's death");
+                    Check(!LocalStore.HasLeftIntroduction(store.LoadCharacter(fresh.Account.Id,fresh.Owner.Character.Id,
+                        templates[job],archive).State),$"job {job}: death cannot finish the introduction");
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException)
                 {

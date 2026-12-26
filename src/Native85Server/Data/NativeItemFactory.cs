@@ -52,6 +52,7 @@ internal sealed class NativeItemFactory
 
     internal WorldItem CreateObjectSpecificEquipment(NativeItemDefinition definition, int damagedEquipmentRatio, NativePvfArchive archive)
     {
+        if (definition.IsCreatureArtifact) return CreateDefault(definition,1,0);
         if (definition.Stackable || definition.InventoryCategory != 1 || definition.RandomOption
             || definition.AttachType is not ("[free]" or "[sealing]" or "[trade]" or "[trade delete]" or "[account]")
             || definition.EquipmentSlot != 11 && definition.EquipmentSlot is not (>= 13 and <= 22))
@@ -79,6 +80,7 @@ internal sealed class NativeItemFactory
     internal WorldItem CreateFarmingEquipment(NativeItemDefinition definition,int level,NativePvfArchive archive,
         NativeItemFarmingRules farming,NativeMonsterGeneratorRandom upgradeRandom)
     {
+        if (definition.IsCreatureArtifact) return CreateDefault(definition,1,0);
         var item=definition.RandomOption ? CreateRandomOptionEquipment(definition,0,null) : CreateDefault(definition,1,0);
         item=NativeAmplificationCatalog.For(archive).GenerateDropOption(definition,item,NativeEquipmentUpgradeRules.For(archive,true),_random.GetRandInt);
         int durability=DamagedEndurance(definition.Durability,farming.DamagedEquipmentRatio,_random.GetRandInt(100));

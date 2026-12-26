@@ -17,6 +17,8 @@ internal sealed class NativeBloodRun
     private int _seed;
     private bool _bossMap, _revisit;
     internal bool EntryCommitted { get; private set; }
+    internal NativeRevivalState Life {get;}=new();
+    internal long? DefeatDue=>Victory ? null : Life.Deadline;
     private readonly HashSet<ushort> _alive = [];
     internal bool CanKill(ushort uid)=>_alive.Contains(uid);
     private int[] _firstUid=[];
@@ -108,7 +110,7 @@ internal sealed class NativeBloodRun
 
     internal byte Move(TutorialMoveMapRequest move,long now)
     {
-        if(Victory) return 19;
+        if(Victory || DefeatDue.HasValue) return 19;
         if (LoadingDue!=null) return 19;
         if (!_roomFinished) return 20;
         var dest=(X:(int)move.X,Y:(int)move.Y);

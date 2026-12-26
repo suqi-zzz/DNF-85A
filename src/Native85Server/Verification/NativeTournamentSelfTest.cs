@@ -56,7 +56,8 @@ internal static class NativeTournamentSelfTest
         cmd.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(gear.State with { Village=gate.town.Id,Area=gate.area.Id,ClearedQuests=cleared }));
         cmd.ExecuteNonQuery();
         using var log=File.CreateText(Path.Combine(directory,"tournament-session.log")); log.AutoFlush=true;
-        await using var host=new ServerHost(archive,directory,log);
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        await using var host=new ServerHost(archive,directory,log,clock);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(40));
         var channel=ChannelCatalog.Enabled(archive).First(c=>c.ChannelId==11);
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
@@ -102,13 +103,20 @@ internal static class NativeTournamentSelfTest
         var before=Reload();
         await client.Send(455,[]); Check((await client.ReadUntil(1,455)).Body[0]==1);
         await client.Send(456,[0,0]); await client.ReadUntil(1,456);
+        int payoutMark=client.Seen.Count;
         await client.Send(456,[1,0]); await client.ReadUntil(1,456);
+        await client.Send(439,[]);await client.ReadUntil(1,439);
+        var payout=client.Seen.Skip(payoutMark).Where(p=>p.Class==0).ToArray();
+        Check(!payout.Any(p=>p.Id==13 && p.Body[0]==0) && payout.Any(p=>p.Id==260 && p.Body[0]==2));
         var after=Reload();
         Check(after.PendingTournament==null && !after.Items.Any(i=>i.ItemId==ticket) && after.UsedFatigue==7);
         foreach(var row in pending.Cards.Select(group=>group[0]).Where(p=>p.Item>0).GroupBy(p=>p.Item))
             Check(after.Items.Where(i=>i.ItemId==row.Key).Sum(i=>i.Count)==
                 before.Items.Where(i=>i.ItemId==row.Key).Sum(i=>i.Count)+row.Sum(p=>p.Count));
         Check(after.Money==before.Money+pending.Cards.Select(group=>group[0]).Where(p=>p.Item==0).Sum(p=>p.Count));
+        foreach(var prizeId in pending.Cards.Select(g=>g[0].Item).Where(i=>i>=0))
+            Check(payout.Any(p=>p.Id==14 && BitConverter.ToInt32(p.Body,5)==prizeId &&
+                BitConverter.ToInt32(p.Body,9)==(prizeId==0 ? after.Money : after.Items.Single(i=>i.ItemId==prizeId).WireAddInfo)));
         Console.WriteLine($"PASS tournament {id}: entry ticket, four reported kills, round fatigue, clear EXP, both selected reward cards and committed payout");
         var prize = NativeItemCatalog.For(archive).Get(3329);
         var maxStack = NativeItemFactory.Standalone.CreateDefault(prize,prize.StackLimit,3);
@@ -130,6 +138,57 @@ internal static class NativeTournamentSelfTest
             Reload().Items.Single(i=>i.ItemId==3329).Count==2 &&
             store.ClaimMail(account.Id,role.Id,template,archive,(uint)overflow.Id,now).Error==21);
         Console.WriteLine("PASS tournament full stack in quickbar: no duplicate stack, one overflow letter, claim after making space");
+        await client.DisposeAsync();
+        var retryGear=LocalStore.InsertNativeItems(Reload(),[(ticket,2)],NativeItemCatalog.For(archive));
+        cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(retryGear.State);cmd.ExecuteNonQuery();
+        await using var retry=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await retry.Login(account.Login);await retry.Select();await retry.Send(36,move);
+        await retry.Send(15,[]);await retry.ReadUntil(0,27);await retry.Send(16,[id,0,2,0,0]);await retry.ReadUntil(0,387);
+        await retry.Send(37,new byte[8]);await retry.ReadUntil(0,30);
+        async Task Sync(){await retry.Send(439,[]);await retry.ReadUntil(1,439);}
+        async Task<byte[]> Die()
+        {
+            await retry.Send(40,[1,0,2,0]);
+            var notice=await retry.ReadUntil(0,32);
+            await Sync();
+            if(notice.Body[2]!=0 || Reload().PendingTournament!=null || retry.Seen.Any(p=>p.Class==0 && p.Id==388))
+                throw new InvalidDataException($"tournament {id} settled before revival window");
+            return notice.Body[..2];
+        }
+        Check(dungeon.CoinLimit==3);
+        var target=await Die();
+        int balance=Reload().Coins;
+        if(balance<4)
+        {
+            cmd.Parameters["$doc"].Value=JsonSerializer.Serialize(Reload().CreditPaidCoins(4-balance));
+            cmd.ExecuteNonQuery();
+            balance=4;
+        }
+        for(int n=1;n<=dungeon.CoinLimit;n++)
+        {
+            clock.Advance(9999);
+            var revive=retry.Encode(41,target);
+            await retry.Write(revive);
+            Check((await retry.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{1,target[0],target[1],0}));
+            Check(retry.Seen.Last(p=>p.Class==0 && p.Id==32).Body[2]==1 && Reload().Coins==balance-n);
+            await retry.Write(revive);
+            Check((await retry.ReadUntil(1,41)).Body[0]==0 && Reload().Coins==balance-n);
+            clock.Advance(1);await Sync();
+            Check(Reload().PendingTournament==null);
+            await Die();
+        }
+        await retry.Send(41,target);
+        Check((await retry.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{0,22}));
+        clock.Advance(10000);await Sync();
+        Check(retry.Seen.Count(p=>p.Class==0 && p.Id==388)==1 && Reload().PendingTournament!=null);
+        await retry.Send(41,target);
+        Check((await retry.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{0,19}) &&
+            Reload().Coins==balance-3 && retry.Seen.Count(p=>p.Class==0 && p.Id==32 && p.Body[2]==0)==4);
+        Console.WriteLine($"PASS tournament {id} three revivals, stale timers, replay, limit and ten-second loss");
+        await retry.Send(455,[]);await retry.ReadUntil(1,455);await retry.Send(456,[0,0]);await retry.ReadUntil(1,456);
+        await retry.Send(439,[]);await retry.ReadUntil(1,439);
+        Check(retry.Seen.Any(p=>p.Class==0 && p.Id==260 && p.Body[0]==9) && Reload().PendingTournament==null);
+        Console.WriteLine($"PASS tournament {id} defeat and retry eligibility with one remaining ticket");
     }
 
     internal static async Task EscortCargo(NativePvfArchive source,string directory,bool finish=false)

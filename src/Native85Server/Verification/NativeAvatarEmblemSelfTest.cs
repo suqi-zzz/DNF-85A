@@ -191,7 +191,10 @@ internal static class NativeAvatarEmblemSelfTest
         Check(ack!=null && ack.Body[0]==1 && BitConverter.ToInt32(ack.Body,1)==30 && BitConverter.ToInt32(ack.Body,5)==30);
         await client.Write(recharge); await client.Send(439,[]); await client.ReadUntil(1,439);
         var charged=Reload();
-        Check(charged.Items.Single(i=>i.ItemId==avatarId).Durability==30 &&
+        var chargedAvatar=charged.Items.Single(i=>i.ItemId==avatarId);
+        var delta=client.Seen.Skip(mark).Single(p=>p.Class==0 && p.Id==14 && p.Body[0]==1).Body;
+        Check(chargedAvatar.Durability==jewel.Durability && chargedAvatar.Enchantment==(30<<16) &&
+            BitConverter.ToUInt16(delta,14)==jewel.Durability && BitConverter.ToUInt16(delta,19)==30 &&
             charged.Items.Single(i=>i.ItemId==stone.Id).Count==9);
         int maximum=Enumerable.Range(0,5).TakeWhile(n=>BitConverter.ToUInt16(sockets,n*6)!=0).Count()*50;
         for (int current=30;current<maximum;current+=30)
@@ -214,7 +217,7 @@ internal static class NativeAvatarEmblemSelfTest
             reset.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
             reset.Parameters.AddWithValue("$id",role.Id);
             reset.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(state with {
-                Items=state.Items.Select(i=>i.ItemId==avatarId ? i with {Durability=0} : i).ToArray()}));
+                Items=state.Items.Select(i=>i.ItemId==avatarId ? i with {Enchantment=123} : i).ToArray()}));
             Check(reset.ExecuteNonQuery()==1);
         }
         using var overclock=new PacketWriter();
@@ -222,9 +225,14 @@ internal static class NativeAvatarEmblemSelfTest
         overclock.U16((ushort)red.DestinationSlot); overclock.I32(freed); overclock.Byte(0);
         var inlayFrame=client.Encode(201,overclock.ToArray());
         await client.Write(inlayFrame);
-        Check((await client.ReadUntil(1,201)).Body[0]==1 && Reload().Items.Single(i=>i.ItemId==avatarId).Durability==50);
+        Check((await client.ReadUntil(1,201)).Body[0]==1 && Reload().Items.Single(i=>i.ItemId==avatarId).Enchantment==((50<<16)|123));
         await client.Write(inlayFrame);
-        Check((await client.ReadUntil(1,201)).Body[0]==0 && Reload().Items.Single(i=>i.ItemId==avatarId).Durability==50);
+        Check((await client.ReadUntil(1,201)).Body[0]==0 && Reload().Items.Single(i=>i.ItemId==avatarId).Enchantment==((50<<16)|123));
+        await client.Send(7,[]);await client.ReadUntil(1,7);
+        int reselect=client.Seen.Count;
+        await client.Select();
+        var restored=client.Seen.Skip(reselect).Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==1).Body;
+        Check(BitConverter.ToUInt16(restored,14)==jewel.Durability && BitConverter.ToInt32(restored,17)==((50<<16)|123));
         Console.WriteLine("PASS grade-six emblem 2675850 inlay adds 50 once and preserves socket ownership");
     }
     private static void Check(bool ok,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(ok))] string? expr=null)

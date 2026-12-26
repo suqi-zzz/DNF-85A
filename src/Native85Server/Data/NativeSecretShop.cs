@@ -126,6 +126,19 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
     private readonly HashSet<int> _shopping = [];
     private readonly object _gate = new();
     private int _npc = -1;
+    internal (byte[] Message,NativePacket? Menu) GmStock(int character,bool evt)
+    {
+        lock(_gate)
+        {
+            var menu=OpenStock(character,evt);
+            string text=menu==null ? "已关闭秘密商人，恢复默认通关商人。" :
+                _stock[character].Count==0 ? $"通关商人已切换为 {_npc}，当前副本没有可售商品。" :
+                $"通关商人已切换为 {_npc}，通关后出现。";
+            using var w=new PacketWriter();w.U32(0);
+            w.Dstr(System.Text.Encoding.UTF8.GetBytes(text));
+            return (w.ToArray(),menu);
+        }
+    }
     internal NativePacket? GmChangeNpc(int npc)
     {
         lock (_gate)

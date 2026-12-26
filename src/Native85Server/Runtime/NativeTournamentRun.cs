@@ -26,7 +26,10 @@ internal sealed class NativeTournamentRun
     internal (int X,int Y) Position { get; }
     private readonly int _seed;
     internal int Round { get; private set; }
-    internal long? Due { get; set; }
+    internal Guid Id {get;}=Guid.NewGuid();
+    internal NativeRevivalState Life {get;}=new();
+    internal long? CardDue {get;set;}
+    internal long? Due => SettlementPhase==0 ? Life.Deadline : CardDue;
     internal int SettlementPhase { get; set; }
     internal bool Loaded { get; private set; }
     internal bool Victory => Round==Matches.Length;

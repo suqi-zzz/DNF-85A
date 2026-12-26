@@ -12,7 +12,7 @@ internal sealed partial class LocalStore
         var active = ActiveContracts(db, tx, role.AccountId, now);
         int weekday=(int)DateTimeOffset.FromUnixTimeSeconds(now).ToOffset(TimeSpan.FromHours(8)).DayOfWeek;
         if (active.Count == 0) return role with { ContractSkillLevels = 0, ContractEquipmentLevels = null, GrowthContractUntil=0,PcRoomUntil=0,
-            AdvantageExperience=0,FatiguePercent=0,InventoryPercent=0 };
+            AdvantageExperience=0,FatiguePercent=0,InventoryPercent=0,PrivateStorePermit=false };
         var types = NativeCeraCatalog.For(archive).ContractsByType;
         int skillLevels = 0;
         int fatigue=0,experience=0,inventory=0;
@@ -34,6 +34,7 @@ internal sealed partial class LocalStore
         }
         return role with { ContractSkillLevels=skillLevels, ContractEquipmentLevels=equipment, GrowthContractUntil=growthEnd,
             FatiguePercent=fatigue,AdvantageExperience=experience,InventoryPercent=inventory,
+            PrivateStorePermit=active.Any(row=>row.Type==8),
             PcRoomUntil=active.FirstOrDefault(row=>row.Type==12) is {} pc ? now+pc.Seconds : 0 };
     }
 
@@ -171,7 +172,8 @@ internal sealed partial class LocalStore
         var state = ResolveLethe(db,tx,owner.Character,owner.State,resources.Archive);
         state = NativeCharacterSkillGrants.For(resources.Archive).ReconcileAwakening(owner.Character,state);
         var limit=owner.Character.TotalFatigueLimit(resources.Fatigue.Maximum(MaximumFatigueFactor,WeekendFatigueEvent));
-        state=ReturnExpiredPcGear(owner.Character,state,realmPcRoom) with {MaximumFatigue=limit};
+        if(!realmPcRoom && owner.Character.PcRoomUntil==0) state=ReturnPcGear(state);
+        state=state with {MaximumFatigue=limit};
         if (state != owner.State)
         {
             ValidateWorldState(owner.Character,state);
@@ -234,6 +236,30 @@ internal sealed partial class LocalStore
         cmd.Parameters.AddWithValue("$code", restrictCode);
         RequireCeraWrite(cmd, "account contract");
         return remaining;
+    }
+
+    private static bool ActivateContractReward(SqliteConnection db,SqliteTransaction tx,LocalCharacter role,
+        NativePvfArchive archive,NativeItemDefinition item,int count,long now,List<NativePremiumTime> notices)
+    {
+        var catalog=NativeCeraCatalog.For(archive);
+        if(catalog.Contracts.TryGetValue(item.Id,out var contract) && contract.SupportsCheckout)
+        {
+            ActivatePackageContract(db,tx,role.AccountId,catalog,item.Id,count,now,notices);
+            return true;
+        }
+        if(item.StackableType!="[booster]") return false;
+        // Only deterministic, consumable contract bundles can be redeemed without a player selection.
+        var box=NativeBooster.Read(archive,item);
+        if(!box.Consume || box.GrowType>=0 && box.GrowType!=role.FirstGrowType || role.Level<item.MinimumLevel ||
+            !item.UsableJobs.Contains(role.Job) && !item.UsableJobs.Contains(NativeJobIds.AllTag) ||
+            box.Pools.Any(p=>p.Draws==0 || p.Rewards.Count!=1 ||
+                !catalog.Contracts.TryGetValue(p.Rewards[0].Item.ItemId,out var term) || !term.SupportsCheckout)) return false;
+        foreach(var pool in box.Pools)
+        {
+            var reward=pool.Rewards[0].Item;
+            ActivatePackageContract(db,tx,role.AccountId,catalog,reward.ItemId,checked(count*pool.Draws*reward.Count),now,notices);
+        }
+        return true;
     }
 
     private static void ActivatePackageContract(SqliteConnection db, SqliteTransaction tx, int account,

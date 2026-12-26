@@ -42,6 +42,7 @@ internal static class NativeGuildSelfTest
         if ((await client.ReadUntil(1,68)).Body[0] != 1) throw new InvalidDataException("公会创建失败。"+log);
         await client.Send(68,[]);
         if ((await client.ReadUntil(1,68)).Body[1] != 32) throw new InvalidDataException("重复创建。");
+        CheckMembership(client,1);
         var saved = store.LoadCharacter(account.Id,role.Id,template,archive);
         if (saved.State.GuildId <= 0 || saved.State.Money != balance - 18 || !saved.State.GuildName.SequenceEqual("Arad"u8))
             throw new InvalidDataException("公会存档异常。");
@@ -68,6 +69,7 @@ internal static class NativeGuildSelfTest
             throw new InvalidDataException("同意入会未保存。");
         await other.Send(152,[1]);
         if ((await other.ReadUntil(1,152)).Body[1] != 103) throw new InvalidDataException("旧邀请未清除。");
+        CheckMembership(other,0);
         using var chat = new PacketWriter();
         chat.Byte(6); chat.U16(0); chat.U32(0); chat.Dstr("guild"u8.ToArray());
         await other.Send(17,chat.ToArray());
@@ -76,5 +78,11 @@ internal static class NativeGuildSelfTest
             text.Byte() != 0 || !text.Dstr(255).SequenceEqual("guild"u8)) throw new InvalidDataException("公会发言内容错误。");
         Console.WriteLine("PASS guild invitation, acceptance, membership on second job and consumed invitation");
         Console.WriteLine("PASS guild name preflight, configured fee, persistent membership and duplicate rejection");
+        static void CheckMembership(NativeNetworkRecoverySelfTest.Client peer,byte grade)
+        {
+            int rank=peer.Seen.FindLastIndex(p=>p.Class==0 && p.Id==127);
+            if(rank<0 || peer.Seen[rank].Body[0]!=grade || !peer.Seen.Skip(rank+1).Any(p=>p.Class==0 && p.Id==70))
+                throw new InvalidDataException($"missing new guild grade {grade} and snapshot");
+        }
     }
 }

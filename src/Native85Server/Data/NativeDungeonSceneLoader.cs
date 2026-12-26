@@ -32,14 +32,34 @@ internal static class NativeDungeonSceneLoader
         IReadOnlyList<int> startMaps = timeSpiral==null ? mapCatalog.StartMaps(dungeonId,startLayer) : [timeSpiral.MapAt(start.X,start.Y)];
         if (startMaps.Count == 0) throw new InvalidDataException("原生地图目录中没有属于该地下城与入口方向的起始地图。");
         var randomMapCells = new HashSet<(int, int)>();
+        var dummyMaps=new Dictionary<(int,int),int[]>();
+        var dummyPath=new List<(int,int)>();
+        if(definition.DummyCount>0 && maze.Bosses.Count>1)
+        {
+            // CBattle_Field::SetGridPath excludes only the immediately preceding position.
+            int previous=maze.Bosses.ToList().IndexOf(boss);
+            for(int n=0;n<definition.DummyCount;n++)
+            {
+                int next=Runtime.NativeLibcRandom.Shared.NextInt31()%(maze.Bosses.Count-1);
+                if(next>=previous) next++;
+                dummyPath.Add(maze.Bosses[next]);previous=next;
+            }
+            foreach(var cell in maze.Bosses)
+            {
+                dummyMaps[cell]=mapCatalog.DungeonMapsOfType(dungeonId,2,grids[cell]).ToArray();
+                bossMaps.TryAdd(cell,mapCatalog.DungeonMapsOfType(dungeonId,1,grids[cell]).ToList());
+                randomMapCells.Add(cell);
+            }
+        }
         foreach (var cell in grids.Keys.Where(cell => cell != (startX, startY) && grids[cell] != 0))
         {
-            if (cell == (bossX, bossY) && !bossMaps.ContainsKey(cell))
+            bool bossCell=cell==(bossX,bossY) || definition.EventDungeon && maze.Bosses.Contains(cell);
+            if (bossCell && !bossMaps.ContainsKey(cell))
             {
                 bossMaps.Add(cell, mapCatalog.DungeonMapsOfType(dungeonId, 1, grids[cell]).ToList());
                 randomMapCells.Add(cell);
             }
-            else if (cell != (bossX, bossY) && !maps.ContainsKey(cell))
+            else if (!bossCell && !maps.ContainsKey(cell))
             {
                 maps.Add(cell, mapCatalog.DungeonMapsOfType(dungeonId, 0, grids[cell]).ToList());
                 randomMapCells.Add(cell);
@@ -64,7 +84,15 @@ internal static class NativeDungeonSceneLoader
             resources.Add(id, path);
         }
         foreach (int gate in pathGateObjectIds.Where(id=>id!=-1))
+        {
+            // The event DGN stores gate art IDs only. Choice Swamp's 12010/12011 have no server OBJ.
+            if(definition.EventDungeon && !passiveObjects.ContainsKey(gate))
+            {
+                Console.Error.WriteLine($"EVENT_DUNGEON gate art missing dungeon={dungeonId} object={gate}");
+                continue;
+            }
             RequireResource(passiveObjectResources, passiveObjects, "passiveobject", gate);
+        }
         if (definition.EscortCart is { } cart)
             RequireResource(monsterResources,monsterIndex,"monster",cart.Monster);
         var encounters = eventMonstersEnabled ? NativeSoloDungeon.AssignEventMonsters(definition, maze, Runtime.NativeLibcRandom.Shared)
@@ -81,6 +109,8 @@ internal static class NativeDungeonSceneLoader
         var eventPositions = new Dictionary<int, int>();
         var mapPassiveObjectIds = new Dictionary<int, HashSet<int>>();
         var selectedMaps = maps.Values.SelectMany(value => value).Concat(bossMaps.Values.SelectMany(value => value))
+            .Concat(dummyMaps.Values.SelectMany(value=>value))
+            .Concat(maze.LayeredMaps.Values.SelectMany(value=>value))
             .Concat(startMaps).Distinct().ToArray();
         var validatedTraps=new HashSet<int>();
         foreach (int mapId in selectedMaps)
@@ -275,13 +305,21 @@ internal static class NativeDungeonSceneLoader
                 }
                 if (map[i].Text == "[monster specific AI]")
                 {
-                    // The native reader consumes surplus normal rows without creating monsters (Grandine 42005).
+                    // AI paths belong to the shared map, not extra monster rows in NOTI29.
                     int at = i + 1;
+                    int Coordinate()=>at<map.Count ? map[at++].ScanInt(mapResource) :
+                        throw new InvalidDataException($"PVF map {mapId} truncated monster AI at {at}");
                     while (at < map.Count && map[at].Type == 7)
                     {
-                        if (map[at].Text != "[normal]")
-                            throw new InvalidDataException($"Tutorial map {mapId} uses an unsupported specific AI.");
-                        at++;
+                        string? behavior=map[at++].Text;
+                        int points=behavior switch
+                        {
+                            "[normal]"=>0, "[zone defence]"=>1, "[roaming]"=>Coordinate(),
+                            _=>throw new InvalidDataException($"Map {mapId} unsupported monster AI {behavior}")
+                        };
+                        if(points<0 || points>(map.Count-at)/2)
+                            throw new InvalidDataException($"Map {mapId} invalid monster AI point count {points}");
+                        for(int n=0;n<points;n++) { Coordinate(); Coordinate(); }
                     }
                     if (at >= map.Count || map[at].Text != "[/monster specific AI]")
                         throw new InvalidDataException($"PVF map {mapId} has an unterminated monster AI table.");
@@ -335,6 +373,10 @@ internal static class NativeDungeonSceneLoader
             basisLevel, experienceIncreasingPoint, noFatigue, championValues,
             monsterResources, passiveObjectResources) { TimeSpiral=timeSpiral,StartMaps = startMaps, BossMaps = candidateBossMaps,
                 RandomMapCells = randomMapCells, QuestMaze = maze.QuestType != -1,
+                NamedMonsterPositions=definition.NamedMonsterPositions,
+                DummyPath=dummyPath.ToArray(),DummyMaps=dummyMaps,
+                EventDungeon=definition.EventDungeon,
+                LayeredMaps=maze.LayeredMaps,
                 Ridables=maze.Ridables?.Select() ?? [], RegenerateRidables=maze.Ridables?.Regenerate==true,
                 HellDifficulty=hellDifficulty,HellEvent=hell?.Event(hellDifficulty)??0,
                 SealCell=hell==null ? null : (maze.SealX,maze.SealY),

@@ -24,20 +24,34 @@ internal static class NativeSoloDungeon
     private static readonly HashSet<string> OrdinarySections = new(SupportedSections, StringComparer.Ordinal)
     {
         "[hell dungeon]", "[hit count]", "[seal door appear rate]", "[seal door map index]", "[seal door pos]",
-        "[randomized object creation]"
+        "[randomized object creation]", "[named monster map pos]", "[realdungeon checkup]", "[dummy appear count]"
     };
     private static readonly HashSet<string> DimensionSections = new(SupportedSections,StringComparer.Ordinal)
     {
         "[dimension dungeon]", "[necessary party]", "[evil]", "[evil high level]", "[evil rate]",
         "[monster difficulty bonus]", "[monsterapc diff table]"
     };
+    private static readonly HashSet<string> AncientSections = new(OrdinarySections,StringComparer.Ordinal)
+    {
+        "[ancient dungeon]", "[monsterapc diff table]", "[risk dungeon]", "[layered map specification]"
+    };
+    private static readonly HashSet<string> TreeSections = new(OrdinarySections,StringComparer.Ordinal)
+    {
+        "[SAO dungeon]", "[gold card use]", "[rank type]", "[revision table]", "[layered map specification]"
+    };
+    private static readonly HashSet<string> EventSections = new(OrdinarySections,StringComparer.Ordinal)
+    {
+        "[event dungeon]", "[clear reward item]", "[schedule]"
+    };
 
     internal static byte CheckEntry(NativePvfArchive archive, LoadedCharacter owner, NativeDungeonDefinition dungeon,
-        byte difficulty, int members=1)
+        byte difficulty, int members=1,bool practice=false)
     {
         var map = NativeWorldMapCatalog.For(archive).AtArea(NativeTownCatalog.For(archive), owner.State.Village, owner.State.Area);
         if (map == null || !map.HasDungeon(dungeon.Id)) return 8;
-        if (!dungeon.NoFatigue && owner.State.Fatigue >= owner.State.MaximumFatigue) return 22;
+        if(practice && (members!=1 || dungeon.ProhibitPractice || dungeon.EventDungeon ||
+            dungeon.GoldenCommerce || dungeon.DeclaredTags.Contains("[dimension dungeon]"))) return 19;
+        if (!practice && !dungeon.NoFatigue && owner.State.Fatigue >= owner.State.MaximumFatigue) return 22;
         bool dimension=dungeon.DeclaredTags.Contains("[dimension dungeon]");
         if (dimension && members<dungeon.MinimumDimensionMembers) return 171;
         if (owner.Character.Level < dungeon.MinimumRequiredLevel) return dimension ? (byte)172 : (byte)14;
@@ -57,7 +71,7 @@ internal static class NativeSoloDungeon
             if(dungeon.EventMonsterRandomMap || dungeon.DeclaredTags.Any(tag=>tag!="[time spiral]" && !OrdinarySections.Contains(tag)))
                 throw new InvalidDataException($"螺旋地下城 {dungeon.Id} 包含未支持的模式。");
         }
-        else if (dungeon.Id==100 && dungeon.CirculationClass==1)
+        else if (dungeon.SouthernDale)
         {
             const string file="etc/power.etc";
             var power=archive.Tokens(file);
@@ -65,13 +79,28 @@ internal static class NativeSoloDungeon
             int minimum=at<power.Count ? power[at].ScanInt(file) : -1;
             if(minimum is <0 or >9999) throw new InvalidDataException(file+" 南部溪谷入场点数无效。");
             if(owner.State.UserWarPoints<minimum) return 19;
-            if(dungeon.DeclaredTags.Any(tag=>!OrdinarySections.Contains(tag) && tag is not ("[dungeon type]" or "[powerwar dungeon]" or "[revision table]" or "[gold card use]")))
+            if(dungeon.DeclaredTags.Any(tag=>!EventSections.Contains(tag) && tag is not ("[dungeon type]" or "[powerwar dungeon]" or "[revision table]" or "[gold card use]")))
                 throw new InvalidDataException("南部溪谷包含未接入的副本配置。");
+        }
+        else if(dungeon.EventDungeon)
+        {
+            if(dungeon.EventMonsterRandomMap || !dungeon.DeclaredTags.IsSubsetOf(EventSections))
+                throw new InvalidDataException($"活动地下城 {dungeon.Id} 未支持配置 {string.Join(",",dungeon.DeclaredTags.Except(EventSections))}");
+        }
+        else if(dungeon.DeclaredTags.Contains("[SAO dungeon]"))
+        {
+            if(dungeon.EventMonsterRandomMap || !dungeon.DeclaredTags.IsSubsetOf(TreeSections))
+                throw new InvalidDataException($"世界树地下城 {dungeon.Id} 未支持配置 {string.Join(",",dungeon.DeclaredTags.Except(TreeSections))}");
+        }
+        else if (dungeon.DeclaredTags.Contains("[ancient dungeon]"))
+        {
+            if (dungeon.EventMonsterRandomMap || !dungeon.DeclaredTags.IsSubsetOf(AncientSections))
+                throw new InvalidDataException($"远古地下城 {dungeon.Id} 未支持配置 {string.Join(",",dungeon.DeclaredTags.Except(AncientSections))}");
         }
         else if (dungeon.EventMonsterRandomMap ||
             !dungeon.DeclaredTags.IsSubsetOf(dimension ? DimensionSections : OrdinarySections))
             throw new InvalidDataException($"普通地下城 {dungeon.Id} 使用尚未接通的模式或场景配置。");
-        if (dungeon.RequiredItem is { Consume: true } ticket && FindTicket(owner.State, archive, ticket.Id, ticket.Count) == null)
+        if (!practice && dungeon.RequiredItem is { Consume: true } ticket && FindTicket(owner.State, archive, ticket.Id, ticket.Count) == null)
             return 17;
         return 0;
     }
@@ -107,10 +136,19 @@ internal static class NativeSoloDungeon
         var quickWeights = quickMatched && randomHell && members is { Count: >= 2 }
             ? resources.QuickParties.RandomHellWeights(dungeon.Id, members.Count, members.Sum(m => (int)m.Character.Level) / members.Count)
             : null;
-        return NativeDungeonSceneLoader.Load(resources.Archive, owner.Character.Job, dungeon, maze,
+        var scene=NativeDungeonSceneLoader.Load(resources.Archive, owner.Character.Job, dungeon, maze,
             maze.Starts[startDraw % maze.Starts.Count], maze.Bosses[bossDraw % maze.Bosses.Count],
             resources.Maps, eventMonstersEnabled,dimensionLevel,members?.Count??1,hell || randomHell ? resources.HellParty : null,randomHell,quickWeights,
-            dungeon.Id==NativeTimeSpiral.DungeonId ? resources.TimeSpiral : null) with { OrdinaryDungeon = true, Difficulty = difficulty };
+            dungeon.Id==NativeTimeSpiral.DungeonId ? resources.TimeSpiral : null) with
+            {
+                OrdinaryDungeon=true,Difficulty=difficulty,
+                ChampionBreak=resources.ChampionBreak.Enabled(dungeon.Id) ? resources.ChampionBreak : null
+            };
+        if(scene.ChampionBreak is {} rules)
+            foreach(var member in members ?? [owner])
+                if(member.State.PendingChampionBuff>0)
+                    scene.ChampionBuffs.Add(member.Character.Id,rules.Buff(member.State.PendingChampionBuff));
+        return scene;
     }
 
     internal static IReadOnlyDictionary<(int, int), NativeDungeonEventMonster> AssignEventMonsters(

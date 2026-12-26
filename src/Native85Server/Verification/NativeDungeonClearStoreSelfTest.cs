@@ -57,6 +57,49 @@ internal static class NativeDungeonClearStoreSelfTest
                 "the actual four-second deadline commits and publishes server-assigned normal cards");
         }
 
+        foreach(bool automatic in new[]{false,true})
+        {
+            var champion=Create(automatic ? "ChampTime":"ChampPick",1000);
+            var entries=Input(champion);
+            entries[0]=entries[0]! with {PaidCost=0,ChampionBuff=3};
+            Prepare(champion,entries);
+            Advance(champion,NativeDungeonCardOperation.ScoreScroll);
+            var rights=Advance(champion,NativeDungeonCardOperation.Rights);
+            var body=DungeonRewardNotifications.Cards(rights).Single().Body;
+            Check(Enumerable.Range(0,8).All(n=>BitConverter.ToUInt16(body,1+2*n)==(n%4==0 ? 1 : ushort.MaxValue)),
+                "Champion Break grants both rows only to real seats");
+            if(!automatic) Advance(champion,NativeDungeonCardOperation.Select,selection:new(0,1));
+            var selectedBuff=automatic ? Advance(champion,NativeDungeonCardOperation.Timeout,4100) :
+                Advance(champion,NativeDungeonCardOperation.Select,selection:new(1,2));
+            var rows=selectedBuff.Change.Round.CardRows();
+            Check(selectedBuff.Change.Settle && selectedBuff.Change.ChargedGold==0 &&
+                rows.Single(r=>r.PaidOwner==0).ChampionBuff==3 &&
+                DungeonRewardPackets.SelectedCards(rows).AsSpan().IndexOf(new byte[]{255,255,255,255,3,0,0,0})>=0,
+                "Champion Break free lower card and typed buff marker");
+            Check(Pay(champion).Applied && !Pay(champion).Applied && Reload(champion).State is {PendingChampionBuff:3,Money:1033},
+                "Champion Break payment and pending reward survive replay");
+        }
+        Console.WriteLine("PASS Champion Break manual and timeout, both row rights, reward marker and single payout");
+        foreach(bool automatic in new[]{false,true})
+        {
+            var filled=Create(automatic ? "AutoFull" : "PickFull",1000);
+            var entries=Input(filled);
+            entries[0]=entries[0]! with { Paid=new(7,boots),PaidCost=0,ChampionBuff=3 };
+            Prepare(filled,entries);
+            var owner=Reload(filled);
+            var gear=owner.State.Items.First(i=>!i.Stackable);
+            SetState(filled.Path,owner,owner.State with {Items=[..owner.State.Items,
+                ..Enumerable.Range(3,46).Select(slot=>gear with {Location="main",Slot=slot})]});
+            Advance(filled,NativeDungeonCardOperation.ScoreScroll);
+            Advance(filled,NativeDungeonCardOperation.Rights);
+            Advance(filled,NativeDungeonCardOperation.Select,selection:new(0,0));
+            var fullPick=automatic ? Advance(filled,NativeDungeonCardOperation.Timeout,4100) :
+                Advance(filled,NativeDungeonCardOperation.Select,selection:new(1,0));
+            Check(fullPick.Change.Round.Snapshot().Members[0]!.PaidReward is {Item:null,Gold:7},
+                $"full bag lower row preview automatic={automatic}");
+            Check(Pay(filled).Applied && Reload(filled).State is {Money:1033,PendingChampionBuff:3},
+                "full bag preserves Champion Break gold and buff");
+        }
         var prepareFailure = Create("PrepareFail", 1000); var prepareInput = Input(prepareFailure, levelTwoExperience);
         Sql(prepareFailure.Path, "CREATE TRIGGER fixture_prepare_abort BEFORE INSERT ON native_dungeon_round_members BEGIN SELECT RAISE(ABORT,'isolated prepare failure'); END");
         Check(SqlRejected(() => Prepare(prepareFailure, prepareInput)), "inject preparation write failure after real EXP planning");

@@ -73,10 +73,11 @@ internal sealed partial class LocalStore
         return now >= (absolute ? definition.ExpirationDate : 1151683200L+86400L*item.Durability);
     }
     private static WorldState ApplyDailyItems(SqliteConnection db,SqliteTransaction tx,LocalCharacter role,
-        WorldState state,NativePvfArchive archive,long day,long now,out int[] sharedSlots,out int[] updatedSlots)
+        WorldState state,NativePvfArchive archive,long day,long now,out int[] sharedSlots,out int[] updatedSlots,bool offline=false)
     {
         sharedSlots=[];updatedSlots=[];
         if(state.FatigueDayStartUtc is not long previous || previous>=day) return state;
+        state=NativeFatigueBattery.For(archive).Charge(db,tx,role,state,offline ? (day-previous)/86400 : 0);
         var catalog=NativeItemCatalog.For(archive);
         if(role.Level>=20) state=RefillTowerInvitations(state,catalog);
         var rules=NativeDailyItemRules.For(archive);

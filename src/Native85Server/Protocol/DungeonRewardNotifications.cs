@@ -48,7 +48,7 @@ internal static class DungeonRewardNotifications
                     && owner.Character.Id == member.CharacterId)
                     ?? throw new InvalidDataException("已提交翻牌权限缺少该成员的事务快照。")).ToArray();
             packets.Add(new(1, (ushort)CommandType.ENUM_CMDPACKET_CARD_SELECT_RIGHT_STATE,
-                DungeonRewardPackets.OrdinaryCardRights(members)));
+                DungeonRewardPackets.OrdinaryCardRights(members,change.Round.Champion)));
         }
         if (change.PublishCards)
             packets.Add(new(1, (ushort)CommandType.ENUM_CMDPACKET_SELECT_CARD,

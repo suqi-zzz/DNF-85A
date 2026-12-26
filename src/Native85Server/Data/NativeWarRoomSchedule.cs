@@ -14,6 +14,7 @@ internal sealed class NativeWarRoomSchedule
     internal int ReadyMilliseconds { get; }
     internal int KickPoint { get; }
     internal int Penalty { get; }
+    internal int BanSeconds {get;}
     private readonly Dictionary<int, (float[] Weights, List<NativeWarRoomSlot> Rooms)> _channels = [];
 
     internal NativeWarRoomSchedule(NativePvfArchive archive, IReadOnlyList<ChannelDefinition> channels, IReadOnlySet<int> lightGroups)
@@ -37,6 +38,11 @@ internal sealed class NativeWarRoomSchedule
         ReadyMilliseconds=tokens[NativePvfSections.FindUnique(tokens,path,"[ready count]")+1].ScanInt(path);
         KickPoint=tokens[NativePvfSections.FindUnique(tokens,path,"[kick point]")+1].ScanInt(path);
         Penalty=tokens[NativePvfSections.FindUnique(tokens,path,"[wp penalty]")+1].ScanInt(path);
+        int at=NativePvfSections.FindUnique(tokens,path,"[ban interval]")+1;
+        if(at==tokens.Count) throw new InvalidDataException(path+" 战场重入间隔缺失");
+        int interval=tokens[at].ScanInt(path);
+        if(interval<0) throw new InvalidDataException($"{path} 战场重入间隔应非负，实际 {interval}");
+        BanSeconds=interval/1000;
         if(ReadyMilliseconds<0) throw new InvalidDataException(path+" [ready count]");
         int[] dungeons = Section("[wararea dungeon]");
         if (_hours.Length is < 1 or > 24 || _counts.Length != _hours.Length ||

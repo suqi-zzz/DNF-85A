@@ -3,6 +3,8 @@ using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
+internal sealed record PcRoomActivated(Guid Selection):NativeDungeonPublication;
+
 internal sealed partial class NativeWorldSessions
 {
     private sealed record WarParticipant(byte Side,bool Joined,bool Powered,int Streak);
@@ -30,7 +32,8 @@ internal sealed partial class NativeWorldSessions
     {
         internal bool RealmPcRoom
         {
-            get { lock(owner._worldGate) return owner._pcRoomRealms.Contains(serverGroup) || owner._pcRoomSessions.Contains(SelectionId); }
+            get { lock(owner._worldGate) return owner._pcRoomRealms.Contains(serverGroup) ||
+                _binding is { } current && owner._pcRoomSessions.Contains(current.SelectionId); }
         }
         internal bool PcRoomActive(LocalCharacter role)=>RealmPcRoom || role.PcRoomUntil>owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
 
@@ -48,6 +51,7 @@ internal sealed partial class NativeWorldSessions
                     var body=WorldPackets.Minimum(view.Character,view.Member.WorldUid,ch,view.Account,view.Visibility,display);
                     if((view.Visibility&NativeGameOptionPackets.CharacterBaseVisible)!=0) owner.PublishChannel((serverGroup,ch.ChannelId),NotificationType.ENUM_NOTIPACKET_USERINFO,body);
                     else Notify(view.Member,NotificationType.ENUM_NOTIPACKET_USERINFO,body);
+                    view.Member.Queue.TryWrite(new PcRoomActivated(view.Member.SelectionId));
                 }
             }
         }

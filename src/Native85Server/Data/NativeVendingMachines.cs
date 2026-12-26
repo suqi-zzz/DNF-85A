@@ -62,9 +62,28 @@ internal sealed class NativeVendingMachines
 }
 
 internal sealed record VendorPurchase(byte Error,LoadedCharacter? Owner=null,byte[]? Reply=null,VendorReward? Announcement=null,
-    byte[]? QuantityMessage=null);
+    byte[]? QuantityMessage=null)
+{
+    internal IReadOnlyList<byte[]> MailResults {get;init;}=[];
+}
 internal sealed partial class LocalStore
 {
+    private static string PrizeName(NativePvfArchive archive,string path)
+    {
+        var tokens=archive.Tokens(path);
+        int at=NativePvfSections.FindUnique(tokens,path,"[name]")+1;
+        var text=NativeScriptStrings.ReadText(archive,tokens,ref at,path);
+        return System.Text.Encoding.UTF8.GetString(NativeScriptStrings.ClientText(text.Span,160));
+    }
+
+    private static byte[] MailedPrizeResult(NativePvfArchive archive,NativeItemDefinition item,int count)
+    {
+        using var text=new PacketWriter();
+        text.U32(0);
+        text.Dstr(System.Text.Encoding.UTF8.GetBytes($"抽奖获得 [{PrizeName(archive,item.Resource)}]（{item.Id}）×{count}，已通过邮件发放。"));
+        return text.ToArray();
+    }
+
     private readonly NativeMt19937 _vendorRandom = new(unchecked((uint)Random.Shared.NextInt64()));
 
     internal VendorPurchase? Vend(LocalCharacter role,NativePvfResources resources,VendorRequest request,NativeChannelEffects effects)
@@ -123,7 +142,7 @@ internal sealed partial class LocalStore
                     .Select(i=>i==ticket ? i with {Count=remaining} : i).ToArray()};
             }
             var slots=new List<(byte Space,int Slot)>();
-            bool mailed=false;
+            var mailResults=new List<byte[]>();
             bool Grant(VendorReward prize)
             {
                 if(prize.Item<=2)
@@ -173,7 +192,7 @@ internal sealed partial class LocalStore
                     var title=NativeScriptStrings.For(resources.Archive).Lookup(4,"game_server_msg_250"u8,true);
                     InsertMail(db,tx,role.Id,0,NativeScriptStrings.ClientText(title.Span,20),CashShopMailText(resources.Archive),
                         0,reward with {Location="mail",Slot=0},purchaseTime,MailExpiration(DateTimeOffset.FromUnixTimeSeconds(purchaseTime)));
-                    mailed=true;
+                    mailResults.Add(MailedPrizeResult(resources.Archive,item,reward.Count));
                     return true;
                 }
                 state=grant.State; slots.Add((0,grant.Changed.Single().Slot)); return true;
@@ -200,19 +219,16 @@ internal sealed partial class LocalStore
             if(!listed && main.Count>=2)
             {
                 // The translated 46000 expects %s,%d,%s but the client supplies name,item,count.
-                var path=catalog.Get(main.Item).Resource;
-                var tokens=resources.Archive.Tokens(path);
-                int at=NativePvfSections.FindUnique(tokens,path,"[name]")+1;
-                var itemName=NativeScriptStrings.ClientText(NativeScriptStrings.ReadText(resources.Archive,tokens,ref at,path).Span,160);
+                var itemName=PrizeName(resources.Archive,catalog.Get(main.Item).Resource);
                 using var text=new PacketWriter();
                 text.U32(0);
-                text.Dstr(System.Text.Encoding.UTF8.GetBytes($"[{System.Text.Encoding.UTF8.GetString(role.Name)}] 从自动贩卖机获得了 {main.Count} 个 [{System.Text.Encoding.UTF8.GetString(itemName)}]。"));
+                text.Dstr(System.Text.Encoding.UTF8.GetBytes($"[{System.Text.Encoding.UTF8.GetString(role.Name)}] 从自动贩卖机获得了 {main.Count} 个 [{itemName}]。"));
                 message=text.ToArray();
             }
             var body=w.ToArray(); tx.Commit();
-            if(mailed) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
+            if(mailResults.Count!=0) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
             if(reservations.Count>0) effects.Reserve(reservations,role.Name,purchaseTime);
-            return new(0,owner with {State=state},body,listed || message!=null ? null : main,message);
+            return new(0,owner with {State=state},body,listed || message!=null ? null : main,message) {MailResults=mailResults};
         }
     }
 }

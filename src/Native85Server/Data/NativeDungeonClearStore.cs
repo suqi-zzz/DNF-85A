@@ -13,6 +13,8 @@ internal sealed record NativeDungeonMemberPreparation(int AccountId, int Charact
     NativePaidCardCapacity Capacity, bool DuplicatePaidReward)
 {
     public NativeQuestClearPlan? QuestClear { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? ChampionBuff {get;init;}
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool GoldCardDisabled { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -30,6 +32,7 @@ internal sealed record NativeStoredDungeonRound(NativeDungeonClearDocument Docum
 internal sealed record NativeDungeonClearPrepared(NativeStoredDungeonRound Stored, IReadOnlyList<LoadedCharacter> Members, bool Created)
 {
     internal IReadOnlyList<NativeDungeonBestTimeResult> BestTimes { get; init; } = [];
+    internal IReadOnlyDictionary<int,int[]> EventSlots {get;init;}=new Dictionary<int,int[]>();
 }
 internal enum NativeDungeonCardOperation { ScoreScroll, Rights, Select, Timeout }
 internal sealed record NativeDungeonCardCommit(NativeStoredDungeonRound Stored, NativeCardRoundChange Change)
@@ -63,7 +66,7 @@ internal sealed partial class LocalStore
             throw new InvalidDataException("奖励准备未绑定已完成的原生副本及其PVF版本。");
         var cardMembers = members.Select(member => member == null ? null
             : new NativeCardMember(member.AccountId, member.CharacterId, member.NormalCost, member.PaidCost,
-                member.Paid, member.MemberState){GoldCardDisabled=member.GoldCardDisabled}).ToArray();
+                member.Paid, member.MemberState){GoldCardDisabled=member.GoldCardDisabled,ChampionBuff=member.ChampionBuff}).ToArray();
         NativeDungeonCardRound.ValidateMembers(cardMembers);
         foreach (var member in members.OfType<NativeDungeonMemberPreparation>())
         {
@@ -94,6 +97,7 @@ internal sealed partial class LocalStore
             var credits = new List<NativeDungeonExperienceCredit>(); var catalog = NativeItemCatalog.For(archive);
             var questItems = new List<NativeQuestClearReceipt>();
             var bestTimes = new List<NativeDungeonBestTimeResult>();
+            var eventSlots=new Dictionary<int,int[]>();
             using var lookup = db.CreateCommand();
             lookup.Transaction = transaction;
             lookup.CommandText = "SELECT job FROM characters WHERE id=$character AND account_id=$account AND slot>=0";
@@ -134,6 +138,13 @@ internal sealed partial class LocalStore
                 }
                 var questApplied = NativeQuestClearRewards.Apply(member.QuestClear, upgraded, result.DungeonId, result.Difficulty, archive);
                 upgraded = upgraded with { State = questApplied.State }; questItems.AddRange(questApplied.Receipts);
+                if(run.Scene.EventDungeon && NativeDungeonCatalog.For(archive).Get(result.DungeonId) is
+                    {RequiredItem.Consume:true,EventClearItems.Length:>0} section)
+                {
+                    var grant=InsertNativeItems(upgraded.State,section.EventClearItems,catalog);
+                    upgraded=upgraded with {State=grant.State};
+                    eventSlots.Add(member.CharacterId,grant.Changed.Select(c=>c.Slot).ToArray());
+                }
                 ValidatePreparedCard(member.Normal, upgraded, catalog); ValidatePreparedCard(member.Paid, upgraded, catalog);
                 if (member.Special != null) ValidatePreparedCard(member.Special, upgraded, catalog);
                 normalized[seat] = member with { Normal = member.Normal.Preview(upgraded.State, catalog),
@@ -168,7 +179,7 @@ internal sealed partial class LocalStore
             }
             transaction.Commit();
             foreach (var recipient in mailed) QuestMailDelivered?.Invoke(recipient.AccountId, recipient.Id);
-            return new(new(document, 0, false), loaded, true) { BestTimes = bestTimes };
+            return new(new(document, 0, false), loaded, true) { BestTimes = bestTimes, EventSlots=eventSlots };
         }
     }
 
@@ -207,6 +218,17 @@ internal sealed partial class LocalStore
                 };
             }
             var snapshot=change.Round.Snapshot();
+            if(operation==NativeDungeonCardOperation.Timeout && change.Settle && round.Champion)
+            {
+                // Preview only newly assigned lower cards. Manual picks already own their committed preview.
+                foreach(byte seat in snapshot.Owners[1].Except(stored.Document.Cards.Owners[1]))
+                {
+                    var member=stored.Document.Members[seat]!;
+                    var owner=ReadDungeonCharacter(db,transaction,member.AccountId,member.CharacterId,templates,archive);
+                    snapshot.Members[seat]=snapshot.Members[seat]!.PreviewPaid(owner.State,NativeItemCatalog.For(archive),member.Capacity);
+                }
+                change=change with {Round=NativeDungeonCardRound.Restore(snapshot)};
+            }
             if(round.Phase==2 && snapshot.Phase==3 && NativeDungeonCatalog.For(archive).Get(stored.Document.DungeonId)
                 .DeclaredTags.Contains("[tower of despair sao]"))
             {
@@ -255,6 +277,8 @@ internal sealed partial class LocalStore
                     loaded.Add(owner); continue;
                 }
                 var payouts = new List<NativeDungeonPairPayout>(); var state = owner.State;
+                if(member.ChampionBuff is >0 && stored.Document.Cards.Owners[1].Contains((byte)seat))
+                    state=state with {PendingChampionBuff=member.ChampionBuff.Value};
                 foreach (var pair in pairs)
                 {
                     int moneyBefore = state.Money;
@@ -424,7 +448,8 @@ internal sealed partial class LocalStore
             {
                 var member = document.Members[seat]; var card = document.Cards.Members[seat];
                 if ((member == null) != (card == null) || member != null && (member.AccountId != card!.AccountId
-                    || member.CharacterId != card.CharacterId || member.NormalCost != card.NormalCost || member.PaidCost != card.PaidCost))
+                    || member.CharacterId != card.CharacterId || member.NormalCost != card.NormalCost || member.PaidCost != card.PaidCost
+                    || member.ChampionBuff!=card.ChampionBuff))
                     throw new InvalidDataException("已存结算成员与选牌owner不符。");
                 if (member != null && (member.Normal == null || member.Paid == null || member.Capacity == null
                     || member.Capacity.AllowOverflowMail || member.Experience?.Components is not { Count: 21 }

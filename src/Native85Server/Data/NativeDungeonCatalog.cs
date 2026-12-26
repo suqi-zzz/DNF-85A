@@ -71,6 +71,14 @@ internal sealed record NativeDungeonDefinition(int Id, string Resource, int Mini
     internal int TowerMaxRewardCards { get; init; }
     internal NativeDungeonWorldMapInfo? WorldMapInfo { get; init; }
     internal bool ProhibitPractice { get; init; }
+    internal bool RiskDungeon => DeclaredTags.Contains("[risk dungeon]");
+    internal int DummyCount {get;init;}
+    internal bool EventDungeon => DeclaredTags.Contains("[event dungeon]");
+    internal bool SouthernDale => Id==100 && CirculationClass==1;
+    internal bool ExemptFromGiveupPenalty => EventDungeon || DeclaredTags.Contains("[ancient dungeon]") ||
+        DeclaredTags.Contains("[dimension dungeon]");
+    internal (int ItemId,int Count)[] EventClearItems {get;init;}=[];
+    internal (int X,int Y)[] NamedMonsterPositions {get;init;}=[];
 
     internal int SpecifiedClearItem(int randomNumber)
     {
@@ -139,6 +147,25 @@ internal sealed class NativeDungeonCatalog
     }
     internal NativeDungeonDefinition Get(int id) => _definitions.GetOrAdd(id, Read);
 
+    internal static Dictionary<int,(int Limit,bool Charged)> ReadCoinInfo(IReadOnlyList<ScriptToken> tokens,ref int at,string resource)
+    {
+        var rules=new Dictionary<int,(int Limit,bool Charged)>();
+        while(at<tokens.Count && tokens[at].Type==7)
+        {
+            int mode=tokens[at++].Text switch
+            {
+                "[easy]"=>0, "[medium]"=>1, "[hard]"=>2, "[ultimate]"=>3,
+                _=>throw new InvalidDataException($"{resource} 复活难度无效")
+            };
+            if(at+2>tokens.Count) throw new InvalidDataException($"{resource} 复活条件截断");
+            var rule=(tokens[at++].ScanInt(resource),tokens[at++].ScanInt(resource)!=0);
+            if(!rules.TryAdd(mode,rule)) throw new InvalidDataException($"{resource} 复活难度重复 {mode}");
+        }
+        if(at>=tokens.Count || tokens[at++].Text!="[/coin info]")
+            throw new InvalidDataException($"{resource} 复活条件缺少结束标记");
+        return rules;
+    }
+
     private NativeDungeonDefinition Read(int id)
     {
         if (!Index.TryGetValue(id, out string? relative)) throw new InvalidDataException($"PVF 缺少地下城 {id}。");
@@ -150,6 +177,9 @@ internal sealed class NativeDungeonCatalog
         bool tournament = false;
         bool goldenCommerce = false;
         bool questNpcDungeon = false;
+        (int X,int Y)[] namedPositions=[];
+        int dummyCount=0;
+        var eventItems=new List<(int,int)>();
         byte bloodDungeonType = 0;
         int bloodMaxRound = 0;
         byte circulationClass = 0;
@@ -264,11 +294,19 @@ internal sealed class NativeDungeonCatalog
                     break;
                 case "[powerwar dungeon]": circulationClass = checked((byte)Int(ref at)); break;
                 case "[gold card use]": goldCardDisabled=Int(ref at)==0; break;
-                case "[revision table]" when id==100:
+                case "[revision table]" when id==100 || tokens.Any(t=>t.Text=="[SAO dungeon]"):
                     if(at>=tokens.Count || tokens[at++] is not {Type:7,Text:{ } tablePath})
                         throw new InvalidDataException(resource+" [revision table]");
                     var revision=_archive.Tokens(tablePath);
-                    _=NativePvfSections.FindUnique(revision,tablePath,"[Revision Table]");
+                    if(id==100) _=NativePvfSections.FindUnique(revision,tablePath,"[Revision Table]");
+                    else
+                    {
+                        var kinds=revision.Select((token,i)=>(token,i)).Where(p=>p.token.Text=="[Revision Table]")
+                            .Select(p=>p.i+3<revision.Count && revision[p.i+1].Text=="[type]" && revision[p.i+3].Text=="[/type]"
+                                ? revision[p.i+2].Text : throw new InvalidDataException(tablePath+" 修正表缺少类型"));
+                        if(!kinds.ToHashSet().SetEquals(["character","apc","monster"]))
+                            throw new InvalidDataException(tablePath+" 修正表类型不完整");
+                    }
                     break;
                 case "[tower limit of stackable item]": limitsTowerConsumables = Int(ref at) == 1; break;
                 case "[tower max clear item num]":
@@ -291,6 +329,48 @@ internal sealed class NativeDungeonCatalog
                     break;
                 case "[prohibit practice]":
                     prohibitPractice = Int(ref at) != 0;
+                    break;
+                case "[ancient dungeon]":
+                case "[risk dungeon]":
+                case "[event dungeon]":
+                    if(Int(ref at)==0) tags.Remove(tag);
+                    break;
+                case "[clear reward item]":
+                    while(at<tokens.Count && tokens[at].Type!=5)
+                    {
+                        int itemId=Int(ref at),amount=Int(ref at);
+                        if(itemId<=0 || amount<=0) throw new InvalidDataException($"活动副本奖励无效：{resource}");
+                        eventItems.Add((itemId,amount));
+                    }
+                    if(at>=tokens.Count || tokens[at++].Text!="[/clear reward item]")
+                        throw new InvalidDataException($"活动副本奖励段未闭合：{resource}");
+                    break;
+                case "[SAO dungeon]":
+                    if(Int(ref at) is not (1 or 2)) throw new InvalidDataException($"SAO 地下城类型无效：{resource}");
+                    break;
+                case "[named monster map pos]":
+                    int[] namedPairs=Ints(ref at);
+                    if(namedPairs.Length==0 || namedPairs.Length%2!=0 || at>=tokens.Count || tokens[at++].Text!="[/named monster map pos]")
+                        throw new InvalidDataException($"具名怪物坐标无效：{resource}");
+                    namedPositions=namedPairs.Chunk(2).Select(pair=>(pair[0],pair[1])).ToArray();
+                    break;
+                case "[dummy appear count]":
+                    dummyCount=Int(ref at);
+                    if(dummyCount is <0 or >16) throw new InvalidDataException($"假首领数量无效：{resource}");
+                    break;
+                case "[realdungeon checkup]":
+                    if(at>=tokens.Count || tokens[at++] is not {Type:7,Text:"[monster]"})
+                        throw new InvalidDataException($"地下城检查类型错误：{resource}");
+                    int prototypes=Int(ref at);
+                    if(prototypes is <1 or >4096) throw new InvalidDataException($"地下城检查怪物数无效：{resource}");
+                    for(int n=0;n<prototypes;n++)
+                        if(Int(ref at)<=0) throw new InvalidDataException($"地下城检查怪物编号无效：{resource}");
+                    if(at>=tokens.Count || tokens[at++].Text!="[/realdungeon checkup]")
+                        throw new InvalidDataException($"地下城检查段未闭合：{resource}");
+                    break;
+                case "[monsterapc diff table]":
+                    if(at>=tokens.Count || tokens[at++] is not {Type:7,Text:{} monsterTable} || _archive.Tokens(monsterTable).Count==0)
+                        throw new InvalidDataException($"怪物难度表路径无效：{resource}");
                     break;
                 case "[death tower map indexes]":
                     int stages = Int(ref at);
@@ -317,19 +397,7 @@ internal sealed class NativeDungeonCatalog
                 case "[coin limit]": coinLimit = Int(ref at); break;
                 case "[party member coin limit]": partyMemberCoinLimit = Int(ref at); break;
                 case "[coin info]":
-                    coinByDifficulty.Clear();
-                    while (at < tokens.Count && tokens[at].Type == 7)
-                    {
-                        int mode = tokens[at++].Text switch
-                        {
-                            "[easy]" => 0, "[medium]" => 1, "[hard]" => 2, "[ultimate]" => 3,
-                            _ => throw new InvalidDataException($"地下城复活难度无效：{resource}")
-                        };
-                        var rule = (Int(ref at), Int(ref at) != 0);
-                        if (!coinByDifficulty.TryAdd(mode, rule)) throw new InvalidDataException($"地下城复活难度重复：{resource}");
-                    }
-                    if (at >= tokens.Count || tokens[at++].Text != "[/coin info]")
-                        throw new InvalidDataException($"地下城复活条件缺少结束标记：{resource}");
+                    coinByDifficulty=ReadCoinInfo(tokens,ref at,resource);
                     break;
                 case "[basis level]": basis = Int(ref at); break;
                 case "[experience increasing point]":
@@ -508,6 +576,9 @@ internal sealed class NativeDungeonCatalog
         {
             ClearItemRates = clearItems.ToArray(), MoveMapEvenEnemy = moveMapEvenEnemy, GoldenCommerce = goldenCommerce,
             QuestNpcDungeon = questNpcDungeon,
+            NamedMonsterPositions=namedPositions,
+            DummyCount=dummyCount,
+            EventClearItems=eventItems.ToArray(),
             EscortCart = goldenCommerce ? NativeEscortCart.Read(tokens,resource) : null,
             IndividualMapMovement = individualMapMovement,
             Tournament = tournament ? new(tokens,resource) : null,

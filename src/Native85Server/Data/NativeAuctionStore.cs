@@ -185,7 +185,7 @@ internal sealed partial class LocalStore
         if (request.Count <= 0 || request.Count > owned.Count || !owned.Stackable && request.Count != 1) return new(loaded,146);
         if (!auctionContract && definition.CashPrice != 0 && !definition.AuctionFree) return new(loaded,149);
         if (owned.Stackable != definition.Stackable || !definition.Packagable || definition.AttachType is "[account]" or "[trade]" or "[trade delete]" ||
-            definition.AttachType == "[sealing]" && owned.SealState != 1 || definition.RandomOption ||
+            definition.AttachType == "[sealing]" && owned.SealState != 1 ||
             definition.PeriodDays != 0 || definition.ExpirationDate != 0 || definition.InventoryCategory is 5 or 6 or 8 ||
             definition.InventoryCategory == 7 && definition.StackableType != "[feed]") return new(loaded,145);
         if (definition.Stackable && definition.AttachType == "[trade limit]" && (owned.Attributes >> 5) == 0)
@@ -194,18 +194,9 @@ internal sealed partial class LocalStore
 
         var item = owned with { Location=feed ? "creature" : "auction", Slot=0, Count=request.Count };
         var display = new byte[87];
-        display[0] = item.SealState; display[5] = item.Attributes;
-        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(1), item.ItemId);
-        BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(6), item.WireAddInfo);
-        BinaryPrimitives.WriteUInt16LittleEndian(display.AsSpan(10), checked((ushort)item.Durability));
-        display[16] = item.AmplifyType;
-        BinaryPrimitives.WriteUInt16LittleEndian(display.AsSpan(17), item.AmplifyValue);
-        if (item.Identity is { } identity)
-        {
-            BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(19), identity.ServerId);
-            BinaryPrimitives.WriteInt32LittleEndian(display.AsSpan(23), identity.CreatedUtc);
-            BinaryPrimitives.WriteUInt16LittleEndian(display.AsSpan(27), identity.Sequence);
-        }
+        // 0x828E320 copies the packed DnfItemInfo, including all 14 random-option bytes.
+        CargoRecord(item).CopyTo(display, 0);
+        display[0] = item.SealState;
         cmd.CommandText = """
             SELECT auction_id FROM native_gold_auction_registrations UNION ALL SELECT auction_id FROM native_gold_auction_listings
             UNION ALL SELECT auction_id FROM native_gold_auction_expirations UNION ALL SELECT auction_id FROM native_gold_auction_cancellations
@@ -317,6 +308,7 @@ internal sealed partial class LocalStore
             display[5] != item.Attributes || display[0] != item.SealState ||
             display[16] != item.AmplifyType || BinaryPrimitives.ReadUInt16LittleEndian(display.AsSpan(17)) != item.AmplifyValue ||
             BinaryPrimitives.ReadUInt16LittleEndian(display.AsSpan(10)) != item.Durability ||
+            item.RandomOptions != null && !display.AsSpan(29,14).SequenceEqual(CargoRecord(item).AsSpan(29,14)) ||
             BinaryPrimitives.ReadInt32LittleEndian(display.AsSpan(19)) != (item.Identity?.ServerId ?? 0) ||
             BinaryPrimitives.ReadInt32LittleEndian(display.AsSpan(23)) != (item.Identity?.CreatedUtc ?? 0) ||
             BinaryPrimitives.ReadUInt16LittleEndian(display.AsSpan(27)) != (item.Identity?.Sequence ?? 0))

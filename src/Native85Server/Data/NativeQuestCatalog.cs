@@ -150,11 +150,20 @@ internal sealed class NativeQuestCatalog
         var byNpc = loadOrder.Where(q => q.NpcIndex != 0).GroupBy(q => q.NpcIndex);
         var byGrade = byNpc.SelectMany(group => group).ToLookup(q => q.Grade);
         int[] selectorGrades = [0, 5, 4, 3, 1, 2, 6];
-        _offers = selectorGrades.SelectMany(grade => byGrade[grade]).ToArray();
+        // NOTI21 uses U16 and CMD31/32 address the 30000-byte clear record. Do not alias 90001 to 24465.
+        var offers=selectorGrades.SelectMany(grade=>byGrade[grade]).ToArray();
+        foreach(var unsupported in offers.Where(q=>q.Id is <=0 or >=30000))
+            Console.Error.WriteLine($"QUEST_OFFER unsupported id={unsupported.Id} expected=1..29999 resource={unsupported.Resource}");
+        _offers = offers.Where(q=>q.Id is >0 and <30000).ToArray();
         _urgent = byGrade[8].ToArray();
         _daily = byGrade[3].ToArray();
         LevelMailQuests = loadOrder.Where(q => q.Mail is { Timing: 0 }).ToArray();
+        // 0x859CCE0 distinguishes clear cube fragments (3037) from other material consumption.
+        ClearCubeTitle=loadOrder.SingleOrDefault(q=>q is {Grade:7,TriggerType:"[use item]",Conditions:[1,3037,1]});
+        if(ClearCubeTitle is {AchievementCounts:not [>0 and <=ushort.MaxValue]} invalid)
+            throw new InvalidDataException($"无色晶块称号计数无效：{invalid.Resource}");
     }
+    internal NativeQuestDefinition? ClearCubeTitle {get;}
     internal IReadOnlyDictionary<int, NativeQuestDefinition> Quests => _quests;
     internal NativeQuestDefinition? Find(int id) => _quests.GetValueOrDefault(id);
     internal WorldState ResetQuestPoints(WorldState state)

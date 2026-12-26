@@ -29,7 +29,9 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var generator = resources.CreateClearRewardGenerator(NativeItemGeneratorRandomOwners.For(resources.Archive).ClearCards);
         int cells = run.Scene.GridTypes.Values.Count(grid => grid != 0);
         float scale = resources.ClearRewards.ItemProbabilityScale(run.MapMoves, cells);
-        var context = new NativeClearItemContext(level, result.Difficulty, pcRoom?"pcroom default":"default", 100, scale, 0,
+        // VM ResolveClearRewardItemLevel caps only equipment rolls, not gold or experience.
+        int itemLevel=dungeon.RiskDungeon ? Math.Min(level,NativeExperience.MaximumLevel) : level;
+        var context = new NativeClearItemContext(itemLevel, result.Difficulty, pcRoom?"pcroom default":"default", 100, scale, 0,
             new NativeLuckContext(partyLuck ?? [owner.State.LuckPoint], 0, 0));
 
         WorldItem? CreateItem(NativeItemGenerationRequest? generated)
@@ -45,11 +47,12 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var experience = ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience,samePcRoom);
         var member = new NativeDungeonMemberPreparation(owner.Character.AccountId, owner.Character.Id,
             experience, normal, pcRoom ? new NativeCardReward(0,CreateItem(generator.PcRoomBonus(dungeon,context,events.PcRoomBlank,factory.Random))) : null,
-            paid, 0, events.FreeGoldCard ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
+            paid, 0, events.FreeGoldCard || run.ChampionSuccess ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
         {
             GoldCardDisabled=dungeon.GoldCardDisabled,
+            ChampionBuff=run.ChampionSuccess ? resources.ChampionBreak.Roll(run.ChampionKills,factory.Random) : null,
             QuestClear = NativeQuestClearRewards.Generate(owner, dungeon.Id, result.Difficulty, resources.Archive, factory),
-            UnlockedDifficulty = resources.Ranks.UnlockedDifficulty(result,
+            UnlockedDifficulty = dungeon.EventDungeon ? (byte)0 : resources.Ranks.UnlockedDifficulty(result,
                 run.Revivals == 0 && Report.Members.Any(row => row.Shots == worldUid && row.Value <= 10))
         };
         return member;
@@ -60,7 +63,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
     {
         var dungeon=resources.Dungeons.Get(run.Scene.DungeonId);
         int level=run.Scene.BasisLevel;
-        var expContext = run.Kills.ExperienceContext(level, owner.Character.Level, members, run.Scene.Difficulty, 0, false);
+        var expContext = run.Kills.ExperienceContext(level, owner.Character.Level, members, run.Scene.Difficulty, 0, dungeon.RiskDungeon);
         uint basis = resources.Economy.BaseClearExperience(dungeon, monsterRewards, expContext);
         // The standard solo run has no party members, premium card or special dungeon mode.
         var rates = new NativeClearBonusRates(DeathPenalty: 0, Rank: resources.Economy.RankBonus(rank),
@@ -73,7 +76,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
             BurningFatiguePercent: events.BurningFatigue ? resources.Fatigue.BurningBonus(owner.State.UsedFatigue) : 0,
             UpperMemberExperience: 0, GuildSkillExperience: checked((uint)((long)basis *
                 NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character) / 100)), PowerWarExperience: 0,
-            ChampionPercent: 0);
+            ChampionPercent: run.Scene.ChampionRate(owner.Character.Id,"dungeon_clear_exp_rate"));
         return NativeClearExperience.Calculate(basis, resources.Economy.PartyWeight(members), rates);
     }
 }

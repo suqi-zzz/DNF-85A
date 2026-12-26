@@ -148,15 +148,16 @@ internal sealed partial class NativeWorldSessions
                 var targetPeer=d.Present(party).FirstOrDefault(p=>p.Member.WorldUid==target);
                 var settings=d.Lease.Resources;
                 var definition=settings.Dungeons.Get(run.Scene.DungeonId);
-                var (free,limited)=run.RevivalRules(definition,d.InitialMembers);
-                byte stateError=limited ? (byte)22 : targetPeer==null ? (byte)21 :
+                var (free,remaining)=run.Life.Rules(definition,run.Scene.Difficulty,d.InitialMembers,
+                    settings,owner.DungeonStore,owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds());
+                byte stateError=remaining==0 ? (byte)22 : targetPeer==null ? (byte)21 :
                     !d.Dead.Contains(targetPeer.Member.SelectionId) || sequence<=d.LastLifeRequest.GetValueOrDefault(_binding.SelectionId,-1)
                     ? (byte)18 : (byte)0;
                 var paid=owner.DungeonStore.ReviveSoloCharacter(payer.AccountId,payer.Id,settings.Templates[payer.Job],settings.Archive,free,stateError);
                 if(paid.Error!=0) return (paid.Error,null,free);
                 d.LastLifeRequest[_binding.SelectionId]=sequence;
                 d.Dead.Remove(targetPeer!.Member.SelectionId); d.DefeatAt=null;
-                run.CountRevival(!free);
+                run.Life.Count(!free);
                 foreach(var peer in d.Present(party)) Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_DIE_STATE,
                     [(byte)target,(byte)(target>>8),1]);
                 return (0,paid.Owner,free);
@@ -257,17 +258,25 @@ internal sealed partial class NativeWorldSessions
                     foreach (var peer in dungeon.Present(party)) Notify(peer.Member,(NotificationType)notice.Id,notice.Body);
         }
 
-        internal void GmPartyMerchant(Guid visit,int npc)
+        internal bool GmPartyMerchant(Guid visit,int npc)
         {
             lock(owner._worldGate)
+            {
                 if (CurrentParty is { Dungeon:{ } dungeon } party && PartyRun(visit) is { Merchant:{ } merchant }
                     && merchant.GmChangeNpc(npc) is { } notice)
+                {
                     foreach (var peer in dungeon.Present(party))
                     {
+                        var change=merchant.GmStock(peer.Character.Character.Id,owner.DungeonStore.SecretShopEvent);
+                        Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_MESSAGE,change.Message);
                         Notify(peer.Member,(NotificationType)notice.Id,notice.Body);
-                        if (merchant.OpenStock(peer.Character.Character.Id,owner.DungeonStore.SecretShopEvent) is { } menu)
+                        if (change.Menu is { } menu)
                             Notify(peer.Member,(NotificationType)menu.Id,menu.Body);
                     }
+                    return true;
+                }
+                return false;
+            }
         }
         internal DungeonMerchant? PartyMerchant(Guid visit)
         {
@@ -351,6 +360,7 @@ internal sealed partial class NativeWorldSessions
                 if (!resources.Dungeons.Index.ContainsKey(dungeonId) || resources.GlobalTutorials.IsDungeon(dungeonId)
                     || resources.Templates.Keys.Any(job => NativeTutorial.DungeonIdFor(job) == dungeonId)) return (21, 0);
                 var definition = resources.Dungeons.Get(dungeonId);
+                if(!owner.DungeonStore.EventDungeonOpen(definition,resources,owner.DungeonTime.GetUtcNow())) return (21,0);
                 var seats = party.Seats.Select((peer, seat) => (peer, seat)).Where(p => p.peer != null).ToArray();
                 var members = seats.Select(p => ((byte)p.seat, p.peer!.Character.Character)).ToArray();
                 TutorialRun? run = null;
@@ -393,7 +403,8 @@ internal sealed partial class NativeWorldSessions
                 {
                     var binding=seats[i].peer!.Member;
                     if(hellMissing!=null) binding.Queue.TryWrite(new NativeTradeInventoryReload(binding.SelectionId));
-                    Post(binding, dungeon, PartyDungeonPhase.FirstRoom, packets, result.Refills[i]);
+                    Post(binding,dungeon,PartyDungeonPhase.FirstRoom,run.Scene.ChampionBuffs.TryGetValue(binding.CharacterId,out var buff)
+                        ? [buff.Notice(),..packets] : packets,result.Refills[i]);
                 }
                 return (0, 0);
         }
@@ -447,6 +458,7 @@ internal sealed partial class NativeWorldSessions
                 var dropList = MonsterDropPackets.DropList(prepared, NativeItemCatalog.For(resources.Archive));
                 var awards = owner.DungeonStore.AwardMonsterKill(peers.Select(p => (p.Account.Id, p.Character.Character.Id,
                     p.Character.Character.Job)).ToArray(), resources, run.Scene, mob,death.SuppressRewards == 0,lootLuck,run.Escort is { Started:true,Complete:false });
+                bool championBefore=run.ChampionSuccess;
                 if (!run.TryKill(death, out _) || !run.CommitGroundItems(prepared))
                     throw new InvalidOperationException("队伍击杀与房间锁状态不一致。");
                 byte keys = unchecked((byte)run.KeyCount);
@@ -463,6 +475,8 @@ internal sealed partial class NativeWorldSessions
                 for (int i = 0; i < peers.Length; i++)
                 {
                     var peer = peers[i].Member;
+                    if(!championBefore && run.ChampionSuccess)
+                        Notify(peer,NotificationType.ENUM_NOTIPAKCET_SUCCESS_CHAMPION_BREAK_SYSTEM,[]);
                     peer.Queue.TryWrite(new PartyHuntingAward(peer.SelectionId, visit, awards[i].Award, awards[i].QuestItems));
                     Notify(peer, NotificationType.ENUM_NOTIPACKET_DIE_MONSTER, dead);
                     if (NativeDungeonKillStatistics.MonsterRole(mob.Kind) == 1)
@@ -492,7 +506,7 @@ internal sealed partial class NativeWorldSessions
                 byte error = run.Move(move, room =>
                 {
                     packet = WorldPackets.MoveTutorialDungeon(run.Scene, room, run.Mission);
-                    if (!run.Scene.NoFatigue) refills = owner.DungeonStore.ChargePartyRoom(
+                    if (room.Layer==0 && !run.Scene.NoFatigue) refills = owner.DungeonStore.ChargePartyRoom(
                         peers.Select(p => p.Character.Character).ToArray(), dungeon.Lease.Resources,run.Scene.DungeonId);
                 });
                 if (error != 0) return error;

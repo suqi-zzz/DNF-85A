@@ -53,6 +53,13 @@ internal sealed partial class LocalStore
             using var w = new PacketWriter();
             if (error != 0) { w.Byte(0); w.Byte(error); w.I32(previous == null ? 0 : request.Id); return (owner,w.ToArray(),null); }
             var count = quest!.AchievementCounts;
+            // CMD18 owns the debit and progress. A client CMD414 can echo the same use.
+            if(quest==resources.Quests.ClearCubeTitle)
+            {
+                w.Byte(1);w.I32(quest.Id);
+                (previous ?? new WorldAchievement((ushort)count[0],0,0)).Write(w);
+                return (owner,w.ToArray(),null);
+            }
             ushort Remaining(int index,int fallback,ushort amount) => (ushort)Math.Max(0,
                 (index < count.Length ? unchecked((ushort)count[index]) : fallback) - amount);
             var delta = request.Delta;
@@ -63,22 +70,28 @@ internal sealed partial class LocalStore
             byte[]? complete = null;
             bool posted = false;
             if (value.Complete)
-            {
-                int id = quest.RewardItems.FirstOrDefault()?.ItemId ?? 0;
-                var fit = resources.TitleBook.Find(id) ?? (Category:0, Slot:0);
-                if (id != 0) state = resources.TitleBook.Award(state,id,resources.Archive);
-                if (quest.AchievementMail != null) posted = PostQuestMail(db,tx,role.Id,quest.AchievementMail,resources.Archive,now);
-                var sectionMail = resources.TitleBook.SectionMail(fit.Category,fit.Slot,state.Achievements);
-                if (sectionMail != null) posted |= PostQuestMail(db,tx,role.Id,sectionMail,resources.Archive,now);
-                using var done = new PacketWriter();
-                done.I32(request.Id); done.I32(fit.Category); done.I32(fit.Slot); done.I32(id);
-                done.U16(checked((ushort)(state.BookTitles.SingleOrDefault(e=>e.Category==fit.Category && e.Slot==fit.Slot)?.Item.Durability ?? 0)));
-                complete = done.ToArray();
-            }
+                (state,complete,posted)=CompleteAchievement(db,tx,role.Id,resources.Archive,quest,state,now);
             SaveWorldDocument(db,tx,role.Id,state);
             tx.Commit();
             if (posted) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
             return (owner with { State = state },w.ToArray(),complete);
         }
+    }
+
+    private static (WorldState State,byte[] Packet,bool Posted) CompleteAchievement(Microsoft.Data.Sqlite.SqliteConnection db,
+        Microsoft.Data.Sqlite.SqliteTransaction tx,int characterId,NativePvfArchive archive,NativeQuestDefinition quest,
+        WorldState state,DateTimeOffset now)
+    {
+        var book=NativeTitleBook.For(archive);
+        int id=quest.RewardItems.FirstOrDefault()?.ItemId ?? 0;
+        var fit=book.Find(id) ?? (Category:0,Slot:0);
+        if(id!=0) state=book.Award(state,id,archive);
+        bool posted=quest.AchievementMail!=null && PostQuestMail(db,tx,characterId,quest.AchievementMail,archive,now);
+        var sectionMail=book.SectionMail(fit.Category,fit.Slot,state.Achievements);
+        if(sectionMail!=null) posted|=PostQuestMail(db,tx,characterId,sectionMail,archive,now);
+        using var done=new PacketWriter();
+        done.I32(quest.Id);done.I32(fit.Category);done.I32(fit.Slot);done.I32(id);
+        done.U16(checked((ushort)(state.BookTitles.SingleOrDefault(e=>e.Category==fit.Category && e.Slot==fit.Slot)?.Item.Durability ?? 0)));
+        return (state,done.ToArray(),posted);
     }
 }

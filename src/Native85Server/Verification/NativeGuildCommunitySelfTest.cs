@@ -52,7 +52,17 @@ internal static class NativeGuildCommunitySelfTest
         await using var host = new ServerHost(settings.Archive, directory, log);
         var channel = settings.Channels.Single(c => c.ChannelId == 11);
         await using var author = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token);
-        await author.Login(account.Login); await author.Select();
+        await author.Login(account.Login);
+        if(applicationsOnly)
+        {
+            await author.Send(8,[0,0,2]);
+            var list=(await author.ReadUntil(0,2)).Body;
+            int equipment=10+2+4+role.Name.Length+6;
+            int guildId=BitConverter.ToInt32(list,equipment+1+list[equipment]*22);
+            if(guildId!=created.Owner.State.GuildId)
+                throw new InvalidDataException($"Guild roster expected {created.Owner.State.GuildId}, got {guildId}");
+        }
+        await author.Select();
         if(messagesOnly)
         {
             await using var reader=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
@@ -71,7 +81,7 @@ internal static class NativeGuildCommunitySelfTest
             if(!receipt.Dstr(30).SequenceEqual(member.Name) || !receipt.Dstr(20).SequenceEqual(memo))
                 throw new InvalidDataException("个人备注回执字段错位。");
             var roster=store.GuildRoster(role,new Dictionary<int,byte>(),true);
-            if(!roster.Any(p=>p.Body.AsSpan().IndexOf(memo)>=0) || store.GuildInfo(member.Id)!.AsSpan().IndexOf(news)<0)
+            if(!roster.Any(p=>p.Body.AsSpan().IndexOf(memo)>=0) || store.GuildInfo(member.Id)!.Value.Body.AsSpan().IndexOf(news)<0)
                 throw new InvalidDataException("名单或公会资料没有保存新文本。");
             Console.WriteLine("PASS guild announcement authorization, live delivery, member memo and persisted roster");
             return;
@@ -165,12 +175,25 @@ internal static class NativeGuildCommunitySelfTest
             }
             // Drain the initial snapshot before requesting the newly committed one.
             if (!author.Seen.Any(p=>p.Class==0 && p.Id==70)) await author.ReadUntil(0,70);
+            var atLogin=author.Seen.ToList();
+            int actor=atLogin.FindIndex(p=>p.Class==0 && p.Id==24);
+            if(actor<0 || atLogin.FindIndex(p=>p.Class==0 && p.Id==70)<=actor)
+                throw new InvalidDataException("guild snapshot preceded local town actor");
+            static void GradeBeforeInfo(List<NativePacket> packets,byte grade)
+            {
+                int rank=packets.FindIndex(p=>p.Class==0 && p.Id==127);
+                if(rank<0 || rank<=packets.FindIndex(p=>p.Class==0 && p.Id==24) ||
+                    rank>=packets.FindIndex(p=>p.Class==0 && p.Id==70) || packets[rank].Body[0]!=grade)
+                    throw new InvalidDataException($"Missing guild member grade {grade} between town actor and guild info");
+            }
+            GradeBeforeInfo(atLogin,1);
             await author.Send(336,[]);
             CheckInfo(await author.ReadUntil(0,70),true);
             await using var reader = await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token);
             await reader.Login(guest.Login); await reader.Select();
             var initial = reader.Seen.FirstOrDefault(p=>p.Class==0 && p.Id==70);
             CheckInfo(initial ?? await reader.ReadUntil(0,70),false);
+            GradeBeforeInfo(reader.Seen,0);
             await reader.Send(261,[]);
             if (!(await reader.ReadUntil(1,261)).Body.AsSpan().StartsWith(new byte[]{0,36}))
                 throw new InvalidDataException("公会仓库成员等级校验错误。");
@@ -362,6 +385,7 @@ internal static class NativeGuildCommunitySelfTest
             if (kicked.Byte()!=1 || kicked.Byte()!=2 || !kicked.Dstr(22).SequenceEqual("Board"u8) ||
                 !kicked.Dstr(29).SequenceEqual(member.Name)) throw new InvalidDataException("Guild kick acknowledgement");
             await other.ReadUntil(0,151);
+            if((await other.ReadUntil(0,127)).Body[0]!=5) throw new InvalidDataException("离会未清除客户端职级");
             if (store.LoadCharacter(member.AccountId,member.Id,template,archive).State.GuildId!=0 ||
                 store.AcceptGuildInvite(member,created.Owner.State.GuildId,role.Id,settings).Error!=104)
                 throw new InvalidDataException("Departed membership or three-day wait");
@@ -403,13 +427,23 @@ internal static class NativeGuildCommunitySelfTest
                 if (r.Byte() != (present ? 1 : 0) || present && r.I32() != guild) throw new InvalidDataException("Guild pending state");
             }
             await Submit(); await Pending(true);
+            await author.Send(439,[]);await author.ReadUntil(1,439);
+            int Reminders()=>author.Seen.Count(p=>p.Class==0 && p.Id==12 &&
+                p.Body.AsSpan().IndexOf("申请加入公会"u8)>=0 && p.Body.AsSpan().IndexOf(member.Name)>=0);
+            if(Reminders()!=1) throw new InvalidDataException("new application missing officer notification");
             await applicant.Send(345,apply.ToArray());
             if ((await applicant.ReadUntil(1,345)).Body[1] != 18) throw new InvalidDataException("Duplicate guild application");
+            await author.Send(439,[]);await author.ReadUntil(1,439);
+            if(Reminders()!=1) throw new InvalidDataException("duplicate application notified officers twice");
             await applicant.Send(349,[]);
             if ((await applicant.ReadUntil(1,349)).Body[1] != 36) throw new InvalidDataException("Applicant list permissions");
             await applicant.Send(346,BitConverter.GetBytes(guild)); await applicant.ReadUntil(1,346); await Pending(false);
             await Submit(); await author.Send(348,BitConverter.GetBytes(member.Id)); await author.ReadUntil(1,348); await Pending(false);
             await Submit();
+            await author.Send(7,[]);await author.ReadUntil(1,7);await author.Select();
+            await author.Send(439,[]);await author.ReadUntil(1,439);
+            if(!author.Seen.Any(p=>p.Class==0 && p.Id==12 && p.Body.AsSpan().IndexOf("有 1 条入会申请待审核"u8)>=0))
+                throw new InvalidDataException("pending application missing on officer login");
             await author.Send(349,[]);
             var list = new PacketReader((await author.ReadUntil(1,349)).Body);
             if (list.Byte() != 1 || list.I32() != 1 || list.I32() != member.Id || !list.Dstr(29).SequenceEqual(member.Name)

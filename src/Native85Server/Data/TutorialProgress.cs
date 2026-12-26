@@ -33,8 +33,10 @@ internal sealed partial class LocalStore
                     premiumRate=0;
                 var award = resources.Economy.SoloMonsterExperience(resources.Dungeons.Get(scene.DungeonId),
                     scene.Difficulty, monster, owner.Character.Level, MonsterRewards, WeekendFatigueEvent, members.Count,
-                    scene.OrdinaryDungeon && !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId),
-                    NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate,owner.Character.AdvantageExperience);
+                    scene.OrdinaryDungeon && (owner.State.GrowthBuff>0 ||
+                        !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId)),
+                    NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate,owner.Character.AdvantageExperience,
+                    scene.ChampionRate(role,"hunter_exp_rate"));
                 var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone,now);
                 if (escortStarted && scene.EscortCart!=null)
                     award=award with { Total=checked((int)((long)award.Total*resources.GoldenCommerce.ExperiencePermyriad/10000)) };
@@ -167,7 +169,7 @@ internal sealed partial class LocalStore
             {
                 var dungeon = NativeDungeonCatalog.For(archive).Get(scene.DungeonId);
                 if (!scene.MarbleDungeon && !HasLeftIntroduction(loaded.State) || scene.ArchiveHash != archive.ContentHash
-                    || !scene.MarbleDungeon && NativeSoloDungeon.CheckEntry(archive, loaded, dungeon, scene.Difficulty) != 0
+                    || !scene.MarbleDungeon && NativeSoloDungeon.CheckEntry(archive, loaded, dungeon, scene.Difficulty,practice:scene.Practice) != 0
                     || !dungeon.SoloMazeCandidates(loaded, scene.Difficulty,scene.HellDifficulty!=0).Any(maze => maze.Index == scene.MazeIndex)) return null;
                 if(scene.HellDifficulty!=0)
                 {
@@ -177,6 +179,12 @@ internal sealed partial class LocalStore
                 }
             }
             if (!NativeTutorial.MeetsEntryRequirements(loaded, scene)) return null;
+            if(scene.ChampionBuffs.TryGetValue(characterId,out var buff))
+            {
+                if(loaded.State.PendingChampionBuff!=buff.Id) return null;
+                loaded=loaded with {State=loaded.State with {PendingChampionBuff=0}};
+                SaveWorldDocument(db,transaction,characterId,loaded.State);
+            }
             if (scene.EscortCart != null) loaded = ChargeEscortEntry(db,transaction,loaded,scene.DungeonId);
             if (scene.NoFatigue) { transaction.Commit(); return (loaded, false); }
             // Native fatigue_acceleration::ConsumeFatigue's ordinary charge
@@ -214,6 +222,13 @@ internal sealed partial class LocalStore
             }
             if(hellMissing is {Count:>0}) return (27,hellMissing[0],[]);
             prepareRoom(loaded);
+            if(resources.ChampionBreak.Enabled(dungeon.Id))
+                for(int i=0;i<loaded.Length;i++)
+                {
+                    if(loaded[i].State.PendingChampionBuff==0) continue;
+                    loaded[i]=loaded[i] with { State=loaded[i].State with {PendingChampionBuff=0} };
+                    SaveWorldDocument(db,tx,loaded[i].Character.Id,loaded[i].State);
+                }
             if (dungeon.GoldenCommerce)
                 for (int i=0;i<loaded.Length;i++) loaded[i]=ChargeEscortEntry(db,tx,loaded[i],dungeon.Id);
             var refills = new bool[members.Count];
@@ -367,11 +382,12 @@ internal sealed partial class LocalStore
         int? points = state.LuckPoint;
         if (points is int previous && previous != 100000)
             points = delta == 100000 ? 100000 : Math.Clamp(unchecked(previous + delta), 0, 99999);
-        var updated = state with { Fatigue = (ushort)Math.Max(0, fatigue - refill), UsedFatigue = used, LuckPoint = points };
+        var updated = state with { Fatigue = (ushort)Math.Max(0, fatigue - refill), UsedFatigue = used, LuckPoint = points,
+            GrowthBuff=(ushort)Math.Max(0,state.GrowthBuff-cost) };
         ValidateWorldState(owner.Character, updated);
         SaveWorldDocument(db, tx, owner.Character.Id, updated);
         AddAttendanceFatigue(db,tx,owner.Character.AccountId,rules.Events,cost);
-        return (owner with { State = updated }, refill != 0);
+        return (owner with { State = updated }, refill != 0 || state.GrowthBuff!=updated.GrowthBuff);
     }
     internal LoadedCharacter TutorialLevelUp(int accountId, int characterId,
         CharacterTemplate template, NativePvfArchive archive, int mapId)

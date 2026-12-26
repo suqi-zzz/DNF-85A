@@ -21,6 +21,7 @@ internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Na
     internal int LinkedCharacter { get; init; }
     internal long MercenaryFinishTime { get; init; }
     internal bool RosterGrowAvatarVisible { get; init; }
+    internal int RosterGuildId { get; init; }
     internal int BlacklistPoints { get; init; }
     internal uint BlacklistSince { get; init; }
     internal NativePvpRecord PvpRecord { get; init; }
@@ -28,6 +29,7 @@ internal sealed record LocalCharacter(int Id, int AccountId, int Slot, byte[] Na
     internal int ContractSkillLevels { get; init; }
     internal long GrowthContractUntil { get; init; }
     internal long PcRoomUntil {get;init;}
+    internal bool PrivateStorePermit {get;init;}
     internal int AdvantageExperience { get; init; }
     internal int InventoryPercent { get; init; }
     internal int FatiguePercent { get; init; }
@@ -503,8 +505,9 @@ internal sealed partial class LocalStore
                    COALESCE(v.grow_avatar_visible,0),COALESCE(m.mercenary_finish_time,0),COALESCE(e.value->>'Attributes',0),
                    COALESCE(e.value->>'AmplifyType',0)<>0, r.character_id IS NOT NULL, COALESCE(link.partner,0),
                    COALESCE(e.value->>'$.Avatar.Expansion',0),COALESCE(e.value->>'$.Avatar.FullOverlay',0),
-                   COALESCE(e.value->>'Forging',0),COALESCE(e.value->>'$.Avatar.ClearAvatar',0)
+                   COALESCE(e.value->>'Forging',0),COALESCE(e.value->>'$.Avatar.ClearAvatar',0),COALESCE(g.guild_id,0)
             FROM characters c
+            LEFT JOIN native_guild_member g ON g.character_id=c.id
             LEFT JOIN character_pending_rename r ON r.character_id=c.id
             LEFT JOIN character_links link ON link.character_id=c.id
             LEFT JOIN character_world_state w ON w.character_id=c.id AND w.format='native85-world-v1'
@@ -531,6 +534,7 @@ internal sealed partial class LocalStore
                 result.Add(new LocalCharacter(characterId, reader.GetInt32(1), reader.GetInt32(2),
                     name, reader.GetByte(4), reader.GetByte(5), reader.GetByte(6))
                     { EquipmentView = appearance, NameRestricted = HasRestrictedWord(name), RosterGrowAvatarVisible = reader.GetBoolean(9),
+                        RosterGuildId = reader.GetInt32(19),
                         MercenaryFinishTime = reader.GetInt64(10), RenamePending = reader.GetBoolean(13), LinkedCharacter = reader.GetInt32(14) });
             }
             if (!reader.IsDBNull(7)) appearance.Add(new(reader.GetInt32(7), reader.GetInt32(8), reader.GetByte(11), reader.GetBoolean(12),

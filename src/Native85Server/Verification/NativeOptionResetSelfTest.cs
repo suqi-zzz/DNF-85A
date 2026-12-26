@@ -231,6 +231,26 @@ internal static class NativeOptionResetSelfTest
             catalog.Get(reward.ItemId).OptionPart is "automatic" or "bowgun" or "musket" or "revolver" or "hcannon");
         Console.WriteLine("PASS combine two magic seal items, gunner pool, mode 101, gold, reseals and replay");
         Console.WriteLine("PASS option reset, PVF bands, gradeless denial, pending option overlay, inventory snapshot, material debit and replay");
+        using var resources = new NativePvfResources(path, 1);
+        var letters = new NativeAuctionLetters(directory);
+        var sealedItem = weapon with { SealState=1, Enchantment=321 };
+        command.Parameters["$state"].Value=JsonSerializer.Serialize(combined with {Money=20000,Items=[..combined.Items.Where(i=>i!=reward),sealedItem]});
+        command.ExecuteNonQuery();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        NativeGoldListingRequest listing = new(0,(short)slot,gear.Id,1,-1,500,500,new byte[9]);
+        NativeGoldListingResult Post()=>store.RegisterGoldAuction(account.Id,role.Id,listing,template,resources,letters,now,"sealed");
+        var posted=Post();
+        if(posted.Error!=0) throw new InvalidDataException($"sealed auction {gear.Id}: error={posted.Error}, indexed={resources.Auction.Items.ContainsKey(gear.Id)}, attach={gear.AttachType}, pack={gear.Packagable}");
+        Check(posted.Loaded.State.Money==10000 && Post().Replay);
+        var lot=store.GoldAuctionListings(account.Id,role.Id).Single();
+        Check(lot.ItemData[0]==1 && BitConverter.ToInt32(lot.ItemData,12)==321 &&
+            lot.ItemData.AsSpan(29,14).SequenceEqual(new byte[]{1,5,8,41,4,2,0,0,0,95,2,12,13,0x48}));
+        Check(store.CancelGoldAuction(account.Id,role.Id,lot.AuctionId,resources.Auction,letters,now).Error==0);
+        var mail=store.MailPage(account.Id,role.Id,now+3600,new NativeMailCursor(),false).Rows.Single(m=>m.Item?.Identity==weapon.Identity);
+        var claim=store.ClaimMail(account.Id,role.Id,template,archive,(uint)mail.Id,now+3600);
+        var returned=claim.Loaded.State.Items.Single(i=>i.Identity==weapon.Identity);
+        Check(returned==sealedItem with {Slot=returned.Slot});
+        Console.WriteLine("PASS sealed auction fixed options, replay, cancellation and claim");
     }
 
     private static void Check(bool value, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(value))] string? expression = null)

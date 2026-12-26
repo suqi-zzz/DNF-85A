@@ -2,7 +2,7 @@ namespace Native85Server.Data;
 
 internal sealed partial class LocalStore
 {
-    internal (LoadedCharacter Owner, List<WorldItem> QuestItems) AwardDeathTowerKill(LocalCharacter role,
+    internal (LoadedCharacter Owner, List<WorldItem> QuestItems, int Points) AwardDeathTowerKill(LocalCharacter role,
         NativePvfResources resources, int dungeon, byte difficulty, TutorialMonster monster, int gain, int points,
         ChannelDefinition channel, CharacterManageInfo manage, DeathTowerFinish? finish)
     {
@@ -21,7 +21,7 @@ internal sealed partial class LocalStore
         bool mail = PostLevelQuestMail(db,tx,owner.Character.Level,after,resources.Archive,_clock.GetUtcNow());
         tx.Commit();
         if (mail) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
-        return (after,quest.Updates);
+        return (after,quest.Updates,points);
     }
     internal (LoadedCharacter Owner, byte Error, short? Slot) EnterTower(LocalCharacter role,
         NativePvfResources resources, NativeDungeonDefinition dungeon)

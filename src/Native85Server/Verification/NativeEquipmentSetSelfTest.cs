@@ -60,6 +60,53 @@ internal static class NativeEquipmentSetSelfTest
         using var log = new StringWriter();
         await using var host = new ServerHost(archive, directory, log);
         var channel = ChannelCatalog.Enabled(archive).Single(c => c.ChannelId == 11);
+        var grantAccount=store.Login("gm-outfits",20,1);
+        var gunnerTemplate=CharacterTemplates.Load(archive)[2];
+        if(store.Create(grantAccount,"OutfitGrant"u8.ToArray(),gunnerTemplate)!=0) throw new InvalidDataException("装扮通知夹具建角失败");
+        var grantRole=store.Characters(grantAccount.Id).Single();
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString()))
+        {
+            db.Open();using var cmd=db.CreateCommand();
+            cmd.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            cmd.Parameters.AddWithValue("$account",grantAccount.Id);cmd.ExecuteNonQuery();
+        }
+        await using(var gm=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,deadline.Token))
+        {
+            await gm.Login(grantAccount.Login);await gm.Select();
+            byte[] Command(string text)
+            {
+                using var w=new PacketWriter();w.Ascii("//"+text);
+                return gm.Encode(176,w.ToArray());
+            }
+            await gm.Write(Command(NativeGameMasterCommands.Load(archive).StartMode!));
+            async Task Grant(string text,int count)
+            {
+                WorldItem[] Outfits()=>store.LoadCharacter(grantAccount.Id,grantRole.Id,gunnerTemplate,archive)
+                    .State.Items.Where(i=>i.Location=="avatar").OrderBy(i=>i.Slot).ToArray();
+                var old=Outfits();
+                int at=gm.Seen.Count;
+                var frame=Command(text);
+                await gm.Write(frame);await gm.Write(frame);
+                await gm.Send(439,[]);await gm.ReadUntil(1,439);
+                var added=Outfits().ExceptBy(old.Select(i=>i.Slot),i=>i.Slot).ToArray();
+                var packets=gm.Seen.Skip(at).Where(p=>p.Class==0 && (p.Id==465 || p.Id is 13 or 14 && p.Body[0]==1)).ToArray();
+                if(added.Length!=count || packets.Length!=(count==0 ? 0 : count+1))
+                    throw new InvalidDataException($"{text} expected {count} avatar deltas and one reward list on success, got {added.Length} items and packets {string.Join(',',packets.Select(p=>p.Id))}");
+                if(count==0) return;
+                var reward=new PacketReader(packets[^1].Body);
+                if(packets[^1].Id!=465 || reward.Byte()!=count) throw new InvalidDataException("装扮获得列表数量错误");
+                for(int i=0;i<count;i++)
+                    if(packets[i].Id!=14 || BitConverter.ToUInt16(packets[i].Body,1)!=1 ||
+                        BitConverter.ToUInt16(packets[i].Body,3)!=added[i].Slot || BitConverter.ToInt32(packets[i].Body,5)!=added[i].ItemId ||
+                        reward.I32()!=added[i].ItemId || reward.I32()!=1) throw new InvalidDataException($"装扮入包通知与实际格子不符 {i}");
+                reward.EndWithCipherTail();
+            }
+            await Grant("avatar 48823 7 0",1);
+            await Grant("avatar 48823 0 0",1);
+            await Grant("itemset 48823",8);
+            await Grant("avatar 3037 0 0",0);
+            Console.WriteLine("PASS GM outfit deltas and NOTI465: timed, permanent, eight-piece set, duplicate frames and rejected grant");
+        }
         await using (var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token))
         {
             await first.Login(account.Login); await first.Select();
@@ -67,7 +114,11 @@ internal static class NativeEquipmentSetSelfTest
             await first.Send(35,[220,0,0,1,5,100,0]);
             await first.Send(439, []);
             await first.ReadUntil(1, 439);
-            void CheckBag(int mark,bool sorted)
+            if(first.Seen.Skip(start).Any(p=>p.Class==0 && p.Id is 13 or 14 && p.Body[0]==0))
+                throw new InvalidDataException("first town movement republished old items as new");
+            if(!first.Seen.Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==0).Body.AsSpan().StartsWith(WorldPackets.Inventory(state)))
+                throw new InvalidDataException("initial bag differs from saved inventory");
+            void CheckBag(int mark)
             {
                 var savedBag=store.LoadCharacter(account.Id,role.Id,template,archive).State;
                 var rows=new Dictionary<int,int>();
@@ -85,13 +136,12 @@ internal static class NativeEquipmentSetSelfTest
                     }
                 }
                 if(savedBag.Money!=2404 || savedBag.Items.Where(i=>i.Location=="main").Any(i=>rows.GetValueOrDefault(i.Slot)!=i.ItemId) ||
-                    sorted && (rows[121]!=3012 || rows[130]!=-1))
+                    rows[121]!=3012 || rows[130]!=-1)
                     throw new InvalidDataException("missing bag slot refresh or stale sort source");
             }
-            CheckBag(start,false);
             start=first.Seen.Count;
             await first.Send(20,[0]);await first.ReadUntil(1,20);await first.ReadUntil(0,251);
-            CheckBag(start,true);
+            CheckBag(start);
             var list = new PacketReader(first.Seen.Single(p => p.Class == 0 && p.Id == 339).Body);
             list.U16();
             if (list.Byte() != 1 || list.Byte() != 1 || list.Byte() != 11 || list.I32() != weapon.ItemId)

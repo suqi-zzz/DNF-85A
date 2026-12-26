@@ -79,13 +79,11 @@ internal sealed class NativeDespairTower
             if(dungeon.RequiredItem is not { } pass) throw new InvalidDataException($"艾恩葛朗特 {floor} 层缺少门票配置");
             return NativeSoloDungeon.FindTicket(owner.State,resources.Archive,pass.Id,pass.Count)==null ? (byte)17 : (byte)0;
         }
-        if (state.Day == day && state.Entries > 0)
-        {
-            if (!gm && state.LastClear >= day) return 245;
-            var ticket = resources.Dungeons.Get(Dungeon(floor)).RequiredItem;
-            if (ticket == null || !owner.State.Items.Any(i => i.Location=="main" && i.ItemId==ticket.Value.Id)) return 245;
-            if (NativeSoloDungeon.FindTicket(owner.State,resources.Archive,ticket.Value.Id,ticket.Value.Count)==null) return 17;
-        }
+        bool repeated=state.Day==day && state.Entries>0;
+        if(repeated && !gm && state.LastClear>=day) return 245;
+        var ticket=resources.Dungeons.Get(Dungeon(floor)).RequiredItem;
+        if(ticket==null) return repeated ? (byte)245 : (byte)0;
+        if(NativeSoloDungeon.FindTicket(owner.State,resources.Archive,ticket.Value.Id,ticket.Value.Count)==null) return 19;
         return 0;
     }
 
@@ -135,10 +133,9 @@ internal sealed partial class LocalStore
             int entries=previous.Day==day ? previous.Entries : 0;
             var state=owner.State;
             int slot=-1;
-            if((sao || entries>0) && resources.Dungeons.Get(run.Scene.DungeonId).RequiredItem is { Consume:true } ticket)
+            if(resources.Dungeons.Get(run.Scene.DungeonId).RequiredItem is { Consume:true } ticket)
             {
-                var item=NativeSoloDungeon.FindTicket(state,resources.Archive,ticket.Id,ticket.Count);
-                if(item==null) return (17,owner,-1);
+                var item=NativeSoloDungeon.FindTicket(state,resources.Archive,ticket.Id,ticket.Count)!;
                 slot=item.Slot;
                 state=state with { Items = item.Count==ticket.Count ? state.Items.Where(i=>i!=item).ToArray() :
                     state.Items.Select(i=>i==item ? i with { Count=i.Count-ticket.Count } : i).ToArray() };

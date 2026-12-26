@@ -21,6 +21,12 @@ internal static class NativeChannelReadinessSelfTest
         var store=new LocalStore(Path.Combine(directory,"native85.db"));
         var account=store.Login("zombie-channel",20,1);
         Check(store.Create(account,"ZombieEntry"u8.ToArray(),template)==0,"create isolated zombie channel character");
+        var role=store.Characters(account.Id).Single();
+        WorldState Reload()=>store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        var ordinary=Reload();
+        var town=resources.Towns.Towns.Values.Single(t=>t.Resource.Equals("town/ZombiMode.twn",StringComparison.OrdinalIgnoreCase));
+        var gate=town.Areas[town.GateArea];
+        var exit=town.Areas.Values.Single(a=>a.Type=="[dungeon gate]");
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
         await using var host=new ServerHost(archive,directory,TextWriter.Null);
         var listeners=new ConcurrentDictionary<int,TcpListener>();
@@ -45,8 +51,47 @@ internal static class NativeChannelReadinessSelfTest
                 await client.Send(439,[]);await client.ReadUntil(1,439);
                 Check((await ReadPopulation(directoryPort,timeout.Token))[186]==(100,1),"selected zombie channel counts player");
                 Check(client.Seen.Any(p=>p.Class==0 && p.Id==19),"selected zombie channel sends character skills");
+                var entry=client.Seen.Last(p=>p.Class==0 && p.Id==24).Body;
+                Check(entry[0]==town.Id && entry[1]==gate.Id && BitConverter.ToUInt16(entry,6)==gate.Arguments[0] &&
+                    BitConverter.ToUInt16(entry,8)==gate.Arguments[1],"zombie channel must spawn at its own PVF gate");
+                await client.Send(36,[(byte)town.Id,(byte)exit.Id,220,0,0,1,5,0,0,0,0]);
+                await client.Send(439,[]);await client.ReadUntil(1,439);
+                Check(client.Seen.Last(p=>p.Class==0 && p.Id==24).Body.AsSpan().StartsWith(new byte[]{(byte)town.Id,(byte)exit.Id}),
+                    "zombie gate to dungeon area");
+                await client.Send(35,[221,0,1,1,5,0,0]);await client.Send(439,[]);await client.ReadUntil(1,439);
+                await client.Send(36,[(byte)town.Id,254,220,0,0,1,5,0,0,0,0]);
+                Check((await client.ReadUntil(1,36)).Body[0]==0,"invalid zombie town area");
+                await client.Send(15,[]);await client.ReadUntil(0,27);
+                var leaving=client.Seen.Last(p=>p.Class==0 && p.Id==23).Body;
+                Check(leaving[2]==town.Id && leaving[3]==255 && BitConverter.ToUInt16(leaving,4)==221 &&
+                    BitConverter.ToUInt16(leaving,6)==257,"zombie selector uses current area coordinates");
+                await client.Send(132,[]);
+                var returned=(await client.ReadUntil(0,24)).Body;
+                Check(returned[0]==town.Id && returned[1]==exit.Id,"zombie selector returns to the same channel area");
             }
             Check((await ReadPopulation(directoryPort,timeout.Token))[186]==(100,0),"zombie channel releases population on logout");
+            var hendon=resources.Towns.Towns[2];
+            var entryGate=hendon.Areas[hendon.GateArea];
+            foreach(int id in new[]{52,53,54,55,56})
+            {
+                var duel=resources.Channels.Single(c=>c.ChannelId==id);
+                Check(advertised[id]==(100,0) && listeners.ContainsKey(duel.Port),"PvP channel directory and listener "+id);
+                await using var player=await NativeNetworkRecoverySelfTest.Client.Connect(host,duel,timeout.Token);
+                await player.Login(account.Login);await player.Select();
+                var entry=player.Seen.Last(p=>p.Class==0 && p.Id==24).Body;
+                Check(entry[0]==hendon.Id && entry[1]==entryGate.Id && BitConverter.ToUInt16(entry,6)==entryGate.Arguments[0] &&
+                    BitConverter.ToUInt16(entry,8)==entryGate.Arguments[1],$"PvP {id} expected Hendon gate, got {entry[0]}/{entry[1]}");
+                await player.Send(36,[2,1,220,0,0,1,5,0,0,0,0]);
+                await player.Send(35,[221,0,1,1,5,0,0]);await player.Send(439,[]);await player.ReadUntil(1,439);
+                Check(player.Seen.Last(p=>p.Class==0 && p.Id==24).Body.AsSpan().StartsWith(new byte[]{2,1}),"PvP area change "+id);
+                var persisted=Reload();
+                Check((persisted.Village,persisted.Area,persisted.X,persisted.Y,persisted.Direction)==
+                    (ordinary.Village,ordinary.Area,ordinary.X,ordinary.Y,ordinary.Direction),"PvP position changed ordinary save "+id);
+            }
+            Console.WriteLine("PASS 52 free and 53-56 graded PvP: directory, login, Hendon gate, movement, ordinary position preserved");
+            var saved=Reload();
+            Check((saved.Village,saved.Area,saved.X,saved.Y,saved.Direction)==
+                (ordinary.Village,ordinary.Area,ordinary.X,ordinary.Y,ordinary.Direction),"zombie town must not move normal character");
             Console.WriteLine("PASS VM Siroco 186: directory and listener 30186, encrypted login/selection, population 0/1/0");
         }
         finally

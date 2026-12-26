@@ -129,5 +129,32 @@ internal static class NativePrivateStoreSelfTest
         await client.Send(571,[]);
         if ((await client.ReadUntil(1,571)).Body[0]!=1) throw new InvalidDataException("强化房未正常关闭。");
         Console.WriteLine("PASS town upgrade room: create at PVF coordinate, join, master message, leave and destroy");
+        var now=DateTimeOffset.UtcNow;
+        var permit=NativeCeraCatalog.For(source).Goods[31100];
+        if(permit.Gold>0) store.PickupMonsterGold(seller.Id,role.Id,template,source,permit.Gold);
+        var purchased=store.BuyCeraItems(seller.Id,role.Id,template,source,
+            new(0,0,[],[new(0,0,permit.GoodsNo,[],[])]),"stall-permit",now);
+        if(purchased.ActivatedContracts.SingleOrDefault()?.Type!=8)
+            throw new InvalidDataException($"stall permit purchase {purchased.Lines.Single().Error}");
+        await client.Send(7,[]);await client.ReadUntil(1,7);await client.Select();
+        await client.Send(36,NativeTownDirectionWireSelfTest.Area(0,5));
+        await client.Send(439,[]);await client.ReadUntil(1,439);
+        await Create(0,x,npc.Y,ushort.MaxValue,0);
+        if((await client.ReadUntil(0,78)).Body[8]!=0) throw new InvalidDataException("contract stall reported a doll");
+        var stock=purchased.Loaded.State.Items.Single(i=>i.ItemId==3055);
+        using var listing=new PacketWriter();
+        listing.Dstr("Permit"u8.ToArray());listing.Byte(1);listing.U16(6);listing.I32(25);listing.Byte(0);
+        listing.U16((ushort)stock.Slot);listing.I32(1);listing.U16(ushort.MaxValue);
+        await client.Send(87,listing.ToArray());
+        if(!(await client.ReadUntil(1,87)).Body.AsSpan().StartsWith(new byte[]{1,0}))
+            throw new InvalidDataException("contract display expected success without doll");
+        await client.Send(86,[]);await client.ReadUntil(1,86);
+        if(store.LoadCharacter(seller.Id,role.Id,template,source).State.Items.Single(i=>i.ItemId==3055).Count!=stock.Count-1)
+            throw new InvalidDataException("contract stall item debit");
+        query.CommandText="UPDATE native_account_contracts SET start_utc=0,end_utc=1 WHERE account_id=$seller AND type=8";
+        query.Parameters.AddWithValue("$seller",seller.Id);
+        if(query.ExecuteNonQuery()!=1) throw new InvalidDataException("missing active permit");
+        await Create(0,x,npc.Y,ushort.MaxValue,63);
+        Console.WriteLine("PASS premium 8: purchase, reselection, personal stall, display, close, expiration");
     }
 }

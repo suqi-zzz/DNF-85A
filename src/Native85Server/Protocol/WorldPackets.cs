@@ -120,7 +120,7 @@ internal static class WorldPackets
         InventoryPackets.CompactEquipment(w, s.Items.Where(item => item.Location == "equipment" && !item.Stackable)
             .Select(item => new EquipmentAppearance(item.Slot, item.ItemId, item.Attributes, item.AmplifyType != 0,
                 item.Avatar?.Expansion ?? 0, item.Avatar?.FullOverlay == true, item.Forging, item.Avatar?.ClearAvatar ?? 0)), true, display.SuppressUpgrades);
-        w.Byte(0);w.I32(s.GuildId);w.Byte(0); // account flag, guild, private-store permission
+        w.Byte(0);w.I32(s.GuildId);w.Byte(c.PrivateStorePermit ? (byte)1 : (byte)0);
         var pet = s.EquippedCreature;
         w.I32(pet?.ItemId ?? 0); w.Dstr(pet?.Creature?.NameBytes ?? []); w.Byte((byte)(pet?.Creature?.Stomach > 0 ? 1 : 0));
         w.Byte(display.PcRoom?(byte)1:(byte)0);w.I32(display.PcRoom?1:0);w.I32(c.BlacklistPoints);
@@ -196,7 +196,7 @@ internal static class WorldPackets
         var first = s.GetSkillTree(0); var second = s.GetSkillTree(1);
         w.U16(unchecked((ushort)first.Sp)); w.U16(unchecked((ushort)second.Sp));
         w.U16(unchecked((ushort)first.Sfp)); w.U16(unchecked((ushort)second.Sfp));
-        w.I32(0); w.I32(hunting.AccelerationBonus); w.I32(0); // PvP, fatigue acceleration, Seria
+        w.I32(s.WinPoints); w.I32(hunting.AccelerationBonus); w.I32(0); // Win point balance, fatigue acceleration, Seria
         w.I32(hunting.WeekendBonus); w.I32(hunting.PremiumBonus); w.I32(0); w.I32(0);
         return w.ToArray();
     }
@@ -352,11 +352,11 @@ internal static class WorldPackets
             w.Byte(checked((byte)scene.MazeIndex));
             w.Byte(checked((byte)scene.BossX)); w.Byte(checked((byte)scene.BossY));
             w.Byte(unchecked((byte)(scene.SealCell?.X??-1))); w.Byte(unchecked((byte)(scene.SealCell?.Y??-1)));
-            w.Byte(0); // normal dungeon mode
+            w.Byte(scene.Practice ? (byte)1 : (byte)0);
             w.Byte((byte)scene.Ridables.Length);
             foreach(var obj in scene.Ridables) {w.Byte(obj.MapX);w.Byte(obj.MapY);}
             w.U16(checked((ushort)scene.TowerFloor)); w.Byte(11);
-            w.Byte(0); // champion-break disabled by this PVF entry
+            w.Byte(scene.ChampionBreak==null ? (byte)0 : (byte)1);
             if (mission == null) { w.I32(-1); w.Zeros(3); }
             else mission.Describe(w);
             Noti(NotificationType.ENUM_NOTIPACKET_DUNGEON_INFO, w.ToArray());
@@ -392,7 +392,7 @@ internal static class WorldPackets
     private static void WriteMapHeader(PacketWriter w, TutorialScene scene, TutorialRoom room, DungeonMission? mission)
     {
         w.Byte(checked((byte)room.X)); w.Byte(checked((byte)room.Y));
-        w.Byte(0); // completed_ selects the layered grid, independently of combat or a return visit.
+        w.Byte(room.Layer>0 ? (byte)1 : (byte)0); // completed_ selects the layered grid.
         w.I32(room.Seed);
         w.Byte(scene.HellDifficulty); w.Byte(scene.HellEvent); w.I32(mission?.Resource(room) ?? -1);
     }
@@ -532,7 +532,7 @@ internal static class WorldPackets
 
     internal static byte[] Fatigue(WorldState state)
     {
-        using var w = new PacketWriter(); w.U16(state.Fatigue); w.U16(state.MaximumFatigue); w.U16(state.UsedFatigue); w.U16(0);
+        using var w = new PacketWriter(); w.U16(state.Fatigue); w.U16(state.MaximumFatigue); w.U16(state.UsedFatigue); w.U16(state.GrowthBuff);
         return w.ToArray();
     }
 

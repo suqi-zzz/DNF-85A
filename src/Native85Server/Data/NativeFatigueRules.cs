@@ -1,5 +1,52 @@
 namespace Native85Server.Data;
 
+internal sealed class NativeFatigueBattery
+{
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NativePvfArchive,NativeFatigueBattery> Cache=new();
+    internal static NativeFatigueBattery For(NativePvfArchive archive)=>Cache.GetValue(archive,a=>new(a));
+    private readonly int _cap,_divisor,_minimum,_moneyLevel,_threshold,_cost,_gain;
+    private readonly float _weight;
+    private readonly ushort[] _limits;
+
+    private NativeFatigueBattery(NativePvfArchive archive)
+    {
+        const string file="etc/serverparameter.etc";
+        var tokens=archive.Tokens(file);
+        int At(string tag)=>NativePvfSections.FindUnique(tokens,file,tag)+1;
+        int Number(string tag)=>tokens[At(tag)].ScanInt(file);
+        _cap=Number("[limit fatigue battery charging amount]");
+        _divisor=Number("[character level fatigue battery constance]");
+        _minimum=Number("[limit fatigue battery level]");
+        _moneyLevel=Number("[fatigue battery level for money active]");
+        _threshold=Number("[min fatigue battery per buff active]");
+        _cost=Number("[fatigue battery per grownup buff active]");
+        _gain=Number("[grownup buff per fatigue battery active]");
+        _weight=tokens[At("[end level fatigue battery weight]")].ScanFloat(file);
+        _limits=tokens.Skip(At("[limit grownup buff cnt fatigue battery]")).TakeWhile(t=>t.Type!=5)
+            .Select(t=>checked((ushort)t.ScanInt(file))).ToArray();
+        if(_cap is <1 or >short.MaxValue || _divisor<=0 || _minimum<1 || _moneyLevel<=_minimum ||
+            _threshold<=0 || _cost<=0 || _gain<=0 || !float.IsFinite(_weight) || _weight<0 || _limits.Length<_moneyLevel-1)
+            throw new InvalidDataException($"{file} 蓄电池参数无效，等级 {_minimum}–{_moneyLevel}，上限表 {_limits.Length} 项");
+    }
+
+    internal WorldState Charge(Microsoft.Data.Sqlite.SqliteConnection db,Microsoft.Data.Sqlite.SqliteTransaction tx,
+        LocalCharacter role,WorldState state,long offlineDays)
+    {
+        if(role.Level<_minimum || role.Level==_moneyLevel) return state;
+        using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        // 0x865ADA0 counts exactly level 70 characters independently of the configured cash activation level.
+        cmd.CommandText="SELECT count(*) FROM characters WHERE account_id=$account AND slot>=0 AND level=70";
+        cmd.Parameters.AddWithValue("$account",role.AccountId);
+        int special=Convert.ToInt32(cmd.ExecuteScalar());
+        long unused=Math.Max(0,WorldState.DefaultMaximumFatigue-state.UsedFatigue)+offlineDays*WorldState.DefaultMaximumFatigue;
+        long scaled=unused*role.Level/_divisor;
+        int charge=(int)Math.Min(_cap,state.BatteryCharge+Math.Truncate(scaled*(1.0+special*(double)_weight)));
+        if(role.Level>_moneyLevel || charge<_threshold) return state with {BatteryCharge=(ushort)charge};
+        int buff=Math.Min(_limits[role.Level-1],checked(state.GrowthBuff+charge*_gain/_cost));
+        return state with {BatteryCharge=0,GrowthBuff=(ushort)buff};
+    }
+}
+
 internal sealed class NativeFatigueRules
 {
     private readonly List<(ushort Threshold, uint BonusPercent, ushort Refill)> _burning = [];

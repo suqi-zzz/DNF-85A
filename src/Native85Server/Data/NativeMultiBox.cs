@@ -83,7 +83,9 @@ internal sealed partial class LocalStore
                 .Count(slot=>!state.Items.Any(i=>i.Location=="main" && i.Slot==slot))<2) return new(19);
         if (state.Items.Count(i=>i.Location=="creature" && i.Slot<140)>138) return new(19);
         var rows=new List<WorldItem>();
-        bool mailed=false;
+        var contracts=new List<NativePremiumTime>();
+        long purchasedAt=_clock.GetUtcNow().ToUnixTimeSeconds();
+        var mailResults=new List<byte[]>();
         bool Grant(NativeCeraOutput prize)
         {
             if (prize.ItemId==1)
@@ -93,6 +95,11 @@ internal sealed partial class LocalStore
                 return true;
             }
             var item=catalog.Get(prize.ItemId);
+            if(item.Stackable && ActivateContractReward(db,tx,role,resources.Archive,item,prize.Count,purchasedAt,contracts))
+            {
+                rows.Add(new("contract",-1,item.Id,prize.Count,0,true,item.StackLimit));
+                return true;
+            }
             if (item.EquipmentSlot==23 && item.CreatureSubtype!=0)
             {
                 var (next,destination)=InsertRewardCreature(db,tx,state,item,role.Id,resources);
@@ -108,10 +115,9 @@ internal sealed partial class LocalStore
             {
                 if(!reward.OverflowsStack(state,catalog)) return false;
                 var now=_clock.GetUtcNow();
-                var title=NativeScriptStrings.For(resources.Archive).Lookup(4,"game_server_msg_250"u8,true);
-                InsertMail(db,tx,role.Id,0,NativeScriptStrings.ClientText(title.Span,20),CashShopMailText(resources.Archive),
+                InsertMail(db,tx,role.Id,0,"游戏管理员"u8.ToArray(),CashShopMailText(resources.Archive),
                     0,reward with {Location="mail",Slot=0},now.ToUnixTimeSeconds(),MailExpiration(now));
-                mailed=true;
+                mailResults.Add(MailedPrizeResult(resources.Archive,item,reward.Count));
                 return true;
             }
             state=result.State;
@@ -132,6 +138,11 @@ internal sealed partial class LocalStore
         }
         Consume(boxSlot,1); Consume(keySlot,table.Cost);
         state=state with {Items=items.ToArray()};
+        if(contracts.Count>0)
+        {
+            owner=ReconcileContractSkills(db,tx,owner with {State=state},resources.Archive);
+            state=owner.State;
+        }
         using var w=new PacketWriter();
         w.Byte(1); w.U16(boxSlot); w.U16(keySlot); w.U16(checked((ushort)rows.Count));
         foreach (var row in rows)
@@ -143,9 +154,9 @@ internal sealed partial class LocalStore
         ValidateWorldState(role,state);
         SaveWorldAndItems(db,tx,role.Id,state);
         tx.Commit();
-        if(mailed) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
-        var changed=rows.Select(row=>(row.Location,row.Slot))
+        if(mailResults.Count!=0) QuestMailDelivered?.Invoke(role.AccountId,role.Id);
+        var changed=rows.Where(row=>row.Location!="contract").Select(row=>(row.Location,row.Slot))
             .Append(("main",(int)boxSlot)).Append(("main",(int)keySlot)).Distinct().ToArray();
-        return new(0,owner with {State=state},w.ToArray()) { BoxChanges=changed };
+        return new(0,owner with {State=state},w.ToArray()) { BoxChanges=changed,ActivatedContracts=contracts,MailResults=mailResults };
     }
 }

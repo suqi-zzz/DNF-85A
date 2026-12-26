@@ -45,7 +45,7 @@ internal sealed partial class LocalStore
     internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
         NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false,
-        List<NativePacket>? letheNotices = null,bool realmPcRoom=false)
+        List<NativePacket>? letheNotices = null, bool preservePosition=false)
     {
         lock (_gate)
         {
@@ -60,9 +60,9 @@ internal sealed partial class LocalStore
                 SaveWorldDocument(db,transaction,characterId,letheState);
                 loaded=loaded with {State=letheState};
             }
-            var state = ApplyDailyItems(db,transaction,loaded.Character,loaded.State.LeaveDeathTower(),archive,fatigueDayStartUtc,now,out _,out _)
+            var state = ApplyDailyItems(db,transaction,loaded.Character,loaded.State.LeaveDeathTower(),archive,fatigueDayStartUtc,now,out _,out _,offline:true)
                 .AtFatigueDay(fatigueDayStartUtc, loaded.Character.TotalFatigueLimit(maximumFatigue), NativeQuestCatalog.Load(archive));
-            state=ReturnExpiredPcGear(loaded.Character,state,realmPcRoom);
+            state=ReturnPcGear(state);
             state=state with {PvpMissions=NativePvpMissionBook.For(archive).OnSelection(loaded,fatigueDayStartUtc)};
             if (state.EffectItems.Any(item => item.ExpireUtcSecond <= now))
                 state = state with { EffectItems = state.EffectItems.Where(item => item.ExpireUtcSecond > now).ToArray() };
@@ -70,7 +70,7 @@ internal sealed partial class LocalStore
             state = pvpSkillTree ? grants.ReconcileAwakening(loaded.Character, state) : grants.ReconcileOwnedSkills(loaded.Character, state, refunds);
             if (!towns.Towns.TryGetValue(state.Village, out var town))
                 throw new InvalidDataException($"角色所在城镇 {state.Village} 不在当前 PVF 中。");
-            if (town.Areas.TryGetValue(town.GateArea, out var gate))
+            if (!preservePosition && town.Areas.TryGetValue(town.GateArea, out var gate))
             {
                 state = state with { Area = gate.Id };
                 if (gate.Type == "[gate]")
