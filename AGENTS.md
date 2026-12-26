@@ -10,6 +10,7 @@
 
 ## 所有权与目标
 
+- Codex 与 ZCode 共同推进时，先读 [协作续接文档](docs/handoff/ZCode与Codex协作续接.md) 和 [协作看板](docs/handoff/协作看板.md)。ZCode 每项改动都要先登记基线，在独立副本内操作，保留逐次记录、差异和可验证的回退方法。Codex 负责主线审核、合入及授权后的部署发布。
 - 主工作区为 `D:\Users\苏柒\Documents\Codex\DNF 85A`，Codex 负责主线实现、代码审核、合入和客户端验收。
 - 目标是纯 Windows 本地运行，完成 85A 台服正常选择频道、创建和选择角色、进入游戏；Linux 源码只作协议和业务参考。
 - 最终本地运行目录仿 A13 standalone-server，结构简洁，开发源码与运行数据分开。
