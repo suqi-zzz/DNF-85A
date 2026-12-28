@@ -26,7 +26,7 @@ if (Test-Path -LiteralPath '_tmp/.running') { Get-Content -LiteralPath '_tmp/.ru
 | 项目 | 接手依据 |
 |---|---|
 | 主工作区 | `D:\Users\苏柒\Documents\Codex\DNF 85A`，主工程 `src/Native85Server/Native85Server.csproj`，.NET 10，Windows x64 |
-| 发布与部署 | [v1.0.11](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.11)，服务端提交 `390af11c402e6c6c3ab61fdd5a59a371e8dce8c3`。ZIP SHA-256 为 `6FB51982598FE27E485C5CB9826D944EDEE6D19D94E88F9012896DDA2C34C79C`。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
+| 发布与部署 | [v1.0.11](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.11)，服务端提交 `390af11c402e6c6c3ab61fdd5a59a371e8dce8c3`。ZIP SHA-256 为 `C805C5320CC3FB6433CEAC4B373A81A0935BBFF07B57BD139B1DCDD55F9EC617`。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
 | 正式目录 | `D:\网单\DNF\85A\DNF\Server` 与同级 `Run`。正式存档 `Server/Data/native85.db`，日志 `Server/logs/server.log`。这些路径仅供本机定位，禁止写入业务代码 |
 | 当前资源 | 只用日常 `Run/Script.pvf`，本次发布验证 SHA-256 为 `866CC9D922740D0582D0D1CE950EEBD80240EB14CD23CA43F50F6329EA6B95B7`。每次重算，旧测试副本可能不同 |
 | 当前配套参考 | `D:\网单\DNF\85A\85A虚拟机版本\85A汉化客户端(再次伟大)\df_game_r`，本次核对 SHA-256 为 `C9AAF13C8BA3C2A3896347402DFE7D3FDB62D451AE21ACA97014610FAF232F68`。同目录 PVF 与日常 Run 一致。参考时用独立副本，保留原件 |
