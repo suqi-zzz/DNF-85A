@@ -27,6 +27,7 @@ internal sealed class NativeAvatarDefinition
     internal int? PartyTeleportSeconds { get; private set; }
     internal int FunctionMask { get; private set; } = -1;
     internal SortedSet<byte> AbilityKeys { get; } = [];
+    internal Dictionary<byte,string> SkillJobs { get; } = [];
     internal bool FullOverlay { get; }
     internal bool Clone { get; }
     internal bool SkinSockets { get; }
@@ -46,12 +47,17 @@ internal sealed class NativeAvatarDefinition
                 case "[avatar func filter]": FunctionMask = Number(); break;
                 case "[avatar select ability]":
                     AbilityKeys.Clear();
+                    SkillJobs.Clear();
                     while (at < tokens.Count && tokens[at].Type is 2 or 3 or 4)
                     {
                         byte key = checked((byte)Number());
                         if (at >= tokens.Count || tokens[at++].Text is not { } ability ||
                             at >= tokens.Count || tokens[at++].Type != 7) throw new InvalidDataException(path);
-                        if (ability == "[SKILL_LEVEL]") _ = Number();
+                        if (ability == "[SKILL_LEVEL]")
+                        {
+                            SkillJobs[key]=tokens[at-1].Text!;
+                            _ = Number();
+                        }
                         if (at >= tokens.Count || tokens[at++].Type is not (2 or 3 or 4)) throw new InvalidDataException(path);
                         if (AbilityKeys.Count < 100) AbilityKeys.Add(key);
                     }

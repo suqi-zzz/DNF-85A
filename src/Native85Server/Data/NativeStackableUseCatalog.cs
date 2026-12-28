@@ -20,6 +20,8 @@ internal sealed record NativeStackableRecovery(
     int Duration,
     NativeStackableRecoveryTarget Target);
 
+internal sealed record NativeLevelTicket(int Maximum,int Range,int Mode,int ServerType,bool Action);
+
 internal sealed record NativeStackableUseDefinition(
     int ItemId,
     string Resource,
@@ -38,6 +40,9 @@ internal sealed record NativeStackableUseDefinition(
     internal bool HasStatChange { get; init; }
     internal bool IsApcPotion { get; init; }
     internal int DPoints { get; init; }
+    internal int FatigueRecovery {get;init;}
+    internal NativeLevelTicket? LevelTicket {get;init;}
+    internal bool UsesActionPacket {get;init;}
 }
 
 /// <summary>Reads ordinary stackable recovery effects from the current native PVF generation.</summary>
@@ -116,6 +121,11 @@ internal sealed class NativeStackableUseCatalog
         bool hasStatChange = false;
         bool apcPotion = false;
         bool allowsGeneralServer = true;
+        int fatigue=0;
+        bool actionPacket=false;
+        bool ticketAction=false;
+        int? maximum=null,range=null,serverType=null;
+        int mode=-1; // Omitted [levelup mode] adds levels. Mode 1 sets the destination.
         var places = new List<int>();
         int[] villages = [];
         for (int at = 0; at < tokens.Count;)
@@ -133,6 +143,23 @@ internal sealed class NativeStackableUseCatalog
             int Number(int index) => tokens[index].ScanInt(resource);
             switch (header.Text)
             {
+                case "[maximum level]":
+                    Expect(1);maximum=Number(first);break;
+                case "[levelup range]":
+                    Expect(1);range=Number(first);break;
+                case "[levelup mode]":
+                    Expect(1);mode=Number(first);break;
+                case "[usable game server type]":
+                    Expect(1);serverType=Number(first);break;
+                case "[action type]" when first<at && tokens[first].Text=="[level up ticket]":
+                    Expect(1);ticketAction=true;break;
+                case "[use action packet]":
+                    Expect(1);actionPacket=Number(first)!=0;
+                    break;
+                case "[action type]" when first<at && tokens[first].Text=="[add fatigue]":
+                    Expect(2);fatigue=Number(first+1);
+                    if(fatigue is <=0 or >ushort.MaxValue) throw new InvalidDataException($"{resource} 无效疲劳恢复量 {fatigue}");
+                    break;
                 case "[cool time]":
                     Expect(1);
                     cooldown = Number(first);
@@ -194,8 +221,19 @@ internal sealed class NativeStackableUseCatalog
                     break;
             }
         }
+        NativeLevelTicket? ticket=null;
+        // 0x91B6A0 routes legacy one-level vouchers through status items. They have no action tag.
+        if(ticketAction || itemId is 8049 or 8267 or 8268 or 8270 or 8271 or 2675388 or 10000915 or
+            690000097 or 690000432 or 690001053 or 690001071 or 690001540)
+        {
+            if(maximum is null or <=0 || ticketAction && (range is null or <=0 || serverType==null || mode is not (-1 or 1)))
+                throw new InvalidDataException($"{resource} 升级券设置无效 max={maximum} range={range} server={serverType} mode={mode}");
+            ticket=ticketAction ? new(maximum.Value,range!.Value,mode,serverType!.Value,true) : new(maximum.Value,1,-1,-1,false);
+        }
         return new(itemId, resource, hp, mp, cooldown, maintainCooldown, maintainEffect, places.ToArray(), villages)
             { AllowsGeneralServer = allowsGeneralServer, EffectDurationMilliseconds = duration,
+                FatigueRecovery=fatigue,UsesActionPacket=actionPacket,
+                LevelTicket=ticket,
                 ExperienceBonusRate = experienceRate, EffectTimerEnabled = effectTimer, HasStatChange = hasStatChange, IsApcPotion=apcPotion };
     }
 }

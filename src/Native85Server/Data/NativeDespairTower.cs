@@ -64,26 +64,34 @@ internal sealed class NativeDespairTower
     }
 
     internal byte Admission(LoadedCharacter owner, NativePvfResources resources, int floor, long day, bool gm,
-        TowerApcProfile? profile)
+        TowerApcProfile? profile) => Admission(owner,resources,floor,day,gm,profile,out _);
+
+    internal byte Admission(LoadedCharacter owner, NativePvfResources resources, int floor, long day, bool gm,
+        TowerApcProfile? profile,out (int Id,int Count,int Have)? missing)
     {
+        missing=null;
         if (owner.Character.Level < MinimumLevel) return 14;
         if (!LocalStore.HasLeftIntroduction(owner.State) || resources.WorldMaps.AtArea(resources.Towns,owner.State.Village,
             owner.State.Area)?.HasDungeon(BaseDungeon) != true) return 8;
         var state = Progress(owner.State);
         if (!_sao && floor != Next(state) || _dynamic.Contains(floor) && (profile == null || profile.Floor != floor)) return 19;
+        var dungeon=resources.Dungeons.Get(Dungeon(floor));
         if (_sao)
         {
-            var dungeon=resources.Dungeons.Get(Dungeon(floor));
             if(owner.Character.Level<dungeon.MinimumRequiredLevel) return 14;
             if(state.Day==day && state.Entries>=_entryLimit) return 245;
-            if(dungeon.RequiredItem is not { } pass) throw new InvalidDataException($"艾恩葛朗特 {floor} 层缺少门票配置");
-            return NativeSoloDungeon.FindTicket(owner.State,resources.Archive,pass.Id,pass.Count)==null ? (byte)17 : (byte)0;
+            if(dungeon.RequiredItem==null) throw new InvalidDataException($"艾恩葛朗特 {floor} 层缺少门票配置");
         }
         bool repeated=state.Day==day && state.Entries>0;
-        if(repeated && !gm && state.LastClear>=day) return 245;
-        var ticket=resources.Dungeons.Get(Dungeon(floor)).RequiredItem;
-        if(ticket==null) return repeated ? (byte)245 : (byte)0;
-        if(NativeSoloDungeon.FindTicket(owner.State,resources.Archive,ticket.Value.Id,ticket.Value.Count)==null) return 19;
+        if(dungeon.RequiredItem is not {} pass) return repeated ? (byte)245 : (byte)0;
+        // VM 0x84A0240 checks the usable stack before the ordinary tower's same-day restriction.
+        int have=NativeSoloDungeon.FindTicket(owner.State,resources.Archive,pass.Id,1)?.Count ?? 0;
+        if(have<pass.Count)
+        {
+            missing=(pass.Id,pass.Count,have);
+            return _sao ? (byte)17 : (byte)19;
+        }
+        if(!_sao && repeated && !gm && state.LastClear>=day) return 245;
         return 0;
     }
 

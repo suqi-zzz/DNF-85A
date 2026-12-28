@@ -34,7 +34,69 @@ internal static class NativeRentalSelfTest
         sql.Parameters.AddWithValue("$id",role.Id); sql.ExecuteNonQuery();
         using var limit=new CancellationTokenSource(TimeSpan.FromSeconds(50));
         using var log=File.CreateText(Path.Combine(directory,"rental-session.log"));log.AutoFlush=true;
-        await using var host=new ServerHost(resources.Archive,directory,log,clock);
+        string live=Path.Combine(directory,"shop.pvf");
+        File.Copy(path,live);
+        using var startup=new NativePvfArchive(live);
+        await using var host=new ServerHost(startup,directory,log,clock);
+        startup.Dispose();
+        var pcAccount=store.Login("pc-spaced",20,1);
+        if(store.Create(pcAccount,"PcSpaced"u8.ToArray(),template)!=0) throw new InvalidDataException("网吧指令建角失败");
+        var pcRole=store.Characters(pcAccount.Id).Single();
+        LoadedCharacter ReadPc()=>store.LoadCharacter(pcAccount.Id,pcRole.Id,template,resources.Archive);
+        using(var setup=db.CreateCommand())
+        {
+            setup.CommandText="UPDATE characters SET level=20 WHERE id=$role; INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            setup.Parameters.AddWithValue("$role",pcRole.Id);setup.Parameters.AddWithValue("$account",pcAccount.Id);
+            setup.ExecuteNonQuery();
+        }
+        var pcChannel=resources.Channels.First(c=>c.ChannelId==11);
+        await using(var gmClient=await NativeNetworkRecoverySelfTest.Client.Connect(host,pcChannel,limit.Token))
+        {
+            await gmClient.Login(pcAccount.Login);await gmClient.Select();
+            async Task Command(string command)
+            {
+                using var text=new PacketWriter();text.Ascii("//"+command);
+                await gmClient.Send(176,text.ToArray());await gmClient.Send(439,[]);await gmClient.ReadUntil(1,439);
+            }
+            await Command("add item - 1");
+            if(ReadPc().Character.PcRoomUntil!=0) throw new InvalidDataException("未进入 GM 模式时授予了网吧权益");
+            await Command(resources.GameMasterCommands.StartMode!);
+            async Task Mileage(string command,string expected)
+            {
+                int mark=gmClient.Seen.Count;
+                await Command(command);
+                var notice=gmClient.Seen.Skip(mark).Single(p=>p.Class==0 && p.Id==12);
+                var reader=new PacketReader(notice.Body);_=reader.U32();
+                string actual=reader.Ascii(200);
+                if(!actual.Contains(expected,StringComparison.Ordinal))
+                    throw new InvalidDataException($"里程命令 {command} 预期 {expected}，实际 {actual}");
+            }
+            await Mileage("showmgs","[mileage item]");
+            const string shop="etc/newcashshop.etc";
+            var withMileage=NativePvfFixture.AppendCopiedSection(source,shop,"[mileage item]",
+                [new(2,4900001,null),new(2,2,null),new(2,8474,null),new(2,1,null),new(2,1,null),
+                 new(7,NativePvfFixture.StringIndex(source,"[etc]"),null),new(2,0,null),
+                 new(5,NativePvfFixture.StringIndex(source,"[/mileage item]"),null)],source.Read(shop));
+            string replacement=Path.Combine(directory,"mileage.pvf");
+            NativePvfFixture.Write(source,replacement,new Dictionary<string,byte[]>{[file]=raw,[shop]=withMileage});
+            File.Move(replacement,live,true);
+            await Mileage("showmileageshop","disabled for 1");
+            await Mileage("showmgs","enabled for 1");
+            Console.WriteLine("PASS empty mileage section preserves checkout, both aliases use hot product count");
+            await Command("add item - 2");
+            if(ReadPc().Character.PcRoomUntil!=0) throw new InvalidDataException("无效编号授予了网吧权益");
+            await Command("add item - 1");
+            if(ReadPc().Character.PcRoomUntil!=clock.GetUtcNow().ToUnixTimeSeconds()+86400 ||
+                gmClient.Seen.Last(p=>p.Class==0 && p.Id==654).Body[0]!=4)
+                throw new InvalidDataException("反馈表写法 //add item - 1 未激活网吧权益");
+        }
+        await using(var relog=await NativeNetworkRecoverySelfTest.Client.Connect(host,pcChannel,limit.Token))
+        {
+            await relog.Login(pcAccount.Login);await relog.Select();await relog.Send(491,[1,1,0,0]);
+            if((await relog.ReadUntil(1,491)).Body[0]!=1 || ReadPc().State.Items.Single(i=>i.RentalType==1).ItemId!=27164)
+                throw new InvalidDataException("网吧权益重登后 20 级租赁失败");
+        }
+        Console.WriteLine("PASS spaced PC entitlement: GM mode, exact argument, relog and level 20 weapon");
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token);
         async Task CheckRoster(NativeNetworkRecoverySelfTest.Client connection,byte expected)
         {

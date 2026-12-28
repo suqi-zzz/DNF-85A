@@ -108,10 +108,16 @@ internal static class NativeDespairTowerSelfTest
             }
             await using(var noTicket=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
             {
-                await ToGate(noTicket); await noTicket.Send(16,selectSao);
+                await ToGate(noTicket); int start=noTicket.Seen.Count;
+                await noTicket.Send(16,selectSao);
                 var denied=await noTicket.ReadUntil(1,16);
                 if(denied.Body[0]!=0 || denied.Body[1]!=17)
                     throw new InvalidDataException($"SAO missing ticket expected 17 got {Convert.ToHexString(denied.Body)}");
+                await noTicket.Send(439,[]);await noTicket.ReadUntil(1,439);
+                var notices=noTicket.Seen.Skip(start).Where(p=>p.Class==0 && p.Id==12).ToArray();
+                if(denied.Body[2]!=0 || notices.Length!=1 || notices[0].Body.AsSpan().IndexOf("妮亞的庇護"u8)<0 ||
+                    noTicket.Seen.Skip(start).Any(p=>p.Class==0 && p.Id is 28 or 29) || Reload().Aincrad.Entries!=0)
+                    throw new InvalidDataException("SAO missing ticket notice, seat 0 or rejected admission state");
             }
             var pass=NativeItemCatalog.For(resources.Archive).Get(10086504);
             var seeded=store.PickupMonsterStackable(account.Id,role.Id,template,resources.Archive,
@@ -265,11 +271,25 @@ internal static class NativeDespairTowerSelfTest
         if(!namedFloor)
         {
             await using var denied=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
-            await ToGate(denied);await denied.Send(16,selectFloor);
+            await ToGate(denied);
+            int mark=denied.Seen.Count;
+            await denied.Send(16,selectFloor);
             await denied.Send(439,[]);await denied.ReadUntil(1,439);
             if(!denied.Seen.Any(p=>p.Class==1 && p.Id==16 && p.Body.AsSpan().StartsWith(new byte[]{0,19})) ||
                 denied.Seen.Any(p=>p.Class==0 && p.Id==29) || Reload().Despair.Entries!=0)
                 throw new InvalidDataException("TOD first entry without 4473 must be refused");
+            var refusal=denied.Seen.Skip(mark).Where(p=>p.Class==0 && p.Id==12 || p.Class==1 && p.Id==16).ToArray();
+            if(refusal.Length!=2 || refusal[0].Id!=12 || refusal[1].Id!=16 ||
+                !refusal[0].Body.AsSpan().StartsWith(new byte[4]) ||
+                refusal[0].Body.AsSpan().IndexOf("絕望之邀請函"u8)<0 || refusal[0].Body.AsSpan().IndexOf("现有 0"u8)<0)
+                throw new InvalidDataException("TOD 缺票时应先告知 4473 名称和持有量，再回错误 19");
+            var empty=store.LoadCharacter(account.Id,role.Id,template,resources.Archive);
+            long day=empty.State.FatigueDayStartUtc!.Value;
+            var repeated=empty with {State=empty.State with {Despair=empty.State.Despair with {Day=day,Entries=1,LastClear=day}}};
+            if(resources.Tower.Admission(repeated,resources,1,day,false,null,out var missing)!=19 ||
+                missing is not {Id:4473,Count:1,Have:0} || resources.Tower.Admission(repeated,resources,1,day,true,null)!=19)
+                throw new InvalidDataException("TOD 当日已通关或 GM 也应先提示缺票");
+            Console.WriteLine("PASS TOD first refusal: personal ticket count before CMD16 error, no entry or charge");
         }
         var ticket=NativeItemCatalog.For(resources.Archive).Get(4473);
         if(store.PickupMonsterStackable(account.Id,role.Id,template,resources.Archive,

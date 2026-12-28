@@ -3,10 +3,20 @@ using Native85Server.Data;
 namespace Native85Server.Protocol;
 
 internal readonly record struct NativeStackableUseRequest(ushort Slot, byte ItemSpace,
-    int Argument1, int Argument2, int InventoryChecksum);
+    int Argument1, int Argument2, int InventoryChecksum)
+{
+    internal byte? Action {get;init;}
+}
 
 internal static class StackableUsePackets
 {
+    internal static NativeStackableUseRequest ReadAction(byte[] body)
+    {
+        var r=new PacketReader(body);
+        ushort slot=r.U16();byte space=r.Byte();int sum=r.I32();byte action=r.Byte();
+        var request=new NativeStackableUseRequest(slot,space,r.I32(),r.I32(),sum){Action=action};
+        r.EndWithCipherTail();return request;
+    }
     internal static NativeStackableUseRequest Read(byte[] body)
     {
         var reader = new PacketReader(body);
@@ -18,6 +28,10 @@ internal static class StackableUsePackets
 
     internal static byte[] Result(NativeStackableUseRequest request, byte error, ushort? consumedSlot = null)
     {
+        // 0x920460 reads the slot before branching on success, then reads the inventory space on both paths.
+        if(request.Action.HasValue)
+            return error==0 ? [1,(byte)request.Slot,(byte)(request.Slot>>8),request.ItemSpace] :
+                [0,error,(byte)request.Slot,(byte)(request.Slot>>8),request.ItemSpace];
         using var writer = new PacketWriter();
         if (error != 0)
         {

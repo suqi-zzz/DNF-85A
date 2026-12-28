@@ -33,7 +33,7 @@ internal static class NativeSoloDungeon
     };
     private static readonly HashSet<string> AncientSections = new(OrdinarySections,StringComparer.Ordinal)
     {
-        "[ancient dungeon]", "[monsterapc diff table]", "[risk dungeon]", "[layered map specification]"
+        "[ancient dungeon]", "[monsterapc diff table]", "[risk dungeon]", "[layered map specification]", "[schedule]"
     };
     private static readonly HashSet<string> TreeSections = new(OrdinarySections,StringComparer.Ordinal)
     {
@@ -45,7 +45,7 @@ internal static class NativeSoloDungeon
     };
 
     internal static byte CheckEntry(NativePvfArchive archive, LoadedCharacter owner, NativeDungeonDefinition dungeon,
-        byte difficulty, int members=1,bool practice=false)
+        byte difficulty, int members=1,bool practice=false,bool checkHistory=true)
     {
         var map = NativeWorldMapCatalog.For(archive).AtArea(NativeTownCatalog.For(archive), owner.State.Village, owner.State.Area);
         if (map == null || !map.HasDungeon(dungeon.Id)) return 8;
@@ -57,7 +57,7 @@ internal static class NativeSoloDungeon
         if (owner.Character.Level < dungeon.MinimumRequiredLevel) return dimension ? (byte)172 : (byte)14;
         if (dimension && NativeDungeonEntryCounts.For(archive).Remaining(owner.State,dungeon.Id)==0) return 173;
         if (difficulty > 3 || (dungeon.FixedDifficulty is int fixedDifficulty
-            ? difficulty != fixedDifficulty : difficulty > (owner.State.DungeonPermissions?.GetValueOrDefault(dungeon.Id) ?? 0))) return 19;
+            ? difficulty != fixedDifficulty : checkHistory && difficulty > (owner.State.DungeonPermissions?.GetValueOrDefault(dungeon.Id) ?? 0))) return 19;
         if (dungeon.GoldenCommerce)
         {
             if (!NativeGoldenCommerce.For(archive).Routes.TryGetValue(dungeon.Id,out var route) || dungeon.EscortCart == null)

@@ -167,6 +167,8 @@ internal static class Program
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
                 var templates = CharacterTemplates.Load(archive);
+                await Verification.NativeLevelTicketSelfTest.Run(archive,Path.Combine(workspace.Root,"level-tickets"));
+                await Verification.NativeInventorySelfTest.Mileage(archive,Path.Combine(workspace.Root,"mileage"));
                 Verification.NativeInventorySelfTest.Run(archive, Path.Combine(workspace.Root, "inventory"), templates[11]);
                 Verification.NativeDungeonSelfTest.VerifyClearStore(archive,Path.Combine(workspace.Root,"clear-store"),templates[0]);
                 await Verification.NativePeriodExperienceSelfTest.Run(archive, Path.Combine(workspace.Root, "period-item"));
@@ -461,6 +463,7 @@ internal static class Program
             {
                 using var workspace = new Verification.NativeSelfTestWorkspace();
                 Verification.NativeTournamentSelfTest.EscortRooms(archive,workspace.Root);
+                await Verification.NativeTournamentSelfTest.EscortEntry(archive,workspace.Root);
                 workspace.Complete();
             }
             if (args[0] == "--selftest-entry-counts")
@@ -1006,7 +1009,8 @@ internal static class Program
             "三个服务器组全部 98 频道及 PvP 端口无冲突");
         var enabledChannels = LocalChannelTable.Channels;
         string enabledScript = Encoding.ASCII.GetString(LocalChannelTable.Script);
-        Require(enabledChannels.Count == 22 && enabledChannels.Any(c=>c.ChannelId==186 && c.Environment==19)
+        Require(enabledChannels.Count == 23 && enabledChannels.Any(c=>c.ChannelId==186 && c.Environment==19)
+            && enabledChannels.Any(c=>c.ChannelId==161 && c.Environment==16 && c.Port==30161)
             && enabledChannels.All(channel => channel.ChannelId != 10) && enabledChannels.All(channel => channel.ServerGroup == 3)
             && enabledScript.Contains("[server]\n3\n") && !enabledScript.Contains("[server]\n1\n")
             && !enabledScript.Contains("[server]\n2\n"), "运行频道和脚本只发布真实希罗克大区");

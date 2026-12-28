@@ -9,6 +9,61 @@ namespace Native85Server.Verification;
 
 internal static class NativeInventorySelfTest
 {
+    internal static async Task Mileage(NativePvfArchive archive,string directory)
+    {
+        Directory.CreateDirectory(directory);
+        string path=Path.Combine(directory,"native85.db");
+        var store=new LocalStore(path);
+        var account=store.Login("mileage",20,1);
+        var other=store.Login("unrelated",20,1);
+        var template=CharacterTemplates.Load(archive)[0];
+        Check(store.Create(account,"Mileage"u8.ToArray(),template)==0,"create mileage fixture");
+        var role=store.Characters(account.Id).Single();
+        var wallet=store.CreditCeraWallet(account.Id,new(9,3,5),"mileage-start","isolated balance");
+        var gift=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(1999),2,0);
+        var grant=store.PickupMonsterStackable(account.Id,role.Id,template,archive,gift);
+        Check(grant.Error==0,"grant two mileage items");
+        int Stock()=>store.LoadCharacter(account.Id,role.Id,template,archive).State.Items.Where(i=>i.ItemId==1999).Sum(i=>i.Count);
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path}.ToString());db.Open();
+        using var sql=db.CreateCommand();
+        using var trace=new StringWriter();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        await using var host=new ServerHost(archive,directory,trace);
+        var channel=ChannelCatalog.Enabled(archive).Single(c=>c.ChannelId==11);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await client.Login(account.Login);await client.Select();
+        using var use=new PacketWriter();
+        use.U16((ushort)grant.DestinationSlot);use.Byte(0);use.I32(1);use.I32(1999);use.I32(0);
+        byte[] frame=client.Encode(44,use.ToArray());
+        sql.CommandText="CREATE TRIGGER reject_mileage BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'mileage test'); END";
+        sql.ExecuteNonQuery();
+        await client.Write(frame);
+        Check((await client.ReadUntil(1,44)).Body[0]==0 && Stock()==2 && store.GetCeraWallet(account.Id)==wallet,"1999 atomic rollback");
+        sql.CommandText="DROP TRIGGER reject_mileage";sql.ExecuteNonQuery();
+        int mark=client.Seen.Count;
+        await client.Write(frame);
+        var result=(await client.ReadUntil(1,44)).Body;
+        var credited=wallet with {Mileage=4};
+        Check(result[0]==1 && BitConverter.ToUInt16(result,1)==grant.DestinationSlot &&
+            Stock()==1 && store.GetCeraWallet(account.Id)==credited,"1999 must debit one and credit exactly one mileage");
+        Check(client.Seen.Skip(mark).Single(p=>p.Class==0 && p.Id==53).Body.AsSpan().StartsWith(NativeCeraPackets.Balance(credited)),
+            "1999 balance notification");
+        await client.Write(frame);
+        Check((await client.ReadUntil(1,44)).Body[0]==0 && Stock()==1 && store.GetCeraWallet(account.Id)==credited,"1999 replay");
+        sql.CommandText="SELECT COUNT(*) FROM native_cera_ledger WHERE mileage_delta=1 AND cera_delta=0 AND cera_point_delta=0";
+        Check((long)sql.ExecuteScalar()! == 1 && store.GetCeraWallet(other.Id).Mileage==0,"1999 ledger and account isolation");
+        await client.DisposeAsync();
+        await using var again=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await again.Login(account.Login);await again.Select();
+        await again.Send((ushort)CommandType.ENUM_CMDPACKET_CERA,[]);await again.ReadUntil(0,53);
+        Check(again.Seen.Any(p=>p.Class==0 && p.Id==53 && p.Body.AsSpan().StartsWith(NativeCeraPackets.Balance(credited))),"1999 reselect wallet");
+        store.CreditCeraWallet(account.Id,new(Mileage:int.MaxValue-4),"cap","isolated cap");
+        await again.Send(44,use.ToArray());
+        Check((await again.ReadUntil(1,44)).Body[0]==0 && Stock()==1 && store.GetCeraWallet(account.Id).Mileage==int.MaxValue,
+            "1999 capped balance preserves voucher");
+        Console.WriteLine("PASS mileage item 1999: rollback, same-frame retry, exact ledger, notification, replay, relog, account and cap");
+    }
+
     internal static void Run(NativePvfArchive archive, string directory, CharacterTemplate template)
     {
         Directory.CreateDirectory(directory);

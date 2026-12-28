@@ -273,7 +273,7 @@ internal sealed partial class LocalStore
                     using var receipt = db.CreateCommand(); receipt.Transaction = transaction;
                     receipt.CommandText = "SELECT document FROM native_dungeon_reward_receipts WHERE run_id=$run AND character_id=$character";
                     receipt.Parameters.AddWithValue("$run", runId.ToString("N")); receipt.Parameters.AddWithValue("$character", member.CharacterId);
-                    receipts.Add(ReadDungeonPayoutReceipt(receipt.ExecuteScalar(), runId, member, pairs));
+                    receipts.Add(ReadDungeonPayoutReceipt(receipt.ExecuteScalar(), runId, member, pairs,catalog));
                     loaded.Add(owner); continue;
                 }
                 var payouts = new List<NativeDungeonPairPayout>(); var state = owner.State;
@@ -289,7 +289,7 @@ internal sealed partial class LocalStore
                     int mailId=0;
                     if (pair.Item != null)
                     {
-                        if (TryInsertPreparedItems(state, [pair.Item], catalog, out var inserted))
+                        if (TryInsertCardItem(state,pair.Item,catalog,out var inserted))
                         { state = inserted.State; granted = inserted.Changed; }
                         else if(pair.Item.OverflowsStack(state,catalog))
                         {
@@ -304,7 +304,8 @@ internal sealed partial class LocalStore
                     {
                         MoneyAfter = state.Money,
                         OverflowMailId=mailId,
-                        ItemsAfter = granted.Select(grant => state.Items.Single(item => item.Location == "main" && item.Slot == grant.Slot)).ToArray()
+                        ItemsAfter = granted.Select(grant => state.Items.Single(item =>
+                            item.Location==CardLocation(catalog.Get(grant.ItemId)) && item.Slot==grant.Slot)).ToArray()
                     });
                 }
                 var updated = owner with { State = state }; SaveDungeonCharacter(db, transaction, updated); loaded.Add(updated);
@@ -324,8 +325,11 @@ internal sealed partial class LocalStore
         }
     }
 
+    private static string CardLocation(NativeItemDefinition item) =>
+        item.IsCreatureArtifact || item.IsSupportedCreatureSupply ? "creature" : "main";
+
     private static NativeDungeonMemberReceipt ReadDungeonPayoutReceipt(object? rawReceipt, Guid runId,
-        NativeDungeonMemberPreparation member, IReadOnlyList<NativeCardReward> rewards)
+        NativeDungeonMemberPreparation member, IReadOnlyList<NativeCardReward> rewards,NativeItemCatalog catalog)
     {
         string context = $"结算 {runId:N} 的角色 {member.CharacterId} 领奖凭据";
         if (rawReceipt is not string document)
@@ -352,7 +356,7 @@ internal sealed partial class LocalStore
             {
                 var grant = pair.Granted[itemIndex];
                 var item = pair.ItemsAfter[itemIndex];
-                if (grant == null || item == null || item.Location != "main" || grant.Slot < 0 || item.Slot != grant.Slot
+                if (grant == null || item == null || item.Location != CardLocation(catalog.Get(item.ItemId)) || grant.Slot < 0 || item.Slot != grant.Slot
                     || !affectedSlots.Add(grant.Slot) || grant.ItemId != reward.Item?.ItemId || item.ItemId != grant.ItemId
                     || grant.Count <= 0 || item.Count < grant.Count)
                     throw new InvalidDataException($"{context}的第 {index + 1} 条物品快照无效。");
@@ -370,9 +374,9 @@ internal sealed partial class LocalStore
         if (reward.Item is not { } item) return;
         var definition = catalog.Get(item.ItemId);
         if (definition.RandomOption) throw new InvalidDataException("随机词条奖励仍须其独立创建owner。");
-        ValidateWorldState(owner.Character, owner.State with { Items = [item with { Location = "main", Slot = 3 }] });
-        if (!TryInsertPreparedItems(owner.State with { Items = [] }, [item], catalog, out _))
+        if (!TryInsertCardItem(owner.State with { Items = [] },item,catalog,out var inserted))
             throw new InvalidDataException("成品奖励数量与原生背包物品定义不符。");
+        ValidateWorldState(owner.Character,inserted.State);
     }
     private static string HashDocument<T>(T document) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(document))));
 

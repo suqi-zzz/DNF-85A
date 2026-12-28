@@ -88,6 +88,32 @@ internal static class NativeCollectionBoxSelfTest
                 Load().Items.Single(i=>i.ItemId==extension).Count!=1)
                 throw new InvalidDataException("续期超过最大期限或满期后仍然扣券");
             Console.WriteLine("PASS original 693/674: two extensions, reconnect, duplicate refusal and maximum expiry");
+            using var oldDb=new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder{DataSource=dbPath}.ToString());
+            oldDb.Open();
+            using var old=oldDb.CreateCommand();
+            old.CommandText="UPDATE character_world_state SET document=json_set(document,'$.CollectionBoxes.1.Expiry',$expiry) WHERE character_id=$id";
+            old.Parameters.AddWithValue("$id",hero.Id);
+            var date=old.Parameters.Add("$expiry",Microsoft.Data.Sqlite.SqliteType.Integer);
+            foreach(long stale in new[]{actual.CollectionBox.BaseExpiry-1,actual.CollectionBox.MaximumExpiry+1})
+            {
+                date.Value=stale;
+                if(old.ExecuteNonQuery()!=1) throw new InvalidDataException("收集箱跨版本夹具未写入");
+                if(live.ChangeCollectionBox(hero,actual,extend,last,now).Error!=1 ||
+                    Load().CollectionBoxes[1].Expiry!=stale || Load().Items.Single(i=>i.ItemId==extension).Count!=1)
+                    throw new InvalidDataException($"收集箱旧期限 {stale} 超出当前 PVF 窗口，错误接受续期或改写库存");
+                await using var peer=await NativeNetworkRecoverySelfTest.Client.Connect(server,actual.Channels.Single(c=>c.ChannelId==11),limit.Token);
+                await peer.Login(player.Login);await peer.Select();
+                await peer.Send(693,fields);await peer.Send(439,[]);await peer.ReadUntil(1,439);
+                if(peer.Seen.Any(p=>p.Class==0 && p.Id==674) ||
+                    !peer.Seen.Single(p=>p.Class==1 && p.Id==693).Body.AsSpan().StartsWith(new byte[]{0,1}))
+                    throw new InvalidDataException("收集箱跨版本选角发送了虚假期限或未拒绝续期");
+            }
+            date.Value=actual.CollectionBox.BaseExpiry;
+            old.ExecuteNonQuery();
+            if(live.ChangeCollectionBox(hero,actual,extend,last,now).Error!=0 ||
+                Load().CollectionBoxes[1].Expiry!=actual.CollectionBox.BaseExpiry+86400 || Load().Items.Any(i=>i.ItemId==extension))
+                throw new InvalidDataException("恢复有效收集箱期限后续期失败");
+            Console.WriteLine("PASS collect box: reject out-of-window saves without debit or fabricated date, resume on valid expiry");
         }
         using var archive=new NativePvfArchive(pvf);
         var store=new LocalStore(Path.Combine(directory,"native85.db"));

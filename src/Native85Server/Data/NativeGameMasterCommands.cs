@@ -67,6 +67,8 @@ internal sealed class NativeGameMasterCommands
                 if (!form.StartsWith("//", StringComparison.Ordinal) || form.Length <= 2 || form.Any(char.IsControl))
                     throw new InvalidDataException($"GM 命令 {id} 的文本无效。");
                 name = form[2..].Trim();
+                if(op==NativeGmOperation.PcDay && name.EndsWith(" -1",StringComparison.Ordinal))
+                    catalog._names.Add(name[..^1]+" 1",op);
                 if(op==NativeGmOperation.PcRealm && name.EndsWith(" on",StringComparison.Ordinal))
                     catalog._names.Add(name[..^2]+"off",op);
                 if(op==NativeGmOperation.PowerUp)

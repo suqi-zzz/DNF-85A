@@ -22,6 +22,8 @@ internal sealed class NativeNpcShopCatalog
     internal const int OneADayEventId = 109;
     private static readonly ConditionalWeakTable<NativePvfArchive, NativeNpcShopCatalog> Catalogs = new();
     internal IReadOnlyDictionary<int, NativeNpcShopDefinition> Shops { get; }
+    private readonly HashSet<int> _productionRecipes=[];
+    internal bool IsProductionRecipe(int id)=>_productionRecipes.Contains(id);
     internal int CraneProduct { get; }
     private readonly (int Id, int Count)[] _cranePrices;
     internal byte CraneIndex(int seed) => unchecked((byte)((uint)seed % (uint)_cranePrices.Length));
@@ -110,6 +112,20 @@ internal sealed class NativeNpcShopCatalog
             shops.Add(id, new(id, npc, type, onlyBuy, items, limitedItems, rotationStart, dailyItems.ToArray()));
         }
         Shops = shops;
+        foreach(var relative in NativeCharacterInitialData.Index(archive,"npc/npc.lst").Values)
+        {
+            string path="npc/"+relative.Replace('\\','/');
+            var npc=archive.Tokens(path);
+            bool roles=false;
+            for(int i=0;i<npc.Count;i++)
+            {
+                if(npc[i].Type==5) { roles=npc[i].Text=="[role]";continue; }
+                if(!roles || npc[i].Text!="[product item]") continue;
+                if(++i>=npc.Count || !shops.TryGetValue(npc[i].ScanInt(path),out var shop))
+                    throw new InvalidDataException($"{path} [product item] 缺少生产商店");
+                _productionRecipes.UnionWith(shop.Items);
+            }
+        }
     }
 
     private static int[] ReadItems(ScriptToken[] row, int id, string tag) =>

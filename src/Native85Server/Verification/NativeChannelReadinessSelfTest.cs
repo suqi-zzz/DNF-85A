@@ -43,6 +43,9 @@ internal static class NativeChannelReadinessSelfTest
             Check(advertised[186]==(100,0) && !advertised.ContainsKey(187) && !advertised.ContainsKey(188) &&
                 listeners.ContainsKey(30186),"186 listener, native capacity and initial population");
             string script=System.Text.Encoding.ASCII.GetString(await ReadDirectory(directoryPort,9,timeout.Token));
+            int[] expected=[1,6,11,12,13,14,15,16,17,18,19,20,21,22,23,24,52,53,54,55,56,161,186];
+            Check(advertised.Keys.SequenceEqual(expected) && listeners.ContainsKey(30161) &&
+                script.Contains("161\t`<4::channel_info_cname_731>`\t16\t`[none]`"),"161 fair free missing from Siroco directory, listener or script");
             Check(script.Contains("186\t`<4::channel_info_cname_171>`\t19\t`[zombie]`") &&
                 script.Contains("`[zombie]`\n`<4::channel_info_dname_18>`\n3100\n3101\n"),"directory serves both native zombie rows");
             await using(var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
@@ -89,6 +92,23 @@ internal static class NativeChannelReadinessSelfTest
                     (ordinary.Village,ordinary.Area,ordinary.X,ordinary.Y,ordinary.Direction),"PvP position changed ordinary save "+id);
             }
             Console.WriteLine("PASS 52 free and 53-56 graded PvP: directory, login, Hendon gate, movement, ordinary position preserved");
+            var fair=resources.Channels.Single(c=>c.ChannelId==161);
+            Check(fair.Environment==16 && fair.IsPvp && fair.IsPvpSkillTreeChannel && fair.Port==30161 &&
+                resources.PvpChannels.MaximumGrade(fair)==34 && advertised[161]==(100,0),"161 environment, capacity and rank 34");
+            var fighter=store.Login("fair-161",20,1);
+            Check(store.Create(fighter,"FairDuel"u8.ToArray(),template)==0,"fair channel fixture");
+            var duelist=store.Characters(fighter.Id).Single();
+            store.GmSetPvpGrade(duelist,resources,11);
+            await using(var player=await NativeNetworkRecoverySelfTest.Client.Connect(host,fair,timeout.Token))
+            {
+                await player.Login(fighter.Login);await player.Select();await player.ReadUntil(0,353);
+                Check(player.Seen.Last(p=>p.Class==0 && p.Id==24).Body[0]==10 &&
+                    (await ReadPopulation(directoryPort,timeout.Token))[161]==(100,1),"161 enters fair town and counts one player");
+                await player.Send(403,[2,0,0]);Check((await player.ReadUntil(1,403)).Body[0]==1,"161 grade 11 equipment");
+                await player.Send(98,[0]);Check((await player.ReadUntil(1,98)).Body[0]==1,"161 grade 11 room entry");
+            }
+            Check((await ReadPopulation(directoryPort,timeout.Token))[161]==(100,0),"161 logout population");
+            Console.WriteLine("PASS 161 fair free: directory, fair town, grade 11 equipment, room and population 0/1/0");
             var saved=Reload();
             Check((saved.Village,saved.Area,saved.X,saved.Y,saved.Direction)==
                 (ordinary.Village,ordinary.Area,ordinary.X,ordinary.Y,ordinary.Direction),"zombie town must not move normal character");
@@ -269,7 +289,7 @@ internal static class NativeChannelReadinessSelfTest
             var originalScript = await ReadDirectory(discoveryPort, 9, deadline.Token);
             var originalList = await ReadDirectory(discoveryPort, 1, deadline.Token);
             var originalListeners = listeners.ToArray();
-            int[] expectedIds = [1, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 52, 53, 54, 55, 56, 186];
+            int[] expectedIds = [1, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 52, 53, 54, 55, 56, 161, 186];
             Check((await ReadPopulation(discoveryPort, deadline.Token)).Keys.SequenceEqual(expectedIds)
                 && listeners.Keys.Order().SequenceEqual(expectedIds.Select(id => 30000 + id).Append(host.ChannelPort).Order()),
                 "the directory binds and advertises the fixed Siroco channels including the VM event channel");

@@ -100,8 +100,9 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
     internal (byte Error,LoadedCharacter? Owner,int Slot,NativePacket[] Notices) Select(LocalCharacter role,
         int item,LocalStore store)
     {
-        if (!_members.TryGetValue(role.Id,out var member) || !run.Current.Loaded ||
-            settings.GoldenCommerce.Cargo(Dungeon,item)==null) return (23,null,-1,[]);
+        if (Complete || !_members.TryGetValue(role.Id,out var member) || !run.Current.Loaded) return (23,null,-1,[]);
+        // The client closes the cargo picker on NOTI480, even when its choice lost the start timer race.
+        if (Started && member.Item!=item) return (23,null,-1,[StartNotice()]);
         if (member.Item!=0)
             return member.Item==item ? (0,null,-1,Started ? [Selection(),StartNotice()] : [Selection()]) : ((byte)23,null,-1,[]);
         if (Deadline==null || Started) return (23,null,-1,[]);
@@ -112,7 +113,7 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
     }
     internal NativePacket[] Start(bool leader)
     {
-        if (!leader || !run.Current.Loaded || _members.Count==0 || _members.Values.Any(m=>m.Item==0)) return [];
+        if (!leader || Complete || !run.Current.Loaded || _members.Count==0 || _members.Values.Any(m=>m.Item==0)) return [];
         Started = true;
         Deadline = null;
         return [StartNotice()];

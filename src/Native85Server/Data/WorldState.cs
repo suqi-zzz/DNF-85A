@@ -163,6 +163,8 @@ internal sealed record WorldState(byte[] Stats, WorldSkill[] Skills, int Sp, int
     public byte EquipmentSetFlag { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public WorldPvpMissions? PvpMissions { get; init; }
+    public int FairEquipmentGiven { get; init; }
+    public bool FairTrainingReceived { get; init; }
     // Coins includes the balance in older saves, where the source was not recorded.
     // Newly credited paid and event coins retain their source. Older unattributed balances stay ordinary.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -490,6 +492,7 @@ internal sealed partial class LocalStore
         if (state.Stats is not { Length: 82 } || state.ClearedQuests is not { Length: 30000 }
             || state.EscaladeTutorialFlags is not { Length: 16 } || state.CreatedUtc <= 0
             || state.Experience < 0 || state.Money < 0 || state.Coins < 0 || state.WinPoints < 0
+            || state.FairEquipmentGiven is <0 or >256
             || state.PvpMissions is { } pvp && (pvp.Within is < 0 or > ushort.MaxValue || pvp.Cleared == null
                 || pvp.Cleared.Any(i => i is <= 0 or > 255) || pvp.Active == null
                 || pvp.Active.Any(p => p.Key is < 1 or > 35 || p.Value is not { Id: > 0 and < 256 }))

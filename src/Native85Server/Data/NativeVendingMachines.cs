@@ -68,7 +68,7 @@ internal sealed record VendorPurchase(byte Error,LoadedCharacter? Owner=null,byt
 }
 internal sealed partial class LocalStore
 {
-    private static string PrizeName(NativePvfArchive archive,string path)
+    internal static string PrizeName(NativePvfArchive archive,string path)
     {
         var tokens=archive.Tokens(path);
         int at=NativePvfSections.FindUnique(tokens,path,"[name]")+1;

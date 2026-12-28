@@ -13,11 +13,13 @@ internal readonly record struct CharacterDisplayRules(bool SuppressUpgrades, int
 internal sealed class NativePvpChannelRules
 {
     private readonly int _levelRevisionExperience;
-    private readonly Dictionary<(int Group, int Channel), (byte Revision, int ChannelType)> _rows = [];
+    private readonly Dictionary<(int Group, int Channel), (byte Revision, int ChannelType, int MaximumGrade)> _rows = [];
     internal int MinimumMercenaryLevel { get; }
+    internal NativeFairPvpEquipment FairEquipment { get; }
 
     internal NativePvpChannelRules(NativePvfArchive archive)
     {
+        FairEquipment=new(archive);
         _levelRevisionExperience = NativeCharacterInitialData.LevelExperience(archive, CharacterDisplayRules.RevisedLevel);
         var tokens = archive.Tokens("etc/pvpchannellist.etc");
         var groups = new HashSet<int>();
@@ -38,7 +40,7 @@ internal sealed class NativePvpChannelRules
                     int[] fields = tokens.Skip(at).Take(9).Select(t => t.ScanInt("[PVP CHANNEL INFO]")).ToArray();
                     int channel = fields[0], revision = fields[4];
                     if (channel is < 0 or > 255 || revision is < 0 or > 255) throw new InvalidDataException("PvP 频道或强化修正越界。");
-                    if (first) _rows.TryAdd((group,channel),((byte)revision, fields[3]));
+                    if (first) _rows.TryAdd((group,channel),((byte)revision, fields[3], fields[2]));
                     at += 9;
                     if (at < tokens.Count && tokens[at].Type == 7) at++;
                     else if (at+1 < tokens.Count && tokens[at].Type == 9 && tokens[at+1].Type == 10) at += 2;
@@ -65,6 +67,10 @@ internal sealed class NativePvpChannelRules
         ? _rows.GetValueOrDefault((channel.ServerGroup,channel.ChannelId)).Revision : (byte)0;
 
     internal int ChannelType(ChannelDefinition channel) => _rows.GetValueOrDefault((channel.ServerGroup,channel.ChannelId)).ChannelType;
+
+    // A dedicated PVF row takes precedence, including an explicit grade zero.
+    internal int MaximumGrade(ChannelDefinition channel) => _rows.TryGetValue((channel.ServerGroup,channel.ChannelId),out var row)
+        ? row.MaximumGrade : channel.LocalFreeArenaGradeLimit;
 
     internal bool SuppressEquipmentUpgrades(ChannelDefinition channel) =>
         channel.IntegratedPvp

@@ -45,6 +45,11 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
         var paid = new NativeCardReward(0, dungeon.GoldCardDisabled ? null : CreateItem(generator.GenerateGoldCard(dungeon, context,
             events.FreeGoldCard, events.BlankGoldCardItem, factory.Random)));
         var experience = ClearExperience(run,owner,channel,resources,monsterRewards,events,manage,members,rank,globalExperience,samePcRoom);
+        // CParty::addDungeonClear uses the first matching UID and the member's own revival history.
+        bool dimension=dungeon.DeclaredTags.Contains("[dimension dungeon]");
+        uint hitLimit=dungeon.CirculationClass!=0 ? 30u : dimension ? 50u : 10u;
+        int seat=Array.FindIndex(Report.Members,row=>row.Shots==worldUid);
+        bool qualifies=seat>=0 && Report.Members[seat].Value<=hitLimit && !run.Life.WasRevived(worldUid);
         var member = new NativeDungeonMemberPreparation(owner.Character.AccountId, owner.Character.Id,
             experience, normal, pcRoom ? new NativeCardReward(0,CreateItem(generator.PcRoomBonus(dungeon,context,events.PcRoomBlank,factory.Random))) : null,
             paid, 0, events.FreeGoldCard || run.ChampionSuccess ? 0 : resources.ClearRewards.GoldCardCommission(level), 0, new(false, false), false)
@@ -53,7 +58,7 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
             ChampionBuff=run.ChampionSuccess ? resources.ChampionBreak.Roll(run.ChampionKills,factory.Random) : null,
             QuestClear = NativeQuestClearRewards.Generate(owner, dungeon.Id, result.Difficulty, resources.Archive, factory),
             UnlockedDifficulty = dungeon.EventDungeon ? (byte)0 : resources.Ranks.UnlockedDifficulty(result,
-                run.Revivals == 0 && Report.Members.Any(row => row.Shots == worldUid && row.Value <= 10))
+                qualifies,dungeon.CirculationClass!=0 || dimension)
         };
         return member;
     }

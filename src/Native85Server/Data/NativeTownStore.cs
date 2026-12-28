@@ -45,7 +45,7 @@ internal sealed partial class LocalStore
     internal LoadedCharacter EnterTownOnSelection(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeTownCatalog towns, long fatigueDayStartUtc, ushort maximumFatigue,
         NativeBlacklistRules blacklist, long now, List<NativeTreeRefund>? refunds = null, bool pvpSkillTree = false,
-        List<NativePacket>? letheNotices = null, bool preservePosition=false)
+        List<NativePacket>? letheNotices = null, bool preservePosition=false,NativeFairPvpEquipment? fairRewards=null)
     {
         lock (_gate)
         {
@@ -80,6 +80,12 @@ internal sealed partial class LocalStore
                     state = state with { X = gate.Arguments[0], Y = gate.Arguments[1] };
                 }
             }
+            bool mailed=false;
+            if(fairRewards!=null && !state.FairTrainingReceived)
+            {
+                (state,_,mailed)=GrantFairItems(db,transaction,loaded with {State=state},archive,fairRewards.FirstGifts(loaded.Character));
+                state=state with {FairTrainingReceived=true};
+            }
             if (state != loaded.State)
             {
                 ValidateWorldState(loaded.Character, state);
@@ -88,6 +94,7 @@ internal sealed partial class LocalStore
                 loaded = loaded with { State = state };
             }
             transaction.Commit();
+            if(mailed) QuestMailDelivered?.Invoke(accountId,characterId);
             return loaded;
         }
     }

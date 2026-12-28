@@ -66,11 +66,17 @@ internal sealed partial class LocalStore
         using var db = Open(); using var tx = db.BeginTransaction(deferred: false);
         var owner = LoadCharacter(db, tx, account, character, template, resources.Archive);
         NativeCraftResult Reject(byte error) => new(owner,error,[],[]);
-        var book = owner.State.Items.SingleOrDefault(i => i.Location == "main" && i.Slot == request.Slot);
         var catalog = NativeItemCatalog.For(resources.Archive);
-        if (request.Avatar || !professional && (book == null || !book.Stackable || book.Count < request.Count)) return Reject(17);
-        if (!professional && book!.UnlockAtUtc.HasValue) return Reject(213);
-        int bookId = professional ? request.Slot : book!.ItemId;
+        bool consumeBook=!professional && !request.DirectRecipe;
+        int bookId=request.Slot;
+        if(consumeBook)
+        {
+            var book=owner.State.Items.SingleOrDefault(i=>i.Location=="main" && i.Slot==request.Slot);
+            if(book==null || !book.Stackable || book.Count<request.Count) return Reject(17);
+            if(book.UnlockAtUtc.HasValue) return Reject(213);
+            bookId=book.ItemId;
+        }
+        else if(request.DirectRecipe && !NativeNpcShopCatalog.For(resources.Archive).IsProductionRecipe(bookId)) return Reject(17);
         if (!catalog.Contains(bookId)) return Reject(17);
         var definition = catalog.Get(bookId);
         if (definition.StackableType != "[recipe]") return Reject(17);
@@ -99,7 +105,7 @@ internal sealed partial class LocalStore
         if (!removed.Complete) return Reject(21);
         var beforeResults = removed.State;
         var costs = removed.Removed.ToList();
-        if (!professional)
+        if (consumeBook)
         {
             var items = removed.State.Items.ToList();
             int bookAt = items.FindIndex(i => i.Location == "main" && i.Slot == request.Slot && i.ItemId == bookId);

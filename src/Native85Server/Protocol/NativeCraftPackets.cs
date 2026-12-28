@@ -2,13 +2,15 @@ using Native85Server.Data;
 
 namespace Native85Server.Protocol;
 
-internal readonly record struct NativeCraftRequest(int Slot, bool Avatar, ushort Count);
+internal readonly record struct NativeCraftRequest(int Slot, bool DirectRecipe, ushort Count);
 internal static class NativeCraftPackets
 {
     internal static NativeCraftRequest Read(byte[] body)
     {
         var r = new PacketReader(body);
-        var request = new NativeCraftRequest(r.I32(), r.Byte() == 1, r.U16());
+        int slot=r.I32();byte direct=r.Byte();
+        if(direct>1) throw new InvalidDataException($"制作来源应为 0 或 1，实际 {direct}");
+        var request = new NativeCraftRequest(slot,direct==1,r.U16());
         if (request.Count == 0 || r.Byte() != 0 || r.Byte() != 1) throw new InvalidDataException("图纸制作请求尾部或数量无效。");
         r.EndWithCipherTail(); return request;
     }

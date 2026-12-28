@@ -10,12 +10,12 @@ internal sealed class NativeDungeonRankRules
     private readonly int[] _grades;
     internal IReadOnlyList<int> Grades => _grades;
     private HashSet<int> UltimateDungeons { get; init; } = [];
-    internal byte UnlockedDifficulty(NativeDungeonResult result, bool qualifiedMember)
+    internal byte UnlockedDifficulty(NativeDungeonResult result, bool qualifiedMember,bool special=false)
         => result.Difficulty switch
         {
             0 => 1,
             1 when result.GradeScore >= _grades[2] => 2,
-            2 when qualifiedMember && result.GradeScore >= _grades[0] && UltimateDungeons.Contains(result.DungeonId) => 3,
+            2 when qualifiedMember && result.GradeScore >= _grades[special ? 1 : 0] && UltimateDungeons.Contains(result.DungeonId) => 3,
             _ => 0
         };
     private NativeDungeonRankRules(Dictionary<(int, int), int[]> averages, (int, int)[] bonuses, int[] grades)

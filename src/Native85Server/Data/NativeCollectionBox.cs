@@ -56,11 +56,11 @@ internal sealed class NativeCollectionBox
             ExtensionDays.Count==0 || BeadTypes.Values.Any(t=>!effects.Contains(t))) throw new InvalidDataException(path);
     }
     internal CollectionBoxState Default => new(Id,BaseExpiry,false,[]);
+    internal bool AcceptsExpiry(long expiry)=>expiry>=BaseExpiry && expiry<=MaximumExpiry;
     internal byte[] Packet(CollectionBoxState state, long now)
     {
         using var w=new PacketWriter();w.Byte(state.Id);w.Byte(1);
-        long expiry=Math.Clamp(state.Expiry,BaseExpiry,MaximumExpiry);
-        w.U32(state.Unlimited ? 0 : checked((uint)Math.Max(0,expiry-now)));w.Byte((byte)(state.Unlimited?1:0));
+        w.U32(state.Unlimited ? 0 : checked((uint)Math.Max(0,state.Expiry-now)));w.Byte((byte)(state.Unlimited?1:0));
         w.Byte(checked((byte)state.Beads.Length));foreach(int item in state.Beads) w.I32(item);
         return w.ToArray();
     }
@@ -91,6 +91,7 @@ internal sealed partial class LocalStore
             var owner=LoadCharacter(db,tx,role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive);
             var state=owner.State;
             var box=state.CollectionBoxes.GetValueOrDefault(request.Box)??rules.Default;
+            if(!rules.AcceptsExpiry(box.Expiry)) return (1,null,-1);
             if(command==CommandType.ENUM_CMDPACKET_SELECT_COLLECTBOX) { tx.Commit();return (0,owner,-1); }
             var catalog=NativeItemCatalog.For(resources.Archive);
             int slot=request.Slot;
@@ -119,10 +120,9 @@ internal sealed partial class LocalStore
                     else
                     {
                         int days=rules.ExtensionDays[request.Item];
-                        long expiry=Math.Clamp(box.Expiry,rules.BaseExpiry,rules.MaximumExpiry);
-                        if(box.Unlimited || days!=0 && expiry>=rules.MaximumExpiry) return (18,null,-1);
+                        if(box.Unlimited || days!=0 && box.Expiry>=rules.MaximumExpiry) return (18,null,-1);
                         box=days==0 ? box with { Unlimited=true } :
-                            box with { Expiry=Math.Min(rules.MaximumExpiry,expiry+86400L*days) };
+                            box with { Expiry=Math.Min(rules.MaximumExpiry,box.Expiry+86400L*days) };
                     }
                     if(source.Count==1) items.Remove(source);
                     else items[items.IndexOf(source)]=source with { Count=source.Count-1 };

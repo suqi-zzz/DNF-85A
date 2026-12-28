@@ -157,37 +157,37 @@ internal sealed partial class NativeWorldSessions
                 if(paid.Error!=0) return (paid.Error,null,free);
                 d.LastLifeRequest[_binding.SelectionId]=sequence;
                 d.Dead.Remove(targetPeer!.Member.SelectionId); d.DefeatAt=null;
-                run.Life.Count(!free);
+                run.Life.Count(target,!free);
                 foreach(var peer in d.Present(party)) Notify(peer.Member,NotificationType.ENUM_NOTIPACKET_DIE_STATE,
                     [(byte)target,(byte)(target>>8),1]);
                 return (0,paid.Owner,free);
             }
         }
-        internal (byte Error,LoadedCharacter? Owner,int Slot) PartyEscort(Guid visit,int? item)
+        internal (byte Error,LoadedCharacter? Owner,int Slot,NativePacket[] Notices) PartyEscort(Guid visit,int? item)
         {
             lock (owner._worldGate)
             {
                 var party=CurrentParty;
                 if (party?.Dungeon is not { Run.Escort:{ } escort } dungeon || dungeon.Visit!=visit ||
-                    _binding==null || !dungeon.Members.Contains(_binding.SelectionId)) return (23,null,-1);
+                    _binding==null || !dungeon.Members.Contains(_binding.SelectionId)) return (23,null,-1,[]);
                 var role=owner._inWorld[_binding.SelectionId].Character.Character;
                 NativePacket[] notices;
+                byte error=0;
                 LoadedCharacter? updated=null;
                 int slot=-1;
                 if (item.HasValue)
                 {
-                    var result=escort.Select(role,item.Value,owner.DungeonStore);
-                    if (result.Error!=0) return (result.Error,null,-1);
-                    updated=result.Owner; slot=result.Slot; notices=result.Notices;
+                    (error,updated,slot,notices)=escort.Select(role,item.Value,owner.DungeonStore);
                 }
                 else
                 {
                     notices=escort.Start(party.Leader.Member.SelectionId==_binding.SelectionId);
-                    if (notices.Length==0) return (23,null,-1);
+                    if (notices.Length==0) return (23,null,-1,[]);
                 }
                 foreach (var packet in notices)
-                    foreach (var peer in dungeon.Present(party)) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
-                return (0,updated,slot);
+                    foreach (var peer in dungeon.Present(party))
+                        if(peer.Member.SelectionId!=_binding.SelectionId) Notify(peer.Member,(NotificationType)packet.Id,packet.Body);
+                return (error,updated,slot,notices);
             }
         }
         internal long? PartyEscortDeadline(Guid visit)
@@ -369,7 +369,7 @@ internal sealed partial class NativeWorldSessions
                 foreach (var (peer, _) in seats)
                     if (owner.DungeonStore.RestoreStriker(peer!.Character.Character,resources) is { } companion)
                         strikers.Add((peer.Member.WorldUid,companion));
-                var result = owner.DungeonStore.TryEnterPartyDungeon(resources, definition, difficulty, members, loaded =>
+                var result = owner.DungeonStore.TryEnterPartyDungeon(resources, definition, difficulty, members, party.ManagerSeat, loaded =>
                 {
                     var leader = loaded.Single(p => p.Character.Id == party.Leader.Member.CharacterId);
                     var world = resources.WorldMaps.AtArea(resources.Towns,leader.State.Village,leader.State.Area);

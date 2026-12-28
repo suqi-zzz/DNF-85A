@@ -253,8 +253,142 @@ internal static class NativeDailyScheduleSelfTest
         Console.WriteLine($"PASS repeatable mission {repeatId}, cleared daily held until reset, grade 10 mission 60 and cleared-only old save");
     }
 
+    private static async Task VendingFatigue(NativePvfArchive source,string directory)
+    {
+        var tables=new Dictionary<string,byte[]>();
+        var machines=new[]{(Path:"etc/pcroom.vm",Id:7456),(Path:"etc/pcroom3.vm",Id:10000540)};
+        foreach(var (path,id) in machines)
+        {
+            var rows=source.Tokens(path);
+            int first=rows.ToList().FindIndex(t=>t.Text=="[output]")+1;
+            byte[] data=source.Read(path);
+            for(int i=first;i<rows.Count && rows[i].Type!=5;i+=4)
+                NativePvfFixture.ChangeToken(source,path,rows[i+1],rows[i].Integer==id ? 1u : 0u,data);
+            tables.Add(path,data);
+        }
+        string live=Path.Combine(directory,"potions.pvf"),database=Path.Combine(directory,"native85.db");
+        NativePvfFixture.Write(source,live,tables);
+        using var archive=new NativePvfArchive(live);
+        var clock=new Clock();
+        var store=new LocalStore(database,clock);var account=store.Login("potion",20,1);
+        var template=CharacterTemplates.Load(archive)[0];
+        if(store.Create(account,"PotionDay"u8.ToArray(),template)!=0) throw new InvalidDataException("疲劳药建角失败");
+        var role=store.Characters(account.Id).Single();
+        WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,source).State;
+        using var trace=File.CreateText(Path.Combine(directory,"potions.log"));
+        await using var host=new ServerHost(archive,directory,trace,clock);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var channel=LocalChannelTable.Channels.Single(c=>c.ChannelId==11);
+        await using(var draw=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+        {
+            await draw.Login(account.Login);await draw.Select();
+            var catalog=NativeItemCatalog.For(archive);
+            async Task Draw(int i)
+            {
+                var tokens=archive.Tokens(machines[i].Path);
+                int at=tokens.ToList().FindIndex(t=>t.Text=="[material]");
+                var token=NativeItemFactory.Standalone.CreateDefault(catalog.Get(tokens[at+1].Integer),tokens[at+2].Integer,0);
+                var pickup=store.PickupMonsterStackable(account.Id,role.Id,template,archive,token with {Location="ground"});
+                if(pickup.Error!=0) throw new InvalidDataException($"售货机代币入包 {pickup.Error}");
+                using var req=new PacketWriter();req.I32(i+1);req.I32(1);req.U16((ushort)pickup.DestinationSlot);
+                await draw.Send(215,req.ToArray());var reply=(await draw.ReadUntil(1,215)).Body;
+                if(reply[0]!=1 || BitConverter.ToInt32(reply,7)!=machines[i].Id)
+                    throw new InvalidDataException($"售货机 {i+1} 未抽到原表药剂 {machines[i].Id}");
+            }
+            for(int i=0;i<machines.Length;i++) await Draw(i);
+            var firstPotion=Load().Items.Single(i=>i.ItemId==7456);
+            using var move=new PacketWriter();
+            move.Byte(0);move.U16((ushort)firstPotion.Slot);move.I32(7456);move.I32(1);
+            move.Byte(0);move.U16(65);move.I32(0);move.I32(0);move.Byte(0);move.Byte(0);
+            await draw.Send(19,move.ToArray());
+            if((await draw.ReadUntil(1,19)).Body[0]!=1) throw new InvalidDataException("7456 转入消耗品格失败");
+            await Draw(0);
+            var before=Load();
+            int mark=draw.Seen.Count;
+            clock.Now=clock.Now.AddDays(1);await draw.Send(439,[]);await draw.ReadUntil(1,439);
+            if(before.Items.Single(i=>i.ItemId==7456).Slot!=65 ||
+                draw.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id==14 && p.Body[0]==0 &&
+                    BitConverter.ToUInt16(p.Body,3)==65 && BitConverter.ToInt32(p.Body,5)!=7456))
+                throw new InvalidDataException("在线日切冲掉了背包第 65 格的 7456");
+            var after=Load();
+            if(after.FatigueDayStartUtc==before.FatigueDayStartUtc || machines.Any(m=>
+                after.Items.SingleOrDefault(i=>i.ItemId==m.Id)!=before.Items.Single(i=>i.ItemId==m.Id)))
+                throw new InvalidDataException("售货机疲劳药在日切后变化");
+        }
+        clock.Now=clock.Now.AddDays(1);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await client.Login(account.Login);await client.Select();
+        var held=Load();
+        if(!machines.All(m=>held.Items.Any(i=>i.ItemId==m.Id && i.Count==1))) throw new InvalidDataException("疲劳药离线跨日丢失");
+        Console.WriteLine("PASS both vending fatigue prizes survive online reset and offline reset");
+        if(!client.Seen.Single(p=>p.Class==0 && p.Id==13 && p.Body[0]==0).Body.AsSpan().StartsWith(WorldPackets.Inventory(held)))
+            throw new InvalidDataException("离线日切后背包列表与存档不同");
+        var mail=store.MailPage(account.Id,role.Id,clock.Now.ToUnixTimeSeconds(),new(),false).Rows.Single(m=>m.Item?.ItemId==7456);
+        async Task Use(int id,int error)
+        {
+            ushort slot=(ushort)Load().Items.Single(i=>i.ItemId==id).Slot;
+            using var req=new PacketWriter();req.U16(slot);req.Byte(0);req.I32(0);req.Byte(55);req.Zeros(8);
+            int mark=client.Seen.Count;
+            await client.Send(513,req.ToArray());await client.Send(439,[]);await client.ReadUntil(1,439);
+            var reply=client.Seen.Skip(mark).SingleOrDefault(p=>p.Class==1 && p.Id==513);
+            if(reply==null || (error==0 ? reply.Body[0]!=1 || BitConverter.ToUInt16(reply.Body,1)!=slot || reply.Body[3]!=0 :
+                !reply.Body.AsSpan().StartsWith(new byte[]{0,(byte)error,(byte)slot,(byte)(slot>>8),0})))
+                throw new InvalidDataException($"疲劳药 {id} CMD513 未收到预期结果 {error}");
+        }
+        // 0x857F020 accepts the village tag in Seria's room. Only full fatigue prevents this first use.
+        await Use(7456,95);
+        if(Load().Items.Single(i=>i.ItemId==7456).Slot!=65) throw new InvalidDataException("房间内满疲劳请求不应扣药");
+        await client.Send(36,NativeTownDirectionWireSelfTest.Area(0,5));await client.Send(439,[]);await client.ReadUntil(1,439);
+        if(Load().Area!=0) throw new InvalidDataException("疲劳药测试未进入村庄");
+        await Use(7456,95);
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+        db.Open();using var seed=db.CreateCommand();
+        seed.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Fatigue',61,'$.UsedFatigue',61) WHERE character_id=$id";
+        seed.Parameters.AddWithValue("$id",role.Id);seed.ExecuteNonQuery();
+        await Use(7456,0);
+        if(Load().Fatigue!=21) throw new InvalidDataException("原包 40 点疲劳药恢复错误");
+        const string potion="stackable/event/vendingmachine/nostrum_recovery_10000540.stk";
+        tables[potion]=NativePvfFixture.ChangeAfter(source,potion,"[action type]",2,7);
+        string update=Path.Combine(directory,"potion-update.pvf");
+        NativePvfFixture.Write(source,update,tables);archive.Dispose();File.Move(update,live,true);
+        await Use(10000540,0);
+        var final=Load();
+        if(final.Fatigue!=14 || final.UsedFatigue!=61 || final.Items.Any(i=>i.ItemId is 7456 or 10000540))
+            throw new InvalidDataException("疲劳药热更新后扣药或实际疲劳错误");
+        await client.Send(96,[]);await client.ReadUntil(1,96);
+        using var claim=new PacketWriter();claim.U32((uint)mail.Id);await client.Send(95,claim.ToArray());
+        if((await client.ReadUntil(1,95)).Body[0]!=1 || Load().Items.Single(i=>i.ItemId==7456).Count!=1)
+            throw new InvalidDataException("7456 重复中奖邮件无法领取");
+        await Use(7456,19);
+        seed.ExecuteNonQuery();
+        await Use(7456,19);
+        clock.Now=clock.Now.AddDays(1);await client.Send(439,[]);await client.ReadUntil(1,439);
+        if(Load().Items.Single(i=>i.ItemId==7456).Count!=1) throw new InvalidDataException("7456 冷却结束时物品丢失");
+        seed.ExecuteNonQuery();
+        await Use(7456,0);
+        if(Load().Fatigue!=21 || Load().Items.Any(i=>i.ItemId==7456)) throw new InvalidDataException("7456 冷却结束后使用失败");
+        await client.DisposeAsync();
+        clock.Now=clock.Now.AddDays(1);
+        await using var rejoin=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token);
+        await rejoin.Login(account.Login);await rejoin.Select();
+        var fresh=store.PickupMonsterStackable(account.Id,role.Id,template,source,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(7456),1,0));
+        if(fresh.Error!=0 || Load().Area!=1) throw new InvalidDataException("房间内疲劳药入包夹具错误");
+        seed.ExecuteNonQuery();
+        using var potionUse=new PacketWriter();potionUse.U16((ushort)fresh.DestinationSlot);potionUse.Byte(0);
+        potionUse.I32(0);potionUse.Byte(55);potionUse.Zeros(8);
+        await rejoin.Send(513,potionUse.ToArray());
+        var used=(await rejoin.ReadUntil(1,513)).Body;
+        if(used[0]!=1 || BitConverter.ToUInt16(used,1)!=fresh.DestinationSlot || Load().Fatigue!=21 || Load().Items.Any(i=>i.ItemId==7456))
+            throw new InvalidDataException("赛丽亚房间使用 7456 未实际恢复 40 点");
+        Console.WriteLine("PASS 7456 Seria use, slot-specific denial and cooldown before fatigue");
+        Console.WriteLine("PASS 7456 bag 65, NOTI14/13, duplicate mail, cooldown and next-day use");
+        Console.WriteLine("PASS vending fatigue action: no debit at full fatigue, 40 and revised 7 restored");
+    }
+
     internal static async Task RefillStacks(NativePvfArchive source,string directory)
     {
+        await VendingFatigue(source,Directory.CreateDirectory(Path.Combine(directory,"vending-fatigue")).FullName);
         const int id=10093393;
         var template=CharacterTemplates.Load(source)[0];
         var item=NativeItemCatalog.For(source).Get(id);

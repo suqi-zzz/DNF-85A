@@ -197,7 +197,7 @@ internal sealed partial class LocalStore
     }
     internal (byte Error, byte Seat, bool[] Refills) TryEnterPartyDungeon(NativePvfResources resources,
         NativeDungeonDefinition dungeon, byte difficulty, IReadOnlyList<(byte Seat, LocalCharacter Character)> members,
-        Action<LoadedCharacter[]> prepareRoom, List<byte>? hellMissing=null)
+        int managerSeat,Action<LoadedCharacter[]> prepareRoom, List<byte>? hellMissing=null)
     {
         lock (_gate)
         {
@@ -210,8 +210,9 @@ internal sealed partial class LocalStore
                 var (seat, role) = members[i];
                 loaded[i] = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
                 if (!HasLeftIntroduction(loaded[i].State)) return (19, seat, []);
+                // CParty::dungeon_start checks the manager's clear history, independent of seat order.
                 byte error = NativeSoloDungeon.CheckEntry(resources.Archive, loaded[i], dungeon, difficulty,
-                    members:members.Count);
+                    members:members.Count,checkHistory:seat==managerSeat);
                 if (error != 0) return (error, seat, []);
                 if(hellMissing!=null)
                 {

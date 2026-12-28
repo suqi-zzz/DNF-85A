@@ -313,6 +313,93 @@ internal static class NativeOrdinaryHellMapSelfTest
         await RunCases(archive,directory,blood,fight,hell,ranking,false);
     }
 
+    private static void VerifyRevivalPermission(NativePvfResources resources,string directory,LoadedCharacter prototype,ChannelDefinition channel)
+    {
+        var archive=resources.Archive;
+        var dungeon=resources.Dungeons.Get(62);
+        var template=resources.Templates[prototype.Character.Job];
+        string path=Path.Combine(directory,"revive-permission.db");
+        var store=new LocalStore(path);
+        LoadedCharacter Member(string name)
+        {
+            var account=store.Login(name,20,1);
+            if(store.Create(account,System.Text.Encoding.ASCII.GetBytes(name),template)!=0)
+                throw new InvalidDataException("异界权限夹具建角失败");
+            var role=store.Characters(account.Id).Single();
+            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path}.ToString());
+            db.Open();using var seed=db.CreateCommand();
+            var initial=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+            seed.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$state WHERE character_id=$id";
+            seed.Parameters.AddWithValue("$level",dungeon.MinimumRequiredLevel);seed.Parameters.AddWithValue("$id",role.Id);
+            seed.Parameters.AddWithValue("$state",JsonSerializer.Serialize(initial with { Village=prototype.State.Village,
+                Area=prototype.State.Area,ClearedQuests=prototype.State.ClearedQuests,TutorialFlags=prototype.State.TutorialFlags,
+                DungeonPermissions=new(){[62]=2} }));
+            seed.ExecuteNonQuery();
+            return store.LoadCharacter(account.Id,role.Id,template,archive);
+        }
+        var payer=Member("RevivePayer");var fallen=Member("ReviveTarget");
+        var scene=NativeSoloDungeon.Load(resources,payer,dungeon,2,members:[payer,fallen]);
+        var run=new TutorialRun(scene,1000,monsterDrops:NativeTutorialMonsterDropGenerator.For(archive));
+        var route=NativeRecruitmentSelfTest.RouteToBoss(dungeon.Mazes.Single(m=>m.Index==scene.MazeIndex),(scene.BossX,scene.BossY));
+        while(true)
+        {
+            run.FinishLoading();run.GmKillCurrentRoom();
+            var here=(run.Current.X,run.Current.Y);
+            if(here==(scene.BossX,scene.BossY)) break;
+            var next=route[here];
+            if(run.Move(new((byte)next.X,(byte)next.Y,0))!=0) throw new InvalidDataException($"哥布林王国换房失败 {here}");
+        }
+        if(!run.TryComplete()) throw new InvalidDataException("哥布林王国未通关");
+        var report=new PlayResultReport(0,0,[(22,0,0),(11,50,0)],90,1,0,new int[5],0);
+        var result=NativeDungeonResult.FromCompletedRun(run,resources.Ranks,report,2) with {GradeScore=90};
+        var gold=resources.Economy.GenerateClearGold(resources.ClearRewards,
+            run.Kills.GoldContext(scene.BasisLevel,2,2,resources.Ranks.RewardBonusIndex(result.GradeScore)),NativeLibcRandom.Shared);
+        NativeDungeonMemberPreparation Score(LoadedCharacter player,ushort uid,PlayResultReport stats,int score)=>
+            new NativeSoloClearPlan(stats,0).GenerateMember(run,result with {GradeScore=score},player,channel,resources,
+                store.MonsterRewards,store.ClearRewardEvents,store.CharacterManage(player.Character.AccountId,resources.CharacterManage),
+                uid,[payer.State.LuckPoint,fallen.State.LuckPoint],gold[player==payer ? 0 : 1]);
+        if(Score(payer,11,report,90).UnlockedDifficulty!=3) throw new InvalidDataException("异界 90 分受击 50 次应解锁最高难度");
+        if(Score(payer,11,report,80).UnlockedDifficulty!=0 ||
+            Score(payer,11,report with {Members=[(11,51,0)]},99).UnlockedDifficulty!=0 ||
+            Score(payer,33,report,99).UnlockedDifficulty!=0) throw new InvalidDataException("异界评级、受击或缺席校验失败");
+        run.Life.Count(22,true);
+        if(Score(fallen,22,report,99).UnlockedDifficulty!=0)
+            throw new InvalidDataException("复活对象即使满评级也不能解锁最高难度");
+        var a=Score(payer,11,report,90);var b=Score(fallen,22,report,90);
+        if(a.UnlockedDifficulty!=3 || b.UnlockedDifficulty!=0) throw new InvalidDataException("代付者应保留资格，仅复活对象失去资格");
+        store.PrepareDungeonClear(run,result,archive,resources.Templates,[a,b,null,null]);
+        byte Enter(LoadedCharacter player)=>NativeSoloDungeon.CheckEntry(archive,
+            store.LoadCharacter(player.Character.AccountId,player.Character.Id,template,archive),dungeon,3,2);
+        if(Enter(payer)!=0 || Enter(fallen)!=19) throw new InvalidDataException($"重登异界权限错误 {Enter(payer)}/{Enter(fallen)}");
+        (byte Seat,LocalCharacter Character)[] seats=[(0,fallen.Character),(2,payer.Character)];
+        var denied=store.TryEnterPartyDungeon(resources,dungeon,3,seats,0,_=>throw new InvalidDataException("未解锁的队长进入了最高难度"));
+        if(denied.Error!=19 || denied.Seat!=0) throw new InvalidDataException("异界队长难度限制错误");
+        var retry=store.TryEnterPartyDungeon(resources,dungeon,3,seats,2,players=>
+        {
+            var next=NativeSoloDungeon.Load(resources,players[1],dungeon,3,members:players);
+            if(next.Difficulty!=3 || next.DungeonId!=62) throw new InvalidDataException("异界两人重入地图或难度错误");
+        });
+        if(retry.Error!=0 || Enter(fallen)!=19)
+            throw new InvalidDataException($"队长 2 已解锁最高难度，组队重入被拒 {retry.Error} 座位 {retry.Seat} 或队员被错误解锁");
+        var counts=NativeDungeonEntryCounts.For(archive);
+        int quota=counts.Remaining(fallen.State,dungeon.Id);
+        for(int i=1;i<=quota;i++)
+        {
+            var charge=store.FinishDungeonAdmission(fallen.Character.AccountId,fallen.Character.Id,template,archive,dungeon);
+            if(!charge.Accepted || counts.Remaining(charge.Owner.State,dungeon.Id)!=quota-i)
+                throw new InvalidDataException($"异界队员入场次数更新失败 {i}/{quota}");
+        }
+        var exhausted=store.TryEnterPartyDungeon(resources,dungeon,3,seats,2,_=>throw new InvalidDataException("次数耗尽的队员仍进入了异界"));
+        if(exhausted.Error!=173 || exhausted.Seat!=0 || Enter(payer)!=0)
+            throw new InvalidDataException("队长的难度权限不能替代队员个人入场次数");
+        Console.WriteLine($"PASS leader in seat 2 admits seat 0 without personal unlock, exhausted member denied after {quota} entries");
+        run.Life.Count(11,false);
+        if(Score(payer,11,report,99).UnlockedDifficulty!=0 ||
+            run.Life.Rules(dungeon,2,2,resources,store,DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Remaining!=dungeon.CoinByDifficulty[2].Limit-1)
+            throw new InvalidDataException("免费复活也应登记目标，但不得消耗共享付费次数");
+        Console.WriteLine("PASS Otherverse hard clear: individual revival, rank and hit limits, persisted ultimate entry");
+    }
+
     private static async Task RunCases(NativePvfArchive archive,string directory,bool blood,bool fight,bool hell,bool ranking,bool swampOnly)
     {
         using var resources = new NativePvfResources(archive.Path, 1);
@@ -327,7 +414,7 @@ internal static class NativeOrdinaryHellMapSelfTest
         var cases = ranking ? new[]{(3539,(byte)0,"DragonRank")} : hell ? new[]{(36,(byte)0,"SealHunter")} : blood ? new[] { (11006,(byte)4,"BloodTemple"),(11007,(byte)8,"Ultimate") }
             : swampOnly ? new[] { (3500,(byte)0,"ChoiceOne"),(3501,(byte)0,"ChoiceTwo"),(3502,(byte)0,"ChoiceThree") }
             : new[] { (100,(byte)1,"Dale"),(62,(byte)0,"Goblin"),(1,(byte)0,"Practice"),(51,(byte)0,"Hamelin"),(1507,(byte)0,"Cartel"),(206,(byte)0,"RiskCartel"),(3902,(byte)0,"TreeGate"),(3901,(byte)0,"TreeSystem"),
-                (89,(byte)0,"GentDefence"),(200,(byte)0,"RiskKing"),(201,(byte)0,"RiskVilmark"),(202,(byte)0,"RiskScream"),
+                (3700,(byte)0,"TauKingdom"),(3557,(byte)0,"Treasure"),(89,(byte)0,"GentDefence"),(200,(byte)0,"RiskKing"),(201,(byte)0,"RiskVilmark"),(202,(byte)0,"RiskScream"),
                 (203,(byte)0,"RiskNoir"),(204,(byte)0,"RiskGhost"),(205,(byte)0,"RiskLesh"),
                 (40,(byte)0,"Ridge"),(50,(byte)0,"Thief"),
                 (33,(byte)0,"KingsRuins"),(1500,(byte)0,"Vilmark"),(1501,(byte)0,"Scream"),
@@ -426,6 +513,13 @@ internal static class NativeOrdinaryHellMapSelfTest
                     throw new InvalidDataException("Southern Dale open outside both PVF schedules");
                 admissionCase=true;
             }
+            if(id is 3700 or 3557)
+            {
+                var hero=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
+                if(NativeSoloDungeon.CheckEntry(archive,hero,dungeon,2)!=17)
+                    throw new InvalidDataException($"山麓 {id} 缺票应拒绝 17");
+                admissionCase=true;
+            }
             if(admissionCase && dungeon.RequiredItem is {Consume:true} entryPass)
             {
                 var ticket=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(entryPass.Id),entryPass.Count,0);
@@ -441,6 +535,7 @@ internal static class NativeOrdinaryHellMapSelfTest
                     throw new InvalidDataException("深渊测试入场券未入包。");
             }
             var channel = resources.Channels.First(c => c.ChannelId == 11);
+            if(id==62) VerifyRevivalPermission(resources,directory,store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive),channel);
             if(id==104)
             {
                 var owner=store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive);
@@ -530,7 +625,7 @@ internal static class NativeOrdinaryHellMapSelfTest
                 if(!fallen.RecordDeath(1,1000) || fallen.DefeatDue!=null || !fallen.CanRevive(2) ||
                     fallen.ValidateMove(new(0,1,0))!=19 || fallen.RecordDeath(2,12000))
                     throw new InvalidDataException("practice death must block movement but leave revival open without a defeat timer");
-                fallen.Life.Revive(2,false);
+                fallen.Life.Revive(2,false,BitConverter.ToUInt16(client.Seen.Single(p=>p.Class==1 && p.Id==4).Body,9));
                 if(fallen.CanRevive(3) || fallen.ValidateMove(new(0,1,0))==19)
                     throw new InvalidDataException("practice revival did not clear death state");
                 // Lorien has no south exit at (1,0). Use the same connected route as RunLorien.
@@ -804,6 +899,7 @@ internal static class NativeOrdinaryHellMapSelfTest
                             await client.Send(439,[]); await client.ReadUntil(1,439);
                         }
                         int cursor=client.Seen.FindLastIndex(p=>p.Class==0 && p.Id==215);
+                        bool terminalDeath=false;
                         for (int step=0;step<100 && Reload().PendingBlood==null;step++)
                         {
                             await Flush();
@@ -821,12 +917,28 @@ internal static class NativeOrdinaryHellMapSelfTest
                                 using var defeated=new PacketWriter(); defeated.Byte(checked((byte)amount));
                                 for (int i=0;i<amount;i++)
                                 { batch.Byte(); defeated.U16(batch.U16()); batch.Bytes(14); }
+                                if(!terminalDeath && client.Seen.Last(p=>p.Class==0 && p.Id==215).Body[0]==dungeon.BloodMaxRound)
+                                {
+                                    await client.Send(40,[1,0,2,0]);
+                                    var down=(await client.ReadUntil(0,32)).Body;
+                                    if(!down.AsSpan().StartsWith(death.Body.AsSpan(0,3)))
+                                        throw new InvalidDataException("极限祭坛最后一轮阵亡状态未生效");
+                                    terminalDeath=true;
+                                }
                                 await client.Send(255,defeated.ToArray());
                             }
                             await Flush();
                             battleClock.Advance(1000);
                         }
                         var pending=Reload().PendingBlood ?? throw new InvalidDataException("极限祭坛七轮后无奖励凭据");
+                        if(!terminalDeath) throw new InvalidDataException("极限祭坛未覆盖先阵亡后完成末轮");
+                        int beforeLate=client.Seen.Count;
+                        await client.Send(41,death.Body[..2]);
+                        var late=(await client.ReadUntil(1,41)).Body;
+                        if(!late.AsSpan().StartsWith(new byte[]{0,19}) || Reload().Coins!=loaded.Coins-1 ||
+                            client.Seen.Skip(beforeLate).Any(p=>p.Class==0 && p.Id==32))
+                            throw new InvalidDataException($"极限祭坛结算开始后复活应拒绝 19 且不扣币，实际 {Convert.ToHexString(late)} 余额 {Reload().Coins}");
+                        Console.WriteLine("PASS ultimate altar: late coin request after final hit refused without debit or revival");
                         foreach(int delay in new[]{5000,8000,8000}) { battleClock.Advance(delay); await Flush(); }
                         var paidState=Reload();
                         if(paidState.LastBloodPayout!=pending.Run || paidState.BloodRecords[id].Round!=7 ||
@@ -866,6 +978,46 @@ internal static class NativeOrdinaryHellMapSelfTest
             await client.ReadUntil(0, 30);
             if(admissionCase && dungeon.RequiredItem is {Consume:true} paidPass && PassCount(paidPass.Id)!=0)
                 throw new InvalidDataException($"dungeon {id} missing ticket debit");
+            if(id is 3700 or 3557)
+            {
+                if(header.Body[2]!=2 || map!=(id==3700 ? 26000 : 25313) ||
+                    store.EventDungeonOpen(dungeon,resources,new DateTimeOffset(2031,1,1,0,0,0,TimeSpan.Zero)))
+                    throw new InvalidDataException($"山麓 {id} 日程、难度或首图错误 {map}");
+                var boss=((int)header.Body[4],(int)header.Body[5]);
+                var route=NativeRecruitmentSelfTest.RouteToBoss(dungeon.Mazes.Single(m=>m.Index==header.Body[3]),boss);
+                var current=room.Body;
+                while(true)
+                {
+                    var here=((int)current[0],(int)current[1]);
+                    int mark=client.Seen.Count;
+                    foreach(int i in Enumerable.Range(0,current[16]).OrderBy(i=>current[30+16*i]==3))
+                    {
+                        ushort mob=BitConverter.ToUInt16(current,23+16*i);
+                        await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(mob,suppressDrops:true));
+                        if(BitConverter.ToUInt16((await client.ReadUntil(0,38)).Body)!=mob)
+                            throw new InvalidDataException($"山麓 {id} 击杀不同步 {here} UID {mob}");
+                    }
+                    await client.Send(439,[]);await client.ReadUntil(1,439);
+                    if(here==boss)
+                    {
+                        if(!client.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id==31))
+                            throw new InvalidDataException($"山麓 {id} 首领房未通关 {here}");
+                        break;
+                    }
+                    var next=route[here];
+                    await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(next.X,next.Y));
+                    await client.Send(439,[]);await client.ReadUntil(1,439);
+                    var moved=client.Seen.Skip(mark).SingleOrDefault(p=>p.Class==0 && p.Id==29);
+                    if(moved==null || (moved.Body[0],moved.Body[1])!=next)
+                        throw new InvalidDataException($"山麓 {id} 换房失败 {here}→{next}");
+                    current=moved.Body;
+                    await client.Send(37,new byte[8]);await client.ReadUntil(0,30);
+                }
+                if(PassCount(dungeon.RequiredItem!.Value.Id)!=0 ||
+                    store.LoadCharacter(account.Id,role.Id,resources.Templates[job],archive).State.Fatigue!=state.Fatigue)
+                    throw new InvalidDataException($"山麓 {id} 门票或免疲劳结算错误");
+                Console.WriteLine($"PASS hillside {id}: schedule, ticket, fixed difficulty, path, boss and no fatigue");
+            }
             if(swamp)
             {
                 if(store.EventDungeonOpen(dungeon,resources,new DateTimeOffset(2031,1,1,0,0,0,TimeSpan.Zero)))

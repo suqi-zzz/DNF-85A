@@ -39,12 +39,12 @@ internal static class NativeDungeonMetadataSelfTest
             .Where(i=>i.ItemId==id).Sum(i=>i.Count);
         Grant(roles[0].Character,pass.Item,pass.Count);
         var missing=new List<byte>();
-        var denied=store.TryEnterPartyDungeon(resources,dungeon,0,roles,_=>throw new InvalidOperationException(),missing);
+        var denied=store.TryEnterPartyDungeon(resources,dungeon,0,roles,0,_=>throw new InvalidOperationException(),missing);
         Check(denied.Error==27 && missing.SequenceEqual(new byte[]{2,3}) && Count(roles[0].Character,pass.Item)==pass.Count);
         Grant(roles[1].Character,pass.Item,pass.Count);
         foreach(var item in gate.world.ItemConditions) Grant(roles[2].Character,item,(40*dungeon.MinimumRequiredLevel-1800)/100+10);
         missing.Clear();
-        var admitted=store.TryEnterPartyDungeon(resources,dungeon,0,roles,loaded=>{
+        var admitted=store.TryEnterPartyDungeon(resources,dungeon,0,roles,0,loaded=>{
             var scene=NativeSoloDungeon.Load(resources,loaded[0],dungeon,0,members:loaded,hell:true);
             Check(scene.SealCell.HasValue && scene.HellDifficulty>0);
         },missing);
@@ -148,9 +148,9 @@ internal static class NativeDungeonMetadataSelfTest
                 state with {Village=gate.town.Id,Area=gate.area.Id}));sql.ExecuteNonQuery();
             roles.Add(((byte)roles.Count,store.Characters(account.Id).Single()));
         }
-        var small=store.TryEnterPartyDungeon(resources,dungeon,0,roles.Take(2).ToArray(),_=>throw new InvalidOperationException());
+        var small=store.TryEnterPartyDungeon(resources,dungeon,0,roles.Take(2).ToArray(),0,_=>throw new InvalidOperationException());
         Check(small.Error==171);
-        var admitted=store.TryEnterPartyDungeon(resources,dungeon,0,roles,loaded=>{
+        var admitted=store.TryEnterPartyDungeon(resources,dungeon,0,roles,0,loaded=>{
             var scene=NativeSoloDungeon.Load(resources,loaded[0],dungeon,0,false,loaded);
             int level=loaded.Sum(c=>(int)c.Character.Level)/loaded.Length;
             var enemies=scene.Monsters.Values.SelectMany(m=>m).ToArray();
@@ -164,7 +164,7 @@ internal static class NativeDungeonMetadataSelfTest
             var charged=store.FinishDungeonAdmission(role.AccountId,role.Id,resources.Templates[role.Job],archive,dungeon);
             Check(charged.Accepted && NativeDungeonEntryCounts.For(archive).Remaining(charged.Owner.State,id)==0);
         }
-        var denied=store.TryEnterPartyDungeon(resources,dungeon,0,roles,_=>throw new InvalidOperationException());
+        var denied=store.TryEnterPartyDungeon(resources,dungeon,0,roles,0,_=>throw new InvalidOperationException());
         Check(denied.Error==173 && denied.Seat==0);
         Console.WriteLine($"PASS Otherverse {id}: ordered PVF entry limit, minimum party, actual three-member scene, level scaling and exhausted seat");
     }

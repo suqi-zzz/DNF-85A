@@ -8,6 +8,7 @@ internal sealed record ChannelDefinition(int ServerGroup, int ChannelId, string 
     internal bool IntegratedPvp => Environment is >= 0 and <= 16 && ((1u << Environment) & 0x1E700u) != 0;
     internal bool IsPvpSkillTreeChannel => Environment is >= 14 and <= 16;
     internal bool RevisesCharacterLevel => Environment is >= 14 and <= 16;
+    internal int LocalFreeArenaGradeLimit { get; init; }
     internal IReadOnlySet<int> BonusDungeons { get; init; } = new HashSet<int>();
     internal float ClearExperienceRate(int dungeon) => BonusDungeons.Contains(dungeon)
         ? unchecked((byte)ExperienceBonus) / 100f : 0f;

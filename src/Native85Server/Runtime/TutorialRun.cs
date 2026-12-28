@@ -60,7 +60,8 @@ internal sealed class TutorialRoom(int x, int y, int mapId, int seed,
 internal sealed class NativeRevivalState
 {
     internal long? Deadline {get;private set;}
-    internal int Revivals {get;private set;}
+    private readonly HashSet<ushort> _revived=[];
+    internal bool WasRevived(ushort uid)=>_revived.Contains(uid);
     private int _charged;
     private long? _sequence;
     internal bool Die(long sequence,long now,bool blessed,int delay=10000)
@@ -71,15 +72,15 @@ internal sealed class NativeRevivalState
         return true;
     }
     internal bool CanRevive(long sequence)=>Deadline.HasValue && sequence>_sequence;
-    internal void Revive(long sequence,bool charged)
+    internal void Revive(long sequence,bool charged,ushort target)
     {
         _sequence=sequence;
         Deadline=null;
-        Count(charged);
+        Count(target,charged);
     }
-    internal void Count(bool charged)
+    internal void Count(ushort target,bool charged)
     {
-        Revivals++;
+        _revived.Add(target);
         if(charged) _charged++;
     }
     internal (bool Free,int? Remaining) Rules(NativeDungeonDefinition dungeon,byte difficulty,int members,
@@ -184,7 +185,6 @@ internal sealed class TutorialRun : INativeDungeonRun
     // The failure timer checks the party's victory flag again at dispatch.
     // A pending hit can finish the room while its owner is down.
     internal long? DefeatDue => ClearNotificationSent || Scene.Practice ? null : Life.Deadline;
-    internal int Revivals => Life.Revivals;
     internal bool RecordDeath(long sequence,long now,bool blessed=false)=>
         Current.Loaded && !ClearNotificationSent && Life.Die(sequence,now,blessed,Scene.VillageFight ? 3000 : 10000);
     internal bool CanRevive(long sequence)=>Life.CanRevive(sequence);

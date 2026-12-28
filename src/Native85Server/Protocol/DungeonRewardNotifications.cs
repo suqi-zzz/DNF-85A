@@ -76,13 +76,11 @@ internal static class DungeonRewardNotifications
             var state = owner.State with { Money = pair.MoneyAfter, Items = pair.ItemsAfter };
             var rows = new List<byte[]>();
             if (pair.RequestedGold > 0) rows.Add(InventoryPackets.UpdatedSlot(state, new(0, 0, 0)));
-            foreach (var grant in pair.Granted)
-            {
-                var item = pair.ItemsAfter.SingleOrDefault(item => item.Location == "main" && item.Slot == grant.Slot && item.ItemId == grant.ItemId)
-                    ?? throw new InvalidDataException("领奖凭据缺少该次插入后的真实物品快照。");
+            foreach (var item in pair.ItemsAfter.Where(i=>i.ItemSpace==0))
                 rows.Add(InventoryPackets.UpdatedSlot(state, new(0, item.Slot, 0)));
-            }
             if (rows.Count != 0) packets.Add(Update(rows));
+            foreach(var item in pair.ItemsAfter.Where(i=>i.ItemSpace==7))
+                packets.Add(CreatureUpdate(state,item.Slot));
         }
         return packets;
     }
@@ -95,11 +93,20 @@ internal static class DungeonRewardNotifications
         // A queued recovery may be observed after another legitimate inventory
         // change. Reconcile only the affected slots from the current owned
         // state; do not reapply NOTI35's quest additions or old item totals.
-        var slots = receipt.Pairs.SelectMany(pair => pair.Granted.Select(item => item.Slot))
+        var items=receipt.Pairs.SelectMany(pair=>pair.ItemsAfter).ToArray();
+        var slots = items.Where(item=>item.ItemSpace==0).Select(item=>item.Slot)
             .Concat(receipt.Pairs.Any(pair => pair.RequestedGold > 0) ? [0] : Array.Empty<int>()).Distinct().Order().ToArray();
-        if (slots.Length == 0) return [];
-        return [Update(slots.Select(slot => InventoryPackets.UpdatedSlot(current.State, new(0, slot, 0))).ToArray())];
+        var packets=new List<NativePacket>();
+        if(slots.Length!=0) packets.Add(Update(slots.Select(slot => InventoryPackets.UpdatedSlot(current.State, new(0, slot, 0))).ToArray()));
+        foreach(int slot in items.Where(item=>item.ItemSpace==7).Select(item=>item.Slot).Distinct().Order())
+            packets.Add(CreatureUpdate(current.State,slot));
+        return packets;
     }
+
+    private static NativePacket CreatureUpdate(WorldState state,int slot) =>
+        new(0,(ushort)NotificationType.ENUM_NOTIPACKET_UPDATE_ITEM_LIST,
+            state.Items.Any(i=>i.Location=="creature" && i.Slot==slot)
+                ? WorldPackets.CreatureFeedList(state,slot) : InventoryPackets.RemovedSlot(7,slot));
 
     private static NativePacket Update(IReadOnlyList<byte[]> rows)
     {

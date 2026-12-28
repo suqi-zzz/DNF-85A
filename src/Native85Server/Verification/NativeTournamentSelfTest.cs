@@ -326,6 +326,94 @@ internal static class NativeTournamentSelfTest
         Console.WriteLine("PASS escort cart: three PVF dungeons, changed spawn position, stable UID, two consecutive room bootstraps");
     }
 
+    internal static async Task EscortEntry(NativePvfArchive source,string directory)
+    {
+        var template=CharacterTemplates.Load(source)[4];
+        var town=NativeTownCatalog.For(source).Towns[2];
+        var routes=NativeGoldenCommerce.For(source);
+        string path=Path.Combine(directory,"native85.db");
+        var store=new LocalStore(path);
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path}.ToString());
+        db.Open();
+        using var limit=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var trace=new StringWriter();
+        await using var host=new ServerHost(source,directory,trace);
+        var channel=ChannelCatalog.Enabled(source).Single(c=>c.ChannelId==11);
+        foreach(int id in new[]{3054,3056,3057})
+        {
+            var account=store.Login($"escort{id}",20,1);
+            Check(store.Create(account,"Carrier"u8.ToArray().Concat(System.Text.Encoding.ASCII.GetBytes(id.ToString())).ToArray(),template)==0);
+            var role=store.Characters(account.Id).Single();
+            store.SetTutorialFlag(account.Id,role.Id,31);
+            WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,source).State;
+            var original=Load();
+            foreach(int quest in (town.JobPermissions.GetValueOrDefault(role.Job) ?? town.Permission).CompletedQuests)
+                original.ClearedQuests[quest]=1;
+            using var cmd=db.CreateCommand();
+            cmd.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            cmd.Parameters.AddWithValue("$level",routes.Routes[id].Minimum);cmd.Parameters.AddWithValue("$id",role.Id);
+            cmd.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(original with {Village=town.Id}));
+            Check(cmd.ExecuteNonQuery()==2);
+            await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,limit.Token);
+            await client.Login(account.Login);await client.Select();
+            async Task Sync(){await client.Send(439,[]);await client.ReadUntil(1,439);}
+            var move=NativeTownDirectionWireSelfTest.Area(0,5);move[0]=(byte)town.Id;
+            await client.Send(36,move);await Sync();
+            Check(Load() is {Village:2,Area:0});
+            await client.Send(15,[]);await Sync();
+            Check(client.Seen.Any(p=>p.Class==0 && p.Id==27));
+            var d=NativeDungeonCatalog.For(source).Get(id);
+            using var pick=new PacketWriter();pick.U16((ushort)id);pick.Byte((byte)d.FixedDifficulty!.Value);pick.U16(0);
+            await client.Send(16,pick.ToArray());await Sync();
+            if(!client.Seen.Any(p=>p.Class==0 && p.Id==28))
+                throw new InvalidDataException($"赫顿玛尔黄金之路 {id} 进图失败。"+trace.ToString()[^Math.Min(650,trace.GetStringBuilder().Length)..]);
+            await client.Send(37,new byte[8]);var spawn=await client.ReadUntil(0,476);await client.ReadUntil(0,30);
+            await client.Send(546,BitConverter.GetBytes(routes.Default(id).Item));Check((await client.ReadUntil(1,546)).Body[0]==1);
+            await client.ReadUntil(0,479);await client.Send(547,[]);Check((await client.ReadUntil(1,547)).Body[0]==1);
+            await client.ReadUntil(0,480);
+            Check(Load().UsedDungeonEntries[id]==1 && Load().Fatigue==original.Fatigue);
+            Console.WriteLine($"PASS Hendon 2/0 escort {id}: PVF gate, minimum level, free cargo, start, quota and fatigue");
+            int mark=client.Seen.Count;
+            int other=routes.Routes[id].Choices.First(item=>item!=routes.Default(id).Item);
+            await client.Send(546,BitConverter.GetBytes(other));await Sync();
+            var conflict=client.Seen.Skip(mark).Where(p=>p.Id is 480 or 546).ToArray();
+            if(conflict.Length!=2 || conflict[0].Class!=0 || conflict[0].Id!=480 || conflict[1].Id!=546 ||
+                !conflict[1].Body.AsSpan().StartsWith(new byte[]{0,23}) || Load().Money!=original.Money)
+                throw new InvalidDataException($"护送 {id} 发车后选货冲突应先关闭选择窗口再拒绝，实际 {string.Join(',',conflict.Select(p=>p.Id))}");
+            var maze=d.Mazes.First();
+            var scene=NativeDungeonSceneLoader.Load(source,role.Job,d,maze,maze.Starts.First(),maze.Bosses.First(),NativeMapCatalog.For(source));
+            var route=NativeNetworkGlobalTutorialSelfTest.Route(scene);
+            ushort uid=BitConverter.ToUInt16(spawn.Body,1);
+            for(int step=1;step<route.Count;step++)
+            {
+                var from=route[step-1];var to=route[step];
+                byte action=(to.X-from.X,to.Y-from.Y) switch { (1,0)=>0,(-1,0)=>1,(0,1)=>2,(0,-1)=>3,_=>throw new InvalidDataException() };
+                using var moveCart=new PacketWriter();
+                moveCart.U16(uid);moveCart.Byte((byte)to.X);moveCart.Byte((byte)to.Y);moveCart.Zeros(12);moveCart.Byte(action);
+                await client.Send(541,moveCart.ToArray());var echo=await client.ReadUntil(0,476);
+                Check(echo.Body[22]==action && BitConverter.ToUInt16(echo.Body,1)==uid);
+                await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(to.X,to.Y));await client.ReadUntil(0,29);
+                await client.Send(37,new byte[8]);await client.ReadUntil(0,476);await client.ReadUntil(0,30);
+            }
+            await client.Send(548,[73]);var paid=new PacketReader((await client.ReadUntil(0,481)).Body);
+            int gold=routes.Default(id).Value*73/100;
+            Check(paid.I32()==gold && paid.Byte()==73 && paid.U32()!=0);
+            await client.ReadUntil(0,34);await client.ReadUntil(0,35);
+            mark=client.Seen.Count;
+            await client.Send(546,BitConverter.GetBytes(routes.Default(id).Item));
+            await client.Send(547,[]);await client.Send(548,[73]);await Sync();
+            var late=client.Seen.Skip(mark).ToArray();
+            foreach(int command in new[]{546,547})
+                if(!late.Single(p=>p.Class==1 && p.Id==command).Body.AsSpan().StartsWith(new byte[]{0,23}))
+                    throw new InvalidDataException($"护送 {id} 已结算后仍接受 CMD{command}");
+            Check(!late.Any(p=>p.Class==0 && p.Id is 479 or 480 or 481));
+            cmd.CommandText="SELECT COUNT(*) FROM native_mail WHERE receiver_id=$id AND money=$money";
+            cmd.Parameters.AddWithValue("$money",gold);
+            Check((long)cmd.ExecuteScalar()! == 1 && Load().LastEscortReward!=null && Load().UsedDungeonEntries[id]==1);
+            Console.WriteLine($"PASS escort {id}: conflict closes picker, terminal settlement, one {gold} gold mail and no late restart");
+        }
+    }
+
     internal static void EntryCounts(NativePvfArchive source,string directory)
     {
         const string table = "etc/dungeonetc/dungeonincountinfo.etc";

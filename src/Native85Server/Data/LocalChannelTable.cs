@@ -51,6 +51,8 @@ internal static class LocalChannelTable
         Row(54, "channel_info_cname_502", 8, "[none]", 0),
         Row(55, "channel_info_cname_503", 8, "[none]", 0),
         Row(56, "channel_info_cname_504", 8, "[none]", 0),
+        // The VM hosts fair practice in a separate group. Keep the local character and port in Siroco.
+        Row(161, "channel_info_cname_731", 16, "[none]", 0) with {LocalFreeArenaGradeLimit=NativePvpGrades.MaximumDisplayGrade},
         Row(186, "channel_info_cname_171", 19, "[zombie]", 0),
     ]);
 

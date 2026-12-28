@@ -13,7 +13,7 @@ internal sealed record StackableUseResult(LoadedCharacter Loaded, byte Error, bo
     internal bool UsesDisguise { get; init; }
     internal long? ApcPotionUntil { get; init; }
     internal NativeCeraWallet? UpdatedWallet { get; init; }
-    internal (int Item,int Amount)? DPointCredit { get; init; }
+    internal (int Item,NativeCeraWallet Delta)? WalletCredit { get; init; }
 }
 internal sealed record MonsterStackablePickupResult(LoadedCharacter Loaded, byte Error,
     short DestinationSlot, byte NotificationCategory);
@@ -26,20 +26,51 @@ internal sealed record NativeStatusItemResult(LoadedCharacter Owner, byte Error 
 internal sealed partial class LocalStore
 {
     internal NativeStatusItemResult UseStatusItem(int accountId, int characterId,
-        NativePvfResources resources, byte job, short slot, bool pvpSkillTree)
+        NativePvfResources resources, byte job, short slot, bool pvpSkillTree,int? ticketPlace=null,int? expectedItem=null)
     {
         lock (_gate)
         {
             using var db = Open(); using var tx = db.BeginTransaction();
             var owner = LoadCharacter(db, tx, accountId, characterId, resources.Templates[job], resources.Archive);
             var item = owner.State.Items.SingleOrDefault(i => i.Location == "main" && i.Slot == slot);
-            if (item == null || slot > 152) return new(owner);
+            if(expectedItem.HasValue && item?.ItemId!=expectedItem) return new(owner,17);
+            if (item == null || slot > 152) return ticketPlace.HasValue ? new(owner,17) : new(owner);
             var definition = NativeItemCatalog.For(resources.Archive).Get(item.ItemId);
             if (!item.Stackable || !definition.Stackable) return new(owner, 17);
+            var use=NativeStackableUseCatalog.For(resources.Archive).Get(item.ItemId);
+            var ticket=use.LevelTicket;
+            if(ticketPlace.HasValue!=(ticket is {Action:true})) return new(owner,17);
+            if(ticketPlace is int place && (!use.AllowsGeneralServer || use.UsablePlaces.Length!=0 &&
+                !use.UsablePlaces.Contains(place) && !(place==4 && use.UsablePlaces.Contains(1)))) return new(owner,17);
             bool avatarCoin = item.ItemId == 690000301;
             bool guildBook = item.ItemId==690000220 || definition.GuildPowerPrice>0;
             int skillPoints = item.ItemId switch { 1031 => 5, 1038 => 20, _ => 0 };
-            int? experience = avatarCoin || skillPoints != 0 ? null : StatusExperience(definition, owner.Character, resources.GrowthCapsuleItem);
+            int? experience;
+            if(ticket!=null)
+            {
+                if(item.UnlockAtUtc.HasValue || pvpSkillTree) return new(owner,23);
+                int level=owner.Character.Level;
+                byte levelError=ticket.Action ? (byte)3 : (byte)19;
+                if(level<definition.MinimumLevel || level>ticket.Maximum || level>=NativeExperience.MaximumLevel ||
+                    !definition.UsableJobs.Contains(NativeJobIds.AllTag) && !definition.UsableJobs.Contains(job))
+                    return new(owner,levelError);
+                // 0x8542F90 checks the game server type (general=1), not the channel environment.
+                bool standalone=ticket.ServerType==0 && item.ItemId is 10000213 or 10000215;
+                if(ticket.ServerType is not (-1 or 1) && !standalone) return new(owner,99);
+                int amount=1;
+                if(ticket.Range>1)
+                {
+                    var booster=NativeBooster.Read(resources.Archive,definition);
+                    if(booster.Pools.Sum(p=>p.Draws)!=1) return new(owner,levelError);
+                    amount=booster.Draw().Single().Count;
+                    if(amount>ticket.Range) return new(owner,levelError);
+                }
+                int target=ticket.Mode==1 ? amount : Math.Min(NativeExperience.MaximumLevel,level+amount);
+                if(target<=level || target>NativeExperience.MaximumLevel) return new(owner,levelError);
+                experience=NativeCharacterInitialData.LevelExperience(resources.Archive,target)-owner.State.Experience;
+                if(experience<=0) return new(owner,levelError);
+            }
+            else experience = avatarCoin || skillPoints != 0 ? null : StatusExperience(definition, owner.Character, resources.GrowthCapsuleItem);
             if (!guildBook && !avatarCoin && skillPoints == 0 && !experience.HasValue) return new(owner, 17);
             if (!guildBook && !avatarCoin && pvpSkillTree) return new(owner, 19);
             if (definition.MinimumPvpRank > owner.Character.PvpRecord.Grade) return new(owner, 1);
@@ -89,8 +120,8 @@ internal sealed partial class LocalStore
             1034 => 100, 1035 => 1000, 1036 => 10000, 1037 => 100000, 1231 => 1000000, 1232 => 10000000,
             3 or 28 or 42 or 109 or 161 or 162 or 201 or 916 or 960 or 963 or 1031 or >= 1038 and <= 1046
                 or 1204 or 1205 or 1206 or 1247 or 1253 or 3204 or 7101 or 7105 or 7180 or 7181 or 7298
-                or 7958 or 8049 or 8270 or 8271 or 2660171 or 2660172 or 2660232 or 2660396 or 2670008
-                or 2675021 or 2675388 or 10000915 or 690000097 or 690000220 => null,
+                or 7958 or 2660171 or 2660172 or 2660232 or 2660396 or 2670008
+                or 2675021 or 690000220 => null,
             _ when item.GuildPowerPrice > 0 => null, // the guild experience book handler takes precedence
             _ when item.Id == capsule => character.Level >= item.MinimumLevel && character.Level <= 71 ? item.StatusItemValue : null,
             _ when item.GrantsStatusExperience => item.StatusItemValue ?? 0,
@@ -316,13 +347,15 @@ internal sealed partial class LocalStore
             var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns,apcPotionActive);
             if (result.Error == 0)
             {
-                if(result.DPointCredit is var (itemId,points))
+                if(result.WalletCredit is var (itemId,delta))
                 {
                     var wallet=ReadCeraWallet(db,transaction,accountId);
-                    if(wallet.CeraPoint>int.MaxValue-points) return new(loaded,19,false,false,null);
-                    wallet=wallet with { CeraPoint=wallet.CeraPoint+points };
+                    if(wallet.CeraPoint>int.MaxValue-delta.CeraPoint || wallet.Mileage>int.MaxValue-delta.Mileage)
+                        return new(loaded,19,false,false,null);
+                    wallet=wallet with { CeraPoint=wallet.CeraPoint+delta.CeraPoint, Mileage=wallet.Mileage+delta.Mileage };
                     WriteCeraWallet(db,transaction,accountId,wallet);
-                    AddCeraLedger(db,transaction,accountId,$"dpoint:{Guid.NewGuid():N}",new(CeraPoint:points),
+                    string source=delta.Mileage>0 ? "mileage" : "dpoint";
+                    AddCeraLedger(db,transaction,accountId,$"{source}:{Guid.NewGuid():N}",delta,
                         $"event item {itemId}",now.ToUnixTimeSeconds());
                     result=result with {UpdatedWallet=wallet};
                 }
@@ -352,12 +385,19 @@ internal sealed partial class LocalStore
             && request.Slot is not (>= 3 and <= 8)) return Reject(4);
 
         var useDefinition = NativeStackableUseCatalog.For(archive).Get(item.ItemId);
+        if(useDefinition.LevelTicket!=null) return Reject(23);
+        if(request.Action.HasValue && (request.Action!=55 || !useDefinition.UsesActionPacket ||
+            !useDefinition.AllowsGeneralServer || useDefinition.FatigueRecovery==0)) return Reject(23);
         if (useDefinition.IsApcPotion && apcPotionActive) return Reject(7);
-        if (useDefinition.UsablePlaces.Length != 0 && !useDefinition.UsablePlaces.Contains(usablePlace))
-            return Reject(19);
-        if (useDefinition.DPoints>0 && (itemDefinition.StackableType!="[waste]" || item.UnlockAtUtc.HasValue))
+        if (useDefinition.UsablePlaces.Length != 0 && !useDefinition.UsablePlaces.Contains(usablePlace) &&
+            !(request.Action.HasValue && usablePlace==4 && useDefinition.UsablePlaces.Contains(1)))
+            return Reject(request.Action.HasValue ? (byte)23 : (byte)19);
+        // Standalone rule: the original 1999 script has no denomination or action.
+        bool mileage=item.ItemId==1999;
+        if((mileage || request.Argument2==1999) && request.Argument2!=item.ItemId) return Reject(23);
+        if ((mileage || useDefinition.DPoints>0) && (itemDefinition.StackableType!="[waste]" || item.UnlockAtUtc.HasValue))
             return Reject(item.UnlockAtUtc.HasValue ? (byte)213 : (byte)19);
-        if (village && useDefinition.DPoints==0 && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))
+        if (village && !mileage && useDefinition.DPoints==0 && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))
             return Reject(19);
         if (item.Count <= 0) return Reject(23);
 
@@ -373,10 +413,6 @@ internal sealed partial class LocalStore
             if (!learnedRecipes.Contains(recipe.Index)) learnedRecipes = [..learnedRecipes,recipe.Index];
         }
 
-        int fatigueCost = FatigueRecoveryCost(item.ItemId);
-        if (fatigueCost != 0 && (userState != 3 || loaded.State.Fatigue < fatigueCost))
-            return Reject(userState == 3 ? (byte)95 : (byte)19);
-
         long nowSecond = now.ToUnixTimeSeconds();
         if (sessionCooldowns != null && sessionCooldowns.Any(coolTime =>
             coolTime.ItemId == item.ItemId && coolTime.ExpireUtcSecond > nowSecond)) return Reject(19);
@@ -384,6 +420,10 @@ internal sealed partial class LocalStore
             .Where(coolTime => coolTime.ExpireUtcSecond >= nowSecond).ToList();
         if (activeCooldowns.Any(coolTime => coolTime.ItemId == item.ItemId
             && coolTime.ExpireUtcSecond > nowSecond)) return Reject(19);
+
+        int fatigueCost = useDefinition.FatigueRecovery;
+        if (fatigueCost != 0 && (userState != 3 || loaded.State.Fatigue < fatigueCost))
+            return Reject(userState == 3 ? (byte)95 : (byte)19);
 
         var effects = loaded.State.EffectItems;
         if (useDefinition.EffectItemEnabled)
@@ -454,19 +494,10 @@ internal sealed partial class LocalStore
             { StartsRevivalBlessing=item.ItemId is 2600020 or 2680783 or 2749063 or 2749165,
                 SummonsDelilah=item.ItemId==2600154,
                 UsesDisguise=itemDefinition.StackableType=="[disguise]",
-                DPointCredit=useDefinition.DPoints>0 ? (item.ItemId,useDefinition.DPoints) : null,
+                WalletCredit=mileage ? (item.ItemId,new NativeCeraWallet(Mileage:1)) :
+                    useDefinition.DPoints>0 ? (item.ItemId,new NativeCeraWallet(CeraPoint:useDefinition.DPoints)) : null,
                 ApcPotionUntil=useDefinition.IsApcPotion ? nowSecond+useDefinition.CoolTimeMilliseconds/1000 : null };
     }
-
-    private static int FatigueRecoveryCost(int itemId) => itemId switch
-    {
-        7456 => 40,
-        7518 => 10,
-        7644 or 7645 => 6,
-        8079 or 2600026 or 2600413 or 690000094 => 30,
-        8221 => 20,
-        _ => 0
-    };
 
     private static bool IsNativeVillageUseException(int itemId, string stackableType) =>
         stackableType is "[recipe]" or "[disguise]" or "[expert town potion]" or "[creature expitem]"

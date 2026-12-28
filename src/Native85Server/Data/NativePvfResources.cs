@@ -81,6 +81,7 @@ internal sealed class NativePvfResources : IDisposable
     internal NativeOptionRegeneration OptionRegeneration { get; }
     internal NativeEquipmentGradeSamples EquipmentGradeSamples { get; }
     internal NativeAvatarCompoundCatalog AvatarCompounds { get; }
+    internal NativeAvatarRoulette AvatarRoulette { get; }
     internal NativeDisjointMachineRules Machines { get; }
     internal IReadOnlySet<int> RentalEquipment { get; }
     internal NativeDimensionRental DimensionRental { get; }
@@ -206,6 +207,7 @@ internal sealed class NativePvfResources : IDisposable
             OptionRegeneration = new(Archive);
             EquipmentGradeSamples = new(Archive);
             AvatarCompounds = new(Archive);
+            AvatarRoulette = new(Archive);
             Machines = new(Archive);
             DimensionRental = new(Archive,"event/dimensionactivationevent.evt");
             PcRoomRental = new(Archive,"etc/pcbangrentalservice.etc");

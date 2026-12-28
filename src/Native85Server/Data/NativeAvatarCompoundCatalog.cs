@@ -4,8 +4,8 @@ internal sealed record AvatarCompoundRow(int Item, int Value);
 
 internal sealed class AvatarCompoundPart
 {
-    internal AvatarCompoundRow[] Normal = [], Rare = [], UpperRare = [], Ancient = [];
-    internal int RareRate, UpperRate;
+    internal AvatarCompoundRow[] Normal = [], Rare = [], Upper = [], Ancient = [];
+    internal int RareRate, UpperRate, Clone;
 }
 
 internal sealed class AvatarCompoundGrade(int grade)
@@ -44,7 +44,7 @@ internal sealed class NativeAvatarCompoundCatalog
                 case "[master bind cube rate bonus]": MasterBonus = Rate(); break;
             }
         }
-        const string index = "etc/compoundavatar.etc";
+        const string index = "etc/tw_compoundavatar.etc";
         var files = NativeCharacterInitialData.Index(archive,index);
         if (files.Count != NativeJobIds.Count) throw new InvalidDataException(index);
         foreach (var file in files.Values) ReadJob(archive,"etc/"+file);
@@ -102,6 +102,7 @@ internal sealed class NativeAvatarCompoundCatalog
                 case "[upper grade]": current.UpperGrade = Number(); continue;
                 case "[rare rate]":
                 case "[upper rare rate]":
+                case "[clone rare avatar info]":
                     while (at < tokens.Count && tokens[at] is { Type:7, Text:{ } partName })
                     {
                         at++;
@@ -109,7 +110,8 @@ internal sealed class NativeAvatarCompoundCatalog
                         if (slot < 0) throw new InvalidDataException(path);
                         int rate = Number();
                         if (tag == "[rare rate]") current.Parts[slot].RareRate = rate;
-                        else current.Parts[slot].UpperRate = rate;
+                        else if(tag=="[upper rare rate]") current.Parts[slot].UpperRate = rate;
+                        else current.Parts[slot].Clone = rate;
                     }
                     continue;
             }
@@ -128,9 +130,10 @@ internal sealed class NativeAvatarCompoundCatalog
                 var part = current.Parts[i];
                 if (tag == $"[{Parts[i]} avatar]")
                 {
-                    part.Normal = Counted();
+                    // The TW importer (0x80A2DD0) stores pools at +124, +404 and +244.
                     part.Rare = Counted();
-                    part.UpperRare = ToNextTag();
+                    part.Normal = Counted();
+                    part.Upper = ToNextTag();
                     break;
                 }
                 if (tag == $"[{Parts[i]} rare avatar]") { part.Ancient = ToNextTag(); break; }

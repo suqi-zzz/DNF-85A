@@ -57,6 +57,50 @@ internal static class NativeDungeonClearStoreSelfTest
                 "the actual four-second deadline commits and publishes server-assigned normal cards");
         }
 
+        {
+            var drops=NativeItemDropCatalog.For(archive);
+            int level=NativeDungeonCatalog.For(archive).Get(3501).BasisLevel;
+            var artifacts=Enumerable.Range(0,6).SelectMany(r=>drops.ClearPool(2,r,level).Rows)
+                .Where(row=>row.Item.Type is "[artifact red]" or "[artifact blue]" or "[artifact green]").ToArray();
+            Check(artifacts.Length>0,"swamp clear pool includes creature artifacts");
+            var item=factory.CreateDefault(catalog.Get(artifacts[0].Item.Id),1,0);
+            Console.WriteLine($"Swamp level {level} equipment pool has {artifacts.Length} artifacts, testing {item.ItemId}");
+            var pet=Create("PetCard",1000);
+            var feed=factory.CreateDefault(catalog.Get(24),2,0);
+            var material=factory.CreateDefault(catalog.Get(3037),1,140);
+            SetState(pet.Path,pet.Role,pet.Role.State with {Items=[..pet.Role.State.Items,material]});
+            var entries=Input(pet);
+            entries[0]=entries[0]! with {Normal=new(26,item),Paid=new(7,feed),PaidCost=0};
+            Prepare(pet,entries);
+            Advance(pet,NativeDungeonCardOperation.ScoreScroll);
+            Advance(pet,NativeDungeonCardOperation.Rights);
+            Advance(pet,NativeDungeonCardOperation.Select,selection:new(0,0));
+            Advance(pet,NativeDungeonCardOperation.Select,selection:new(1,0));
+            Sql(pet.Path,"CREATE TRIGGER pet_abort BEFORE INSERT ON native_dungeon_reward_receipts BEGIN SELECT RAISE(ABORT,'pet reward'); END");
+            Check(SqlRejected(()=>Pay(pet)) && Reload(pet).State.Money==1000 &&
+                !Reload(pet).State.Items.Any(i=>i.Location=="creature"),"failed receipt rolls back gold and both creature grants");
+            Sql(pet.Path,"DROP TRIGGER pet_abort");
+            var granted=Pay(pet);
+            var actual=Reload(pet);
+            Check(actual.State.Items.Contains(material),"same-numbered main slot remains unchanged");
+            Check(actual.State.Money==1033 && actual.State.Items.Single(i=>i.ItemId==item.ItemId) ==
+                item with {Location="creature",Slot=140} && actual.State.Items.Single(i=>i.ItemId==24) ==
+                feed with {Location="creature",Slot=189},"artifact and feed go to the correct creature bag pages");
+            var updates=DungeonRewardNotifications.Payout(granted,pet.Account.Id,pet.Role.Character.Id);
+            Check(updates.All(p=>p.Id==14) && updates.Select(p=>p.Body[0]).SequenceEqual(new byte[]{0,7,0,7}) &&
+                updates[1].Body.SequenceEqual(WorldPackets.CreatureFeedList(actual.State,140)) &&
+                updates[3].Body.SequenceEqual(WorldPackets.CreatureFeedList(actual.State,189)),"separate money and creature grant packets");
+            var later=actual with {State=actual.State with {Items=actual.State.Items.Where(i=>i.ItemId!=item.ItemId).ToArray()}};
+            var recovered=DungeonRewardNotifications.ReconcileRecoveredPayout(granted,later);
+            Check(recovered.Count==3 && recovered[0].Body[0]==0 && recovered[1].Body.SequenceEqual(InventoryPackets.RemovedSlot(7,140)) &&
+                recovered[2].Body.SequenceEqual(updates[3].Body),"recovery reconciles present and vacant creature slots");
+            Check(!Pay(pet).Applied && Reload(pet).State.Money==1033 &&
+                Reload(pet).State.Items.Single(i=>i.ItemId==24).Count==2,"creature card replay cannot duplicate items");
+            var fullArtifacts=pet.Role.State with {Items=Enumerable.Range(140,49).Select(slot=>item with {Location="creature",Slot=slot}).ToArray()};
+            Check(new NativeCardReward(26,item).Preview(fullArtifacts,catalog) is {Gold:26,Item:null},
+                "a full artifact page preserves gold and never spills into the main bag");
+            Console.WriteLine("PASS creature card: mixed bags, rollback, replay, full page, late recovery and slot collision");
+        }
         foreach(bool automatic in new[]{false,true})
         {
             var champion=Create(automatic ? "ChampTime":"ChampPick",1000);
