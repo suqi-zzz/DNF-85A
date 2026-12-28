@@ -26,7 +26,7 @@ if (Test-Path -LiteralPath '_tmp/.running') { Get-Content -LiteralPath '_tmp/.ru
 | 项目 | 接手依据 |
 |---|---|
 | 主工作区 | `D:\Users\苏柒\Documents\Codex\DNF 85A`，主工程 `src/Native85Server/Native85Server.csproj`，.NET 10，Windows x64 |
-| 发布与部署 | [v1.0.10](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.10)，提交 `eecd9fbf5354392bee30ca70bc47788d400f7ef2`。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
+| 发布与部署 | [v1.0.11](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.11)，服务端提交 `390af11c402e6c6c3ab61fdd5a59a371e8dce8c3`。ZIP SHA-256 为 `6FB51982598FE27E485C5CB9826D944EDEE6D19D94E88F9012896DDA2C34C79C`。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
 | 正式目录 | `D:\网单\DNF\85A\DNF\Server` 与同级 `Run`。正式存档 `Server/Data/native85.db`，日志 `Server/logs/server.log`。这些路径仅供本机定位，禁止写入业务代码 |
 | 当前资源 | 只用日常 `Run/Script.pvf`，本次发布验证 SHA-256 为 `866CC9D922740D0582D0D1CE950EEBD80240EB14CD23CA43F50F6329EA6B95B7`。每次重算，旧测试副本可能不同 |
 | 当前配套参考 | `D:\网单\DNF\85A\85A虚拟机版本\85A汉化客户端(再次伟大)\df_game_r`，本次核对 SHA-256 为 `C9AAF13C8BA3C2A3896347402DFE7D3FDB62D451AE21ACA97014610FAF232F68`。同目录 PVF 与日常 Run 一致。参考时用独立副本，保留原件 |
@@ -37,7 +37,7 @@ if (Test-Path -LiteralPath '_tmp/.running') { Get-Content -LiteralPath '_tmp/.ru
 
 - 以当前用户指示为准。保留原版客户端，游戏窗口由用户操作。新增或替换客户端 DLL 前说明文件、用途、必要性及影响，得到用户确认后再操作。客户端 PVF 也只在任务需要且获准时备份后修改。
 - 频道按服务端固定表维护，10 线龙之路保持关闭。其他可配置规则从当前 PVF 或已核实的业务入口读取。不得伪造数据、返回空成功、套用其他代协议或把本机路径写死。
-- 本轮“提交、部署、发布”的授权已用于 v1.0.10。后续提交、推送、改正式环境和发布按用户当次授权执行。推送 `main` 的服务端变更可能由 [GitHub Actions](../../.github/workflows/build-windows.yml) 自动发布，切勿用推送测试补丁。
+- 本轮“提交、部署、发布”的授权已用于 v1.0.11。后续提交、推送、改正式环境和发布按用户当次授权执行。推送 `main` 的服务端变更可能由 [GitHub Actions](../../.github/workflows/build-windows.yml) 自动发布，切勿用推送测试补丁。
 
 ## 3. 分工与并发
 
