@@ -26,10 +26,10 @@ if (Test-Path -LiteralPath '_tmp/.running') { Get-Content -LiteralPath '_tmp/.ru
 | 项目 | 接手依据 |
 |---|---|
 | 主工作区 | `D:\Users\苏柒\Documents\Codex\DNF 85A`，主工程 `src/Native85Server/Native85Server.csproj`，.NET 10，Windows x64 |
-| 发布与部署 | [v1.0.11](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.11)，服务端提交 `390af11c402e6c6c3ab61fdd5a59a371e8dce8c3`。ZIP SHA-256 为 `C805C5320CC3FB6433CEAC4B373A81A0935BBFF07B57BD139B1DCDD55F9EC617`。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
+| 发布与部署 | [v1.0.12](https://github.com/suqi-zzz/DNF-85A/releases/tag/v1.0.12)，服务端提交 `797bcccb33ed4b57d50713ec7cb5dc7609d4e72f`。ZIP SHA-256 为 `98C2F2AF1ED5A47F92214054AE53488D1C9C4EAB0ED8C8CEE31D250A4D8269C6`。本次未部署，日常服仍为 v1.0.10。后续以实际 HEAD、发布页及正式服 VERSION.txt 为准 |
 | 正式目录 | `D:\网单\DNF\85A\DNF\Server` 与同级 `Run`。正式存档 `Server/Data/native85.db`，日志 `Server/logs/server.log`。这些路径仅供本机定位，禁止写入业务代码 |
-| 当前资源 | 只用日常 `Run/Script.pvf`，本次发布验证 SHA-256 为 `866CC9D922740D0582D0D1CE950EEBD80240EB14CD23CA43F50F6329EA6B95B7`。每次重算，旧测试副本可能不同 |
-| 当前配套参考 | `D:\网单\DNF\85A\85A虚拟机版本\85A汉化客户端(再次伟大)\df_game_r`，本次核对 SHA-256 为 `C9AAF13C8BA3C2A3896347402DFE7D3FDB62D451AE21ACA97014610FAF232F68`。同目录 PVF 与日常 Run 一致。参考时用独立副本，保留原件 |
+| 当前资源 | 只用日常 `Run/Script.pvf`，本次发布验证 SHA-256 为 `8ED943FFDB6286B1FB9A42BE3A6B124094EDC6C1E0F1ED563DF2187DB78F5D08`。每次重算，旧测试副本可能不同 |
+| 当前配套参考 | `D:\网单\DNF\85A\85A虚拟机版本\85A汉化客户端(再次伟大)\df_game_r`，本次核对 SHA-256 为 `E1C483D81AF89F22B2A3A1313BA718FA987DD0139D839B05A8F7869593FE5F76`。参考时用独立副本，保留原件 |
 | 历史分析副本 | `_tmp/player-feedback-20261209/paired-game.elf` 的 SHA-256 为 `5F47F3C76D7DDEB406BE0946BC0790B3612B4F11B0F95247547A798C0F29297B`。旧记录中基于此文件的函数地址和行为需在当前配套版本重新核验。镜像内未同步的程序与旧 PVF 禁用作当前基线 |
 | 其他证据 | `reference/85A-native-source/DOF-TAIWAN-SERVER-main/df_game_r/src` 只读。结合实际 EXE 的读写函数和配套服务端校验。记录分析文件摘要、函数地址、适用版本。A21 仅作历史参考 |
 | 本机测试与备份 | `_tmp/manual-crash-20261214/Server/Data` 是 Berserk20 隔离档。正式服升级前备份在 `_tmp/release-eecd9fb/backup-v1.0.8/`。两者不可互换，备份版本低于当前版本 |
@@ -37,7 +37,7 @@ if (Test-Path -LiteralPath '_tmp/.running') { Get-Content -LiteralPath '_tmp/.ru
 
 - 以当前用户指示为准。保留原版客户端，游戏窗口由用户操作。新增或替换客户端 DLL 前说明文件、用途、必要性及影响，得到用户确认后再操作。客户端 PVF 也只在任务需要且获准时备份后修改。
 - 频道按服务端固定表维护，10 线龙之路保持关闭。其他可配置规则从当前 PVF 或已核实的业务入口读取。不得伪造数据、返回空成功、套用其他代协议或把本机路径写死。
-- 本轮“提交、部署、发布”的授权已用于 v1.0.11。后续提交、推送、改正式环境和发布按用户当次授权执行。推送 `main` 的服务端变更可能由 [GitHub Actions](../../.github/workflows/build-windows.yml) 自动发布，切勿用推送测试补丁。
+- v1.0.12 已按用户授权提交、发布并同步新版 DNFServer.dll 的构建来源。后续提交、推送、改正式环境和发布按用户当次授权执行。推送 `main` 的服务端变更可能由 [GitHub Actions](../../.github/workflows/build-windows.yml) 自动发布，切勿用推送测试补丁。
 
 ## 3. 分工与并发
 
