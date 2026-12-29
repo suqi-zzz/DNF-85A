@@ -145,6 +145,9 @@ internal static class NativeDeathTowerWireSelfTest
         await client.Send(37, new byte[8]); await client.ReadUntil(1,37); await client.ReadUntil(0,30);
         if(!settlement)
         {
+            await NativeRevivalPotionSelfTest.GrantAndUse(client,store,role,template,settings.Archive,2600020,19);
+            await NativeRevivalPotionSelfTest.GrantAndUse(client,store,role,template,settings.Archive,6501,0);
+            Console.WriteLine("PASS death tower: restricted blessing retained, tower consumable accepted");
             using var grant=db.CreateCommand();
             grant.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
             grant.Parameters.AddWithValue("$account",account.Id);grant.ExecuteNonQuery();

@@ -62,7 +62,7 @@ internal static class WorldPackets
         // sub_5A9EA0 attaches its actor to the actual town scene.
         foreach (var packet in TownAreaEntry(loaded, uid, town, visibleValues)) packets.Add(packet);
         Noti(NotificationType.ENUM_NOTIPACKET_EXPAND_EQUIPSLOT_INFO,ExpandedEquip(uid, s, display, archive));
-        using(var w=new PacketWriter()){w.I32(s.ClearedQuests.Length);w.Bytes(s.ClearedQuests);Noti(NotificationType.ENUM_NOTIPACKET_CLEAR_QUEST_LIST,w.ToArray());}
+        Noti(NotificationType.ENUM_NOTIPACKET_CLEAR_QUEST_LIST,QuestPackets.Completions(s));
         Noti(NotificationType.ENUM_NOTIPACKET_ACCEPTABLE_QUEST_LIST, QuestPackets.AcceptableList(loaded, quests));
         Noti(NotificationType.ENUM_NOTIPACKET_DUNGEON_PERMISSION, DungeonResultPackets.Permissions(s.DungeonPermissions ?? []));
         if (pvpRooms != null) Noti(NotificationType.ENUM_NOTIPACKET_PVP_ROOM_INFO, pvpRooms);

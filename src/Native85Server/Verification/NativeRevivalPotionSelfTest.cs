@@ -8,6 +8,21 @@ namespace Native85Server.Verification;
 
 internal static class NativeRevivalPotionSelfTest
 {
+    internal static async Task GrantAndUse(Client client,LocalStore store,LocalCharacter role,CharacterTemplate template,
+        NativePvfArchive archive,int item,byte error)
+    {
+        var stock=store.PickupMonsterStackable(role.AccountId,role.Id,template,archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(archive).Get(item),1,0));
+        if(stock.Error!=0) throw new InvalidDataException($"发放 {item} 失败 {stock.Error}");
+        ushort slot=(ushort)stock.DestinationSlot;
+        using var use=new PacketWriter();use.U16(slot);use.Byte(0);use.I32(1);use.I32(item);use.I32(0);
+        await client.Send(44,use.ToArray());
+        var answer=(await client.ReadUntil(1,44)).Body;
+        if(!answer.AsSpan().StartsWith(StackableUsePackets.Result(new(slot,0,1,item,0),error)) ||
+            store.LoadCharacter(role.AccountId,role.Id,template,archive).State.Items.Any(i=>i.ItemId==item)!=(error!=0))
+            throw new InvalidDataException($"使用 {item} 应为 {error}，实际 {Convert.ToHexString(answer)}");
+    }
+
     internal static async Task Run(NativePvfArchive source,string directory)
     {
         const int potion=2600020;

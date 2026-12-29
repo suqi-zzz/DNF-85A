@@ -20,7 +20,11 @@ internal sealed record NativeStackableRecovery(
     int Duration,
     NativeStackableRecoveryTarget Target);
 
-internal sealed record NativeLevelTicket(int Maximum,int Range,int Mode,int ServerType,bool Action);
+internal enum LevelTicketQuests { None, CurrentEpicAndCommon, EpicThroughTarget }
+internal sealed record NativeLevelTicket(int Maximum,int Range,int Mode,int ServerType,bool Action)
+{
+    internal LevelTicketQuests Quests { get; init; }
+}
 
 internal sealed record NativeStackableUseDefinition(
     int ItemId,
@@ -75,6 +79,21 @@ internal sealed class NativeStackableUseCatalog
             string resource = "stackable/" + relative.Replace('\\', '/');
             var tokens = _archive.Tokens(resource);
             var definition = Parse(tokens, itemId, resource);
+            if(definition.LevelTicket is {Action:true} ticket)
+            {
+                string Text(string tag)
+                {
+                    int at=NativePvfSections.FindUnique(tokens,resource,tag)+1;
+                    return System.Text.Encoding.GetEncoding(950).GetString(NativeScriptStrings.ReadText(_archive,tokens,ref at,resource).Span);
+                }
+                // Some enhanced vouchers share the localized name but only have an explain_<id> placeholder.
+                string explanation=Text("[explain]");
+                var quests=ticket.Mode==1 && explanation.Contains("史詩任務") && explanation.Contains("自動完成")
+                    ? LevelTicketQuests.EpicThroughTarget
+                    : ticket.Mode!=1 && ticket.Range==1 && Text("[name]")=="強化的1級升級券"
+                        ? LevelTicketQuests.CurrentEpicAndCommon : LevelTicketQuests.None;
+                definition=definition with {LevelTicket=ticket with {Quests=quests}};
+            }
             // These event consumables encode their denomination only in the localized name.
             if (itemId is 690000428 or 690000461 or 690000462 or 690000658)
             {

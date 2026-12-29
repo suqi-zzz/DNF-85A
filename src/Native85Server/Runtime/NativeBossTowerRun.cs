@@ -19,6 +19,7 @@ internal sealed class NativeBossTowerRun
         ? new(Dungeon.Id,Floor.Stage,0,true,_run) : null;
     internal DeathTowerFinish? Defeat(long sequence) => sequence>_lastSequence && LoadingDue==null && ResultDue==null && !Paid
         ? new(Dungeon.Id,Floor.Stage,0,false,_run) : null;
+    internal void CommitBlessedRevival(long sequence) => _lastSequence=sequence;
     internal void Finish(long now) => ResultDue=now+5000;
     internal void MarkPaid() { Paid=true;ResultDue=null; }
 

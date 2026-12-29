@@ -522,7 +522,7 @@ internal sealed partial class LocalStore
         return (owner with { State = state }, replenished.Slot);
     }
 
-    internal sealed record GmItemGrant(LoadedCharacter Owner,byte Space,int[] Slots,bool Mailed=false);
+    internal sealed record GmItemGrant(LoadedCharacter Owner,byte Space,int[] Slots,bool Mailed=false,NativePremiumTime? Contract=null);
     internal GmItemGrant GmAddItem(LocalCharacter role,
         NativePvfResources resources, int itemId, bool dirty)
     {
@@ -533,6 +533,12 @@ internal sealed partial class LocalStore
         if (!catalog.Contains(itemId)) return new(owner, 0, []);
         var item = catalog.Get(itemId);
         if (item.Avatar != null || dirty && (item.Stackable || item.InventoryCategory != 1)) return new(owner, 0, []);
+        if(itemId==48)
+        {
+            var benefit=ActivateDiscountCard(db,tx,role.AccountId,resources.Archive,_clock.GetUtcNow().ToUnixTimeSeconds());
+            tx.Commit();
+            return new(owner,0,[],Contract:benefit);
+        }
         int count = item.Stackable ? Math.Min(100, item.StackLimit) : 1;
         var state = owner.State;
         if(itemId==2)

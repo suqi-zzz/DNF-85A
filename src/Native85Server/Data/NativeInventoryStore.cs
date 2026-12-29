@@ -13,6 +13,7 @@ internal sealed record StackableUseResult(LoadedCharacter Loaded, byte Error, bo
     internal bool UsesDisguise { get; init; }
     internal long? ApcPotionUntil { get; init; }
     internal NativeCeraWallet? UpdatedWallet { get; init; }
+    internal NativePremiumTime? DiscountCard {get;init;}
     internal (int Item,NativeCeraWallet Delta)? WalletCredit { get; init; }
 }
 internal sealed record MonsterStackablePickupResult(LoadedCharacter Loaded, byte Error,
@@ -101,6 +102,8 @@ internal sealed partial class LocalStore
             {
                 int value = owner.Character.Level == NativeExperience.MaximumLevel ? 0 : experience!.Value;
                 updated = NativeExperience.Add(updated, Math.Max(0, value), resources.Templates[job], resources.Archive);
+                if(ticket is {Quests:not LevelTicketQuests.None})
+                    updated=resources.Quests.CompleteTicketQuests(owner,updated,ticket.Quests,resources.QuestRewards);
                 result = new(updated, Status: 1, Value: value, SpGain: unchecked((ushort)(updated.State.Sp - state.Sp)),
                     SfpGain: unchecked((ushort)(updated.State.Sfp - state.Sfp)));
             }
@@ -333,10 +336,20 @@ internal sealed partial class LocalStore
         }
     }
 
+    private static NativePremiumTime ActivateDiscountCard(SqliteConnection db,SqliteTransaction tx,int account,
+        NativePvfArchive archive,long now)
+    {
+        var catalog=NativeCeraCatalog.For(archive);
+        if(!catalog.Contracts.TryGetValue(48,out var card) || card.DiscountPercent==0 || !card.SupportsCheckout)
+            throw new InvalidDataException("物品 48 缺少有效的商城优惠比例或期限");
+        return ActivateContract(db,tx,account,card,now,1,catalog.RestrictCodes.GetValueOrDefault(card.TargetItem));
+    }
+
     internal StackableUseResult UseStackable(int accountId, int characterId, CharacterTemplate template,
         NativePvfArchive archive, NativeStackableUseRequest request,
         int userState, int usablePlace, bool village, DateTimeOffset now,
-        IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns = null, bool apcPotionActive = false)
+        IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns = null, bool apcPotionActive = false,
+        NativeDungeonDefinition? restrictedRoom=null)
     {
         lock (_gate)
         {
@@ -344,7 +357,17 @@ internal sealed partial class LocalStore
             var loaded = LoadCharacter(db, transaction, accountId, characterId, template, archive);
             if (userState is not (3 or 5 or 6 or 7 or 8 or 10 or 12))
                 return new(loaded, 19, false, false, null);
-            var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns,apcPotionActive);
+            if(request.ItemSpace==0 && loaded.State.Items.FirstOrDefault(i=>i.Location=="main" && i.Slot==request.Slot) is {ItemId:48} card)
+            {
+                if(userState!=3 || request.Action.HasValue || request.Argument2!=48 || card.UnlockAtUtc.HasValue)
+                    return new(loaded,19,false,false,null);
+                var term=ActivateDiscountCard(db,transaction,accountId,archive,now.ToUnixTimeSeconds());
+                var state=loaded.State with {Items=loaded.State.Items.Where(i=>i!=card || card.Count>1)
+                    .Select(i=>i==card ? i with {Count=i.Count-1}:i).ToArray()};
+                SaveWorldAndItems(db,transaction,characterId,state);transaction.Commit();
+                return new(loaded with {State=state},0,false,false,null){DiscountCard=term};
+            }
+            var result = PlanStackableUse(loaded, archive, request, userState, usablePlace, village, now, sessionCooldowns,apcPotionActive,restrictedRoom);
             if (result.Error == 0)
             {
                 if(result.WalletCredit is var (itemId,delta))
@@ -368,7 +391,8 @@ internal sealed partial class LocalStore
 
     private static StackableUseResult PlanStackableUse(LoadedCharacter loaded, NativePvfArchive archive,
         NativeStackableUseRequest request, int userState, int usablePlace, bool village,
-        DateTimeOffset now, IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns,bool apcPotionActive=false)
+        DateTimeOffset now, IReadOnlyList<WorldCoolTimeItem>? sessionCooldowns,bool apcPotionActive=false,
+        NativeDungeonDefinition? restrictedRoom=null)
     {
         StackableUseResult Reject(byte error) => new(loaded, error, false, false, null);
         bool creatureBag = request.ItemSpace == 7;
@@ -378,6 +402,8 @@ internal sealed partial class LocalStore
         var location = creatureBag ? "creature" : "main";
         var item = loaded.State.Items.SingleOrDefault(entry => entry.Location == location && entry.Slot == request.Slot);
         if (item == null) return Reject(23);
+        // CMD44 right-click carries the item number. CMD513 and internal shortcut uses have different arguments.
+        if(!creatureBag && request.Action==null && request.Argument2>0 && request.Argument2!=item.ItemId) return Reject(23);
         var itemDefinition = NativeItemCatalog.For(archive).Get(item.ItemId);
         if (!itemDefinition.Stackable || !item.Stackable) return Reject(23);
         if (creatureBag && (item.ItemId != 24 || itemDefinition.StackableType != "[feed]")) return Reject(19);
@@ -386,6 +412,17 @@ internal sealed partial class LocalStore
 
         var useDefinition = NativeStackableUseCatalog.For(archive).Get(item.ItemId);
         if(useDefinition.LevelTicket!=null) return Reject(23);
+        // DisPatcher_UseStack and CDeathTower::handleUseStackable have distinct tower allowlists.
+        if(restrictedRoom?.Tournament!=null)
+        {
+            if(useDefinition.IsApcPotion) return Reject(255);
+        }
+        else if(restrictedRoom is {LimitsTowerConsumables:true} && item.ItemId is not (10 or 24 or 51 or 2660234))
+        {
+            bool allowed=restrictedRoom.DeathTowerMaps.Count>0
+                ? item.ItemId is >=6500 and <=6999 : item.ItemId is 10086505 or 10086507;
+            if(!allowed) return Reject(19);
+        }
         if(request.Action.HasValue && (request.Action!=55 || !useDefinition.UsesActionPacket ||
             !useDefinition.AllowsGeneralServer || useDefinition.FatigueRecovery==0)) return Reject(23);
         if (useDefinition.IsApcPotion && apcPotionActive) return Reject(7);
@@ -394,7 +431,7 @@ internal sealed partial class LocalStore
             return Reject(request.Action.HasValue ? (byte)23 : (byte)19);
         // Standalone rule: the original 1999 script has no denomination or action.
         bool mileage=item.ItemId==1999;
-        if((mileage || request.Argument2==1999) && request.Argument2!=item.ItemId) return Reject(23);
+        if(mileage && request.Argument2!=item.ItemId) return Reject(23);
         if ((mileage || useDefinition.DPoints>0) && (itemDefinition.StackableType!="[waste]" || item.UnlockAtUtc.HasValue))
             return Reject(item.UnlockAtUtc.HasValue ? (byte)213 : (byte)19);
         if (village && !mileage && useDefinition.DPoints==0 && !IsNativeVillageUseException(item.ItemId, itemDefinition.StackableType))

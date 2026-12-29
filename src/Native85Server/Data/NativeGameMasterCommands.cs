@@ -251,8 +251,10 @@ internal sealed class NativeGameMasterCommands
             if(op==NativeGmOperation.StartEvent)
             {
                 int args=words.Length-length;
-                return args is >=1 and <=3 && int.TryParse(words[length],NumberStyles.None,CultureInfo.InvariantCulture,out amount)
-                    && (args<2 || int.TryParse(words[length+1],NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out second))
+                if(args is <1 or >3 || !int.TryParse(words[length],NumberStyles.None,CultureInfo.InvariantCulture,out amount)) return false;
+                if(amount==8 && args==1) second=100; // CPCRoomBurningEvent::StartEvent() without Word_Param.
+                return (args<2 || int.TryParse(words[length+1],NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out second))
+                    && (amount is not (8 or 24) || second is >=0 and <=ushort.MaxValue)
                     && (args<3 || int.TryParse(words[length+2],NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out third));
             }
             if (op == NativeGmOperation.AddSkill && words.Length-length==2 && words[length]=="all")

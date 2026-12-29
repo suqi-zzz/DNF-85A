@@ -97,6 +97,55 @@ internal static class NativeRentalSelfTest
                 throw new InvalidDataException("网吧权益重登后 20 级租赁失败");
         }
         Console.WriteLine("PASS spaced PC entitlement: GM mode, exact argument, relog and level 20 weapon");
+        store.GmSetLevel(pcRole,25,resources);
+        if(store.PickupMonsterGold(pcAccount.Id,pcRole.Id,template,source,1).Error!=0)
+            throw new InvalidDataException("网吧租赁契约测试发放金币失败");
+        var purchase=store.BuyCeraItems(pcAccount.Id,pcRole.Id,template,resources.Archive,
+            new(0,0,[],[new(0,0,30050,[],[])]),"rental-overequip",clock.GetUtcNow());
+        if(purchase.ActivatedContracts.Single().Type!=22) throw new InvalidDataException("商城 30050 未激活霸王契约");
+        await using(var contracted=await NativeNetworkRecoverySelfTest.Client.Connect(host,pcChannel,limit.Token))
+        {
+            await contracted.Login(pcAccount.Login);await contracted.Select();
+            async Task RentWeapon(int expected)
+            {
+                await contracted.Send(491,[1,1,0,0]);
+                var response=(await contracted.ReadUntil(1,491)).Body;
+                var gear=ReadPc().State.Items.Single(i=>i.RentalType==1);
+                if(response[0]!=1 || gear.ItemId!=expected)
+                    throw new InvalidDataException($"25 级网吧租赁按契约应得 {expected}，实际 {gear.ItemId}");
+            }
+            await RentWeapon(27165);
+            const string premium="etc/premiumlist_new.etc";
+            var rows=source.Tokens(premium);
+            int type22=Enumerable.Range(0,rows.Count-1).Single(i=>rows[i].Text=="[type]" && rows[i+1].Integer==22);
+            int over=Enumerable.Range(type22,rows.Count-type22).First(i=>rows[i].Text=="[over equipinfo]");
+            string revised=Path.Combine(directory,"rental-limits.pvf");
+            NativePvfFixture.Write(source,revised,new Dictionary<string,byte[]> {
+                [file]=raw,[premium]=NativePvfFixture.ChangeToken(source,premium,rows[over+3],2)});
+            File.Move(revised,live,true);
+            await RentWeapon(27164);
+            if(ReadPc().Character.ContractEquipmentLevels!["[weapon]"]!=5)
+                throw new InvalidDataException("旧快照的穿戴等级发生变化");
+            Console.WriteLine("PASS rental: 25 plus 5 selects level 30, live plus 2 selects level 20, old snapshot unchanged");
+            var schedule=new Dictionary<string,byte[]>{[file]=raw};
+            int tomorrow=(int)clock.GetUtcNow().ToOffset(TimeSpan.FromHours(8)).AddDays(1).DayOfWeek;
+            int boundary=Enumerable.Range(over,rows.Count-over).First(i=>rows[i].Text=="[type]");
+            var bytes=source.Read(premium);
+            int cut=rows[boundary].SourceOffset;
+            var weekday=NativePvfFixture.EnsureString(source,schedule,"[apply date]");
+            schedule[premium]=[..NativePvfFixture.AppendIntegerSection(bytes[..cut],weekday,tomorrow),..bytes[cut..]];
+            NativePvfFixture.Write(source,revised,schedule);
+            File.Move(revised,live,true);
+            await RentWeapon(27164);
+            using var weekdayRules=new NativePvfArchive(live);
+            var today=store.LoadCharacter(pcAccount.Id,pcRole.Id,template,weekdayRules).Character;
+            var nextDay=new LocalStore(database,new NativeNetworkRecoverySelfTest.ManualTime(clock.GetUtcNow().AddDays(1).ToUnixTimeMilliseconds()));
+            var tomorrowRole=nextDay.LoadCharacter(pcAccount.Id,pcRole.Id,template,weekdayRules).Character;
+            var weapon=NativeItemCatalog.For(weekdayRules).Get(27165);
+            if(weapon.CanEquip(today,11) || !weapon.CanEquip(tomorrowRole,11))
+                throw new InvalidDataException("非生效日不应允许越级穿戴，生效日应恢复");
+            Console.WriteLine("PASS rental: weekday gate matches weapon eligibility and reloaded account");
+        }
         await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,resources.Channels.First(c=>c.ChannelId==11),limit.Token);
         async Task CheckRoster(NativeNetworkRecoverySelfTest.Client connection,byte expected)
         {

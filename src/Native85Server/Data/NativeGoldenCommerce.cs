@@ -88,7 +88,7 @@ internal sealed class NativeGoldenCommerce
 internal sealed partial class LocalStore
 {
     internal EscortPayout SettleEscort(LocalCharacter role,NativePvfResources resources,TutorialRun run,ChannelDefinition channel,
-        float globalExperience,ushort uid,int seat,int members,EscortCargo cargo,byte percent)
+        float globalExperience,ushort uid,int seat,int members,EscortCargo cargo,byte percent,bool samePcRoom)
     {
         var manage=CharacterManage(role.AccountId,resources.CharacterManage);
         using var db=Open(); using var tx=db.BeginTransaction(deferred:false);
@@ -102,7 +102,7 @@ internal sealed partial class LocalStore
         var result=new NativeDungeonResult(run.Scene.DungeonId,run.Scene.Difficulty,elapsed,grade,0,0,false);
         var best=PlanDungeonBestTime(owner,result);
         var experience=NativeSoloClearPlan.ClearExperience(run,owner,channel,resources,MonsterRewards,
-            ClearRewardEvents,manage,members,resources.Ranks.RewardBonusIndex(grade),globalExperience);
+            ClearRewardEvents,manage,members,resources.Ranks.RewardBonusIndex(grade),globalExperience,samePcRoom);
         var saved=NativeExperience.Add(best.Loaded,checked((int)experience.Total),template,resources.Archive);
         saved=saved with {State=saved.State with {LastEscortReward=run.InstanceId}};
         SaveDungeonCharacter(db,tx,saved);

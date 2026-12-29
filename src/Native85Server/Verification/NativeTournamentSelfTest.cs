@@ -74,6 +74,8 @@ internal static class NativeTournamentSelfTest
         var map=new PacketReader((await client.ReadUntil(0,387)).Body);
         _=map.Bytes(8); Check(map.U16()==mapId);
         await client.Send(37,new byte[8]); await client.ReadUntil(0,30);
+        await NativeRevivalPotionSelfTest.GrantAndUse(client,store,role,template,archive,2600051,255);
+        Console.WriteLine($"PASS tournament {id}: G.S.D doll refused without debit");
         foreach(ushort uid in ids)
         {
             await client.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,false));
@@ -328,6 +330,7 @@ internal static class NativeTournamentSelfTest
 
     internal static async Task EscortEntry(NativePvfArchive source,string directory)
     {
+        var clock=new NativeNetworkRecoverySelfTest.ManualTime(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var template=CharacterTemplates.Load(source)[4];
         var town=NativeTownCatalog.For(source).Towns[2];
         var routes=NativeGoldenCommerce.For(source);
@@ -337,12 +340,13 @@ internal static class NativeTournamentSelfTest
         db.Open();
         using var limit=new CancellationTokenSource(TimeSpan.FromMinutes(1));
         using var trace=new StringWriter();
-        await using var host=new ServerHost(source,directory,trace);
+        await using var host=new ServerHost(source,directory,trace,clock);
         var channel=ChannelCatalog.Enabled(source).Single(c=>c.ChannelId==11);
-        foreach(int id in new[]{3054,3056,3057})
+        foreach(var (id,suffix) in new[]{(3054,"3054"),(3056,"3056"),(3057,"3057"),(3054,"Late"),(3054,"Load"),(3057,"Dead")})
         {
-            var account=store.Login($"escort{id}",20,1);
-            Check(store.Create(account,"Carrier"u8.ToArray().Concat(System.Text.Encoding.ASCII.GetBytes(id.ToString())).ToArray(),template)==0);
+            bool lateCart=suffix is "Late" or "Load";
+            var account=store.Login($"escort{suffix}",20,1);
+            Check(store.Create(account,"Carrier"u8.ToArray().Concat(System.Text.Encoding.ASCII.GetBytes(suffix)).ToArray(),template)==0);
             var role=store.Characters(account.Id).Single();
             store.SetTutorialFlag(account.Id,role.Id,31);
             WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,source).State;
@@ -390,15 +394,55 @@ internal static class NativeTournamentSelfTest
                 byte action=(to.X-from.X,to.Y-from.Y) switch { (1,0)=>0,(-1,0)=>1,(0,1)=>2,(0,-1)=>3,_=>throw new InvalidDataException() };
                 using var moveCart=new PacketWriter();
                 moveCart.U16(uid);moveCart.Byte((byte)to.X);moveCart.Byte((byte)to.Y);moveCart.Zeros(12);moveCart.Byte(action);
+                if(lateCart && step==route.Count-1)
+                {
+                    await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(to.X,to.Y));await client.ReadUntil(0,29);
+                    if(suffix=="Load")
+                    {
+                        mark=client.Seen.Count;
+                        await client.Send(541,moveCart.ToArray());await client.Send(548,[73]);await Sync();
+                        if(client.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id is 476 or 481) || Load().LastEscortReward!=null)
+                            throw new InvalidDataException("护送终房加载完成前不应抢发货车或奖励");
+                        await client.Send(37,new byte[8]);await client.ReadUntil(0,476);await client.ReadUntil(0,30);await Sync();
+                        if(client.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==481)!=1)
+                            throw new InvalidDataException("黄金之路换房加载期间丢失了最后一步与一次性车况");
+                        Console.WriteLine("PASS final cart step during loading, one-shot report paid after bootstrap");
+                        break;
+                    }
+                    await client.Send(37,new byte[8]);await client.ReadUntil(0,476);await client.ReadUntil(0,30);
+                    mark=client.Seen.Count;
+                    await client.Send(548,[73]);
+                    byte[] wrong=moveCart.ToArray();wrong[16]=(byte)(action^1);
+                    await client.Send(541,wrong);await Sync();
+                    if(client.Seen.Skip(mark).Any(p=>p.Class==0 && p.Id is 476 or 481) || Load().LastEscortReward!=null)
+                        throw new InvalidDataException("黄金之路终房错误方向不能代替货车到达");
+                    await client.Send(541,moveCart.ToArray());await Sync();
+                    if(client.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==476 && p.Body[22]==action)!=1 ||
+                        client.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==481)!=1)
+                        throw new InvalidDataException("黄金之路终房先加载后收到合法货车方向，未按已上报的车况结算");
+                    Console.WriteLine("PASS terminal room before cart, queued report, wrong direction rejected and late movement accepted");
+                    break;
+                }
                 await client.Send(541,moveCart.ToArray());var echo=await client.ReadUntil(0,476);
                 Check(echo.Body[22]==action && BitConverter.ToUInt16(echo.Body,1)==uid);
                 await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(to.X,to.Y));await client.ReadUntil(0,29);
                 await client.Send(37,new byte[8]);await client.ReadUntil(0,476);await client.ReadUntil(0,30);
             }
-            await client.Send(548,[73]);var paid=new PacketReader((await client.ReadUntil(0,481)).Body);
+            byte[]? fallen=null;
+            if(suffix=="Dead")
+            {
+                await client.Send(40,[1,0,2,0]);
+                fallen=(await client.ReadUntil(0,32)).Body[..2];
+            }
+            if(!lateCart) await client.Send(548,[73]);
+            var paid=new PacketReader((lateCart ? client.Seen.Single(p=>p.Class==0 && p.Id==481) : await client.ReadUntil(0,481)).Body);
             int gold=routes.Default(id).Value*73/100;
             Check(paid.I32()==gold && paid.Byte()==73 && paid.U32()!=0);
-            await client.ReadUntil(0,34);await client.ReadUntil(0,35);
+            if(lateCart)
+            {
+                Check(client.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==34)==1 && client.Seen.Skip(mark).Count(p=>p.Class==0 && p.Id==35)==1);
+            }
+            else { await client.ReadUntil(0,34);await client.ReadUntil(0,35); }
             mark=client.Seen.Count;
             await client.Send(546,BitConverter.GetBytes(routes.Default(id).Item));
             await client.Send(547,[]);await client.Send(548,[73]);await Sync();
@@ -410,8 +454,231 @@ internal static class NativeTournamentSelfTest
             cmd.CommandText="SELECT COUNT(*) FROM native_mail WHERE receiver_id=$id AND money=$money";
             cmd.Parameters.AddWithValue("$money",gold);
             Check((long)cmd.ExecuteScalar()! == 1 && Load().LastEscortReward!=null && Load().UsedDungeonEntries[id]==1);
+            int menu=client.Seen.Count;
+            if(id==3056)
+            {
+                await client.Send(40,[1,0,2,0]);await Sync();
+                if(client.Seen.Skip(menu).Any(p=>p.Class==0 && p.Id==32) ||
+                    !client.Seen.Skip(menu).Any(p=>p.Class==1 && p.Id==40 && p.Body.AsSpan().StartsWith(new byte[]{0,18})))
+                    throw new InvalidDataException("黄金之路发奖后错误接受迟到的阵亡请求");
+            }
+            if(fallen!=null)
+            {
+                int coins=Load().Coins;
+                await client.Send(41,fallen);
+                if(!(await client.ReadUntil(1,41)).Body.AsSpan().StartsWith(new byte[]{0,19}) || Load().Coins!=coins)
+                    throw new InvalidDataException("黄金之路结算后未拒绝复活或错误扣币");
+                clock.Advance(10000);await Sync();
+                if(client.Seen.Skip(menu).Any(p=>p.Class==0 && p.Id==24))
+                    throw new InvalidDataException("黄金之路已结算仍按阵亡计时回城");
+                menu=client.Seen.Count;
+            }
+            await client.Send(72,[2,2]);await Sync();
+            if(!client.Seen.Skip(menu).Any(p=>p.Class==1 && p.Id==72 && p.Body.AsSpan().StartsWith(new byte[]{1,2,2})))
+                throw new InvalidDataException($"黄金之路 {id} 已发奖但未响应返回菜单");
+            int wait=60000;
+            if(id!=3057)
+            {
+                byte choice=id==3054 ? (byte)2 : (byte)1;
+                wait=choice==2 ? 1000 : 3000;
+                await client.Send(72,[1,choice]);await Sync();
+                Check(client.Seen.Last(p=>p.Class==1 && p.Id==72).Body.AsSpan().StartsWith(new byte[]{1,1,choice}));
+            }
+            clock.Advance(wait-1-(fallen!=null ? 10000 : 0));await Sync();
+            if(id!=3057) { await client.Send(72,[1,1]);await Sync(); }
+            Check(!client.Seen.Skip(menu).Any(p=>p.Class==0 && p.Id==24));
+            clock.Advance(1);await Sync();
+            if(client.Seen.Skip(menu).Count(p=>p.Class==0 && p.Id==24)!=1 ||
+                client.Seen.Skip(menu).Any(p=>p.Class==0 && p.Id is 33 or 481) || (long)cmd.ExecuteScalar()! != 1)
+                throw new InvalidDataException($"黄金之路 {id} 未按 {wait} ms 正常返回，或重复发奖");
+            Console.WriteLine($"PASS escort {id}: CMD72 menu and return at {wait} ms, no weakness or duplicate reward");
             Console.WriteLine($"PASS escort {id}: conflict closes picker, terminal settlement, one {gold} gold mail and no late restart");
         }
+        await EscortDuo(source,store,db,host,clock,limit.Token,false);
+        await EscortDuo(source,store,db,host,clock,limit.Token,false,leave:true);
+        string changed=Directory.CreateDirectory(Path.Combine(directory,"escort-benefits")).FullName;
+        const string parameter="etc/serverparameter.etc";
+        string variant=Path.Combine(changed,"escort-benefits.pvf");
+        NativePvfFixture.Write(source,variant,new Dictionary<string,byte[]> {
+            [parameter]=NativePvfFixture.ChangeAfter(source,parameter,"[pc room party exp bonus rate]",1,1)
+        });
+        using var updated=new NativePvfArchive(variant);
+        var revisedStore=new LocalStore(Path.Combine(changed,"native85.db"),clock);
+        using var revisedDb=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=Path.Combine(changed,"native85.db")}.ToString());
+        revisedDb.Open();
+        await using var revisedHost=new ServerHost(updated,changed,trace,clock);
+        await EscortDuo(updated,revisedStore,revisedDb,revisedHost,clock,limit.Token,true);
+        await EscortDuo(updated,revisedStore,revisedDb,revisedHost,clock,limit.Token,true,partyEvent:true);
+    }
+
+    private static async Task EscortDuo(NativePvfArchive source,LocalStore store,SqliteConnection db,ServerHost host,
+        NativeNetworkRecoverySelfTest.ManualTime clock,CancellationToken token,bool pc,bool leave=false,bool partyEvent=false)
+    {
+        using var settings=new NativePvfResources(source.Path,1);
+        var template=settings.Templates[4];
+        var town=settings.Towns.Towns[2];
+        var routes=settings.GoldenCommerce;
+        var channel=settings.Channels.Single(c=>c.ChannelId==11);
+        const int routeId=3054;
+        var definition=NativeDungeonCatalog.For(source).Get(routeId);
+        var cargo=routes.Default(routeId);
+        int paidItem=routes.Routes[routeId].Choices.Single(i=>i!=cargo.Item);
+        var premium=routes.Cargo(routeId,paidItem)!;
+        await using var leader=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        await using var partner=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,token);
+        var peers=new[]{leader,partner};
+        async Task SyncPeer(NativeNetworkRecoverySelfTest.Client peer)
+        {
+            await peer.Send(439,[]); await peer.ReadUntil(1,439);
+        }
+        var roles=new List<LocalCharacter>();
+        foreach(var peer in peers)
+        {
+            string name=peer==leader ? "RoadChief" : "RoadAlly";
+            if(leave) name+="B";
+            if(partyEvent) name+="C";
+            var account=store.Login(name,20,1);
+            Check(store.Create(account,System.Text.Encoding.ASCII.GetBytes(name),template)==0);
+            var role=store.Characters(account.Id).Single();
+            roles.Add(role);store.SetTutorialFlag(account.Id,role.Id,31);
+            var state=store.LoadCharacter(account.Id,role.Id,template,source).State;
+            foreach(int quest in (town.JobPermissions.GetValueOrDefault(role.Job) ?? town.Permission).CompletedQuests)
+                state.ClearedQuests[quest]=1;
+            if(peer==partner) state=LocalStore.InsertNativeItems(state,[(paidItem,1)],NativeItemCatalog.For(source)).State;
+            using var setup=db.CreateCommand();
+            setup.CommandText="UPDATE characters SET level=$level WHERE id=$id; UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            setup.Parameters.AddWithValue("$level",routes.Routes[routeId].Minimum);setup.Parameters.AddWithValue("$id",role.Id);
+            setup.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(state with {Village=town.Id,Money=premium.Fee}));
+            Check(setup.ExecuteNonQuery()==2);
+            if(pc) store.GmPcRoomDay(role,settings);
+            if(partyEvent && peer==leader)
+            {
+                setup.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+                setup.Parameters.AddWithValue("$account",account.Id);setup.ExecuteNonQuery();
+            }
+            await peer.Login(account.Login);await peer.Select();
+            var travel=NativeTownDirectionWireSelfTest.Area(0,5);travel[0]=(byte)town.Id;
+            await peer.Send(36,travel);await SyncPeer(peer);
+            using var network=new PacketWriter();network.Byte(1);network.U32(0x7f000001);network.U32(0x7f000001);
+            network.U16(9100);network.I32(1400);network.Dstr([]);
+            await peer.Send(2,network.ToArray());await peer.ReadUntil(1,2);
+        }
+        ushort partnerUid=BitConverter.ToUInt16(partner.Seen.First(p=>p.Class==0 && p.Id==2 && p.Body[0]==1).Body,3);
+        var options=NativeGameOptionPackets.Defaults();
+        options[6]=0; // Fresh accounts have not yet accepted invitations.
+        using var allow=new PacketWriter();allow.I32(NativeGameOptionPackets.PayloadBytes);
+        foreach(var value in options) allow.U16((ushort)value);
+        await partner.Send(197,allow.ToArray());await SyncPeer(partner);
+        using var invite=new PacketWriter();invite.U16(partnerUid);invite.Byte(0);invite.I32(9);invite.U16(7);
+        await leader.Send(10,invite.ToArray());
+        using var accept=new PacketWriter();accept.U16(BitConverter.ToUInt16((await partner.ReadUntil(0,7)).Body));accept.Byte(0);accept.I32(9);
+        await partner.Send(11,accept.ToArray());await leader.ReadUntil(0,8);
+        await leader.Send(15,[]);foreach(var peer in peers) await peer.ReadUntil(0,27);
+        using var select=new PacketWriter();select.U16(routeId);select.Byte((byte)definition.FixedDifficulty!.Value);select.U16(0);
+        await leader.Send(16,select.ToArray());
+        async Task LoadRoom()
+        {
+            foreach(var peer in peers) { await peer.ReadUntil(0,29);await peer.Send(37,new byte[8]); }
+            foreach(var peer in peers) { await peer.ReadUntil(0,476);await peer.ReadUntil(0,30); }
+        }
+        await LoadRoom();
+        foreach(var peer in peers)
+        {
+            await peer.Send(546,BitConverter.GetBytes(peer==leader ? cargo.Item : paidItem));
+            Check((await peer.ReadUntil(1,546)).Body[0]==1);
+        }
+        await leader.Send(547,[]);foreach(var peer in peers) await peer.ReadUntil(0,480);
+        if(partyEvent)
+        {
+            var start=settings.GameMasterCommands.StartMode ?? throw new InvalidDataException("测试 PVF 未定义 GM 模式指令");
+            foreach(string text in new[]{start,"startevent 24 50"})
+            {
+                using var gm=new PacketWriter();gm.Ascii("//"+text);
+                await leader.Send(176,gm.ToArray());await SyncPeer(leader);
+            }
+        }
+        bool killed=false;
+        ushort cartUid=BitConverter.ToUInt16(leader.Seen.Last(p=>p.Class==0 && p.Id==476).Body,1);
+        var layout=definition.Mazes.First();
+        var pathToEnd=NativeNetworkGlobalTutorialSelfTest.Route(NativeDungeonSceneLoader.Load(source,roles[0].Job,definition,
+            layout,layout.Starts.First(),layout.Bosses.First(),NativeMapCatalog.For(source)));
+        for(int i=1;i<pathToEnd.Count;i++)
+        {
+            var room=leader.Seen.Last(p=>p.Class==0 && p.Id==29).Body;
+            if(pc && !killed && room[16]>0)
+            {
+                await leader.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(BitConverter.ToUInt16(room,23),false));
+                foreach(var peer in peers) await peer.ReadUntil(0,38);
+                killed=true;
+            }
+            var from=pathToEnd[i-1];var to=pathToEnd[i];
+            byte action=(to.X-from.X,to.Y-from.Y) switch { (1,0)=>0,(-1,0)=>1,(0,1)=>2,(0,-1)=>3,_=>throw new InvalidDataException() };
+            using var step=new PacketWriter();step.U16(cartUid);step.Byte((byte)to.X);step.Byte((byte)to.Y);step.Zeros(12);step.Byte(action);
+            await leader.Send(541,step.ToArray());foreach(var peer in peers) await peer.ReadUntil(0,476);
+            await leader.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(to.X,to.Y));await LoadRoom();
+        }
+        int Experience(LocalCharacter role)=>store.LoadCharacter(role.AccountId,role.Id,template,source).State.Experience;
+        int[] before=roles.Select(Experience).ToArray();
+        await leader.Send(548,[73]);await leader.ReadUntil(0,35);
+        await leader.Send(72,[1,2]);await SyncPeer(leader);
+        Check(!leader.Seen.Any(p=>p.Class==1 && p.Id==72));
+        if(leave)
+        {
+            int afterClaim=leader.Seen.Count;
+            await leader.Send(40,[1,0,2,0]);await SyncPeer(leader);
+            if(leader.Seen.Skip(afterClaim).Any(p=>p.Class==0 && p.Id==32) ||
+                !leader.Seen.Skip(afterClaim).Any(p=>p.Class==1 && p.Id==40 && p.Body.AsSpan().StartsWith(new byte[]{0,19})))
+                throw new InvalidDataException("组队护送已结算后仍接受阵亡");
+            await leader.Send(42,[]);await leader.ReadUntil(0,24);
+            var role=roles[1];
+            Guid? Paid()=>store.LoadCharacter(role.AccountId,role.Id,template,source).State.LastEscortReward;
+            await partner.Send(548,[75]);await SyncPeer(partner);
+            if(Paid()!=null || partner.Seen.Any(p=>p.Class==0 && p.Id==481))
+                throw new InvalidDataException("先领奖成员离开后错误接受 73% 与 75% 两份冲突报告");
+            await partner.Send(548,[74]);await partner.ReadUntil(0,35);
+            await partner.Send(548,[74]);await SyncPeer(partner);
+            var receipt=partner.Seen.Single(p=>p.Class==0 && p.Id==481).Body;
+            Check(Paid()!=null && receipt[4]==73 && BitConverter.ToInt32(receipt)==premium.Value*73/100);
+            clock.Advance(60000);await partner.Send(439,[]);await partner.ReadUntil(0,24);
+            Console.WriteLine("PASS escort 73% reporter left: 75% denied, 74% paid once at 73%, remaining member returned");
+            return;
+        }
+        await partner.Send(548,[73]);await partner.ReadUntil(0,35);await SyncPeer(partner);
+        await partner.Send(72,[1,2]);
+        foreach(var peer in peers) Check((await peer.ReadUntil(1,72)).Body.AsSpan().StartsWith(new byte[]{0,8,2}));
+        await leader.Send(72,[1,2]);
+        foreach(var peer in peers) Check((await peer.ReadUntil(1,72)).Body.AsSpan().StartsWith(new byte[]{1,1,2}));
+        var marks=peers.Select(p=>p.Seen.Count).ToArray();
+        clock.Advance(999);
+        foreach(var peer in peers)
+        {
+            await SyncPeer(peer);
+            Check(!peer.Seen.Skip(marks[Array.IndexOf(peers,peer)]).Any(p=>p.Class==0 && p.Id==24));
+        }
+        clock.Advance(1);
+        foreach(var peer in peers) await peer.Send(439,[]);
+        foreach(var peer in peers)
+        {
+            await peer.ReadUntil(0,24);
+            var role=roles[Array.IndexOf(peers,peer)];
+            var saved=store.LoadCharacter(role.AccountId,role.Id,template,source).State;
+            if(pc)
+            {
+                var reward=peer.Seen.Single(p=>p.Class==0 && p.Id==35).Body;
+                int basis=BitConverter.ToInt32(reward),bonus=BitConverter.ToInt32(reward,29);
+                var context=new NativeClearExpContext(1,definition.BasisLevel,routes.Routes[routeId].Minimum,2,
+                    (byte)definition.FixedDifficulty.Value,partyEvent ? 0.5 : 0,definition.RiskDungeon);
+                uint expected=settings.Economy.BaseClearExperience(definition,store.MonsterRewards,context);
+                if(basis!=expected) throw new InvalidDataException($"黄金之路活动 24={partyEvent} 通关基础应为 {expected}，实际 {basis}");
+                if(!killed || basis<=0 || bonus!=basis)
+                    throw new InvalidDataException($"黄金之路同网吧经验应为 {basis}，实际 {bonus}，击杀 {killed}");
+                int increase=Enumerable.Range(0,21).Where(n=>n!=2).Sum(n=>BitConverter.ToInt32(reward,4*n+(n>=4 ? 1 : 0)));
+                Check(saved.Experience-before[Array.IndexOf(peers,peer)]==increase);
+            }
+            Check(saved.LastEscortReward!=null && saved.Money==(peer==leader ? premium.Fee : 0) && !saved.Items.Any(i=>i.ItemId==paidItem));
+            Check(BitConverter.ToInt32(peer.Seen.Single(p=>p.Class==0 && p.Id==481).Body)==(peer==leader ? cargo.Value : premium.Value)*73/100);
+        }
+        Console.WriteLine($"PASS escort duo: paid cargo, wait for both results, manager-only CMD72 broadcast and return, PC room={pc}, event 24={partyEvent}");
     }
 
     internal static void EntryCounts(NativePvfArchive source,string directory)

@@ -17,12 +17,21 @@ internal sealed class NativeDailySchedules
 {
     private sealed record Window(NativeScheduleKey Key, int Event, DateTime Start, DateTime End, int Weekday, TimeOnly From, TimeOnly Until);
     private readonly List<Window> _windows = [];
+    private readonly Dictionary<NativeScheduleKey,DateTime> _restoredEvents = [];
 
     internal NativeDailySchedules(NativePvfArchive archive)
     {
         Read(archive,"etc/chn_servercheckschedule.etc",null);
-        foreach(var (id,file) in NativeDungeonCatalog.For(archive).Index)
+        var catalog=NativeDungeonCatalog.For(archive);
+        foreach(var (id,file) in catalog.Index)
             Read(archive,"dungeon/"+file,new(0,id));
+        var maps=NativeWorldMapCatalog.For(archive).Maps.Values;
+        foreach(var schedule in _windows.Where(w=>w.Key.Kind==0).GroupBy(w=>w.Key))
+        {
+            int id=schedule.Key.Id;
+            if(catalog.Get(id).EventDungeon && maps.Any(map=>map.HasDungeon(id)))
+                _restoredEvents.Add(schedule.Key,schedule.Max(w=>w.End));
+        }
     }
 
     private void Read(NativePvfArchive archive,string path,NativeScheduleKey? dungeon)
@@ -57,7 +66,9 @@ internal sealed class NativeDailySchedules
         var active = new Dictionary<NativeScheduleKey,int>();
         foreach (var row in _windows)
         {
-            if (local < row.Start || local > row.End || row.Weekday != 7 && row.Weekday != (int)local.DayOfWeek ||
+            // Only lift the final calendar cutoff for events restored on the world map.
+            if (local < row.Start || local > row.End && (!_restoredEvents.TryGetValue(row.Key,out var last) || local<=last) ||
+                row.Weekday != 7 && row.Weekday != (int)local.DayOfWeek ||
                 time < row.From || time > row.Until || row.Event != 0 && !eventActive(row.Event)) continue;
             int remaining = (int)(row.Until.ToTimeSpan() - time.ToTimeSpan()).TotalSeconds;
             active[row.Key] = Math.Max(remaining,active.GetValueOrDefault(row.Key));
@@ -69,8 +80,8 @@ internal sealed class NativeDailySchedules
 internal sealed partial class LocalStore
 {
     internal bool EventDungeonOpen(NativeDungeonDefinition dungeon,NativePvfResources settings,DateTimeOffset now) =>
-        !(dungeon.EventDungeon || dungeon.DeclaredTags.Contains("[schedule]") &&
-            (dungeon.SouthernDale || dungeon.DeclaredTags.Contains("[ancient dungeon]"))) ||
+        !(dungeon.DeclaredTags.Contains("[schedule]") &&
+            (dungeon.EventDungeon || dungeon.SouthernDale || dungeon.DeclaredTags.Contains("[ancient dungeon]"))) ||
         settings.Schedules.Active(now,id=>IsScheduleEventActive(id,now.ToUnixTimeSeconds())).ContainsKey(new(0,dungeon.Id));
 
     internal bool IsScheduleEventActive(int eventId, long now)

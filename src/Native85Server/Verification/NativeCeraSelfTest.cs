@@ -1581,6 +1581,7 @@ internal static class NativeCeraSelfTest
         var store = new LocalStore(database,clock);
         var templates = CharacterTemplates.Load(source);
         var owner = store.Login("contracts", 20, 1);
+        VerifyDiscount(source,store,database,clock);
         var other = store.Login("unrelated", 20, 1);
         Check(store.Create(owner, "ContractOne"u8.ToArray(),templates[0]) == 0 &&
             store.Create(owner, "ContractTwo"u8.ToArray(),templates[1]) == 0, "two professions");
@@ -1655,6 +1656,61 @@ internal static class NativeCeraSelfTest
             "contract equipment and skill-level eligibility expires at the stored deadline");
         Console.WriteLine("PASS master contract: both entitlements, extra learning/equip levels, both currencies, expiry and replay");
         Console.WriteLine($"PASS premium contracts: auction={auction.GoodsNo} cube={cube.GoodsNo} term={registered.Days}->2, expiry, replay, cross-character selection");
+    }
+
+    private static void VerifyDiscount(NativePvfArchive source,LocalStore store,string database,ContractClock clock)
+    {
+        using var settings=new NativePvfResources(source.Path,1);
+        var template=settings.Templates[0];
+        var account=store.Login("discount",20,1);
+        Check(store.Create(account,"Discount"u8.ToArray(),template)==0,"discount character");
+        var role=store.Characters(account.Id).Single();
+        var now=clock.Seconds;
+        var grant=store.GmAddItem(role,settings,48,false);
+        Check(grant.Slots.Length==0 && store.ActiveContracts(account.Id,now).SingleOrDefault()==new NativePremiumTime(28,86400),
+            "GM item 48 must activate the daily discount immediately");
+        Check(store.GmMailItem(role,settings,48),"send discount card");
+        var mail=store.MailPage(account.Id,role.Id,now,new(),false).Rows.Single(m=>m.Item?.ItemId==48);
+        var claimed=store.ClaimMail(account.Id,role.Id,template,source,(uint)mail.Id,now);
+        Check(claimed.ActivatedContracts.Single()==new NativePremiumTime(28,172800) && claimed.Loaded.State.Items.All(i=>i.ItemId!=48),"claim extends discount");
+        var card=NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(source).Get(48),1,0);
+        var stock=store.PickupMonsterStackable(account.Id,role.Id,template,source,card);
+        var use=new NativeStackableUseRequest((ushort)stock.DestinationSlot,0,1,48,0);
+        StackableUseResult Use()=>store.UseStackable(account.Id,role.Id,template,source,use,3,4,true,clock.GetUtcNow());
+        Check(Use().Error==0 && Use().Error!=0 && store.ActiveContracts(account.Id,now).Single().Seconds==259200,"existing card used once");
+        const string shop="etc/newcashshop.etc",premium="etc/premiumlist.etc";
+        var rows=source.Tokens(shop);
+        int offer=Enumerable.Range(0,rows.Count-1).Single(i=>rows[i].Integer==10207 && rows[i+1].Integer==690017004);
+        var prices=NativePvfFixture.ChangeToken(source,shop,rows[offer+3],107);
+        string path=Path.Combine(Path.GetDirectoryName(database)!,"discount.pvf");
+        NativePvfFixture.Write(source,path,new Dictionary<string,byte[]>{[shop]=prices});
+        using var sale=new NativePvfArchive(path);
+        NativeCeraPurchaseResult Buy(string key,NativePvfArchive archive,long at)=>store.BuyCeraItems(account.Id,role.Id,
+            template,archive,new(0,0,[],[new(0,0,10207,[],[])]),key,DateTimeOffset.FromUnixTimeSeconds(at));
+        SetState(database,role.Id,claimed.Loaded.State with { Money=86 });
+        var purchased=Buy("discounted",sale,now);
+        Check(purchased.Lines.Single().Error==0 && purchased.Loaded.State.Money==0 &&
+            Buy("discounted",sale,now+1).Replayed,"discounted cart, rounding and replay");
+        SetState(database,role.Id,purchased.Loaded.State with { Money=107 });
+        string changed=Path.Combine(Path.GetDirectoryName(database)!,"discount-change.pvf");
+        NativePvfFixture.Write(source,changed,new Dictionary<string,byte[]>{[shop]=prices,
+            [premium]=NativePvfFixture.ChangeAfter(source,premium,"[cerashop discount rate]",1,30)});
+        using var revised=new NativePvfArchive(changed);
+        var changedBuy=Buy("discount-change",revised,now+1);
+        Check(changedBuy.Lines.Single().Error==0 && changedBuy.Loaded.State.Money==32,"updated discount from PVF");
+        SetState(database,role.Id,changedBuy.Loaded.State with {Money=107});
+        Check(Buy("expired-discount",sale,now+259200).Loaded.State.Money==0,"original price at exact expiry");
+        var listed=NativePvfFixture.ChangeToken(source,shop,rows[offer+1],48);
+        string cardPath=Path.Combine(Path.GetDirectoryName(database)!,"card-sale.pvf");
+        NativePvfFixture.Write(source,cardPath,new Dictionary<string,byte[]>{[shop]=listed});
+        using var cardShop=new NativePvfArchive(cardPath);
+        SetState(database,role.Id,changedBuy.Loaded.State with {Money=1});
+        var renewal=Buy("listed-card",cardShop,now+259201);
+        Check(renewal.ActivatedContracts.Single()==new NativePremiumTime(28,86400) &&
+            renewal.Loaded.State.Items.All(i=>i.ItemId!=48) && renewal.Loaded.State.Money==0 &&
+            Buy("listed-card",cardShop,now+259202).Replayed &&
+            store.ActiveContracts(account.Id,now+259202).Single(c=>c.Type==28).Seconds==86399,"listed card activates once");
+        Console.WriteLine("PASS item 48: GM, mail, bag, purchase, 20% and 30% cart, ledger replay and exact expiry");
     }
 
     private static void SetState(string path, int character, WorldState state)

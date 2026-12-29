@@ -34,6 +34,22 @@ internal static class NativeCollectionBoxSelfTest
             if(result.Error!=0 || reload.CollectionBoxes[1].Expiry!=actual.CollectionBox.BaseExpiry+86400 ||
                 reload.Items.Any(i=>i.ItemId==extension)) throw new InvalidDataException($"原包收集箱延长错误 {result.Error}");
             Console.WriteLine("PASS current PVF extension +86400 and debit on reload");
+            var second=original.PickupMonsterStackable(owner.Id,collector.Id,job,source,ticket with {Location="ground",Count=2});
+            if(second.Error!=0) throw new InvalidDataException($"到期测试发券失败 {second.Error}");
+            var renew=request with {Slot=(ushort)second.DestinationSlot};
+            var cutoff=actual.CollectionBox.MaximumExpiry;
+            var refused=original.ChangeCollectionBox(collector,actual,CommandType.ENUM_CMDPACKET_EXTEND_COLLECTBOX_EXPIRY_DATE,renew,cutoff);
+            var unchanged=original.LoadCharacter(owner.Id,collector.Id,job,source).State;
+            if(refused.Error!=18 || unchanged.CollectionBoxes[1].Expiry!=reload.CollectionBoxes[1].Expiry ||
+                unchanged.Items.Single(i=>i.ItemId==extension).Count!=2)
+                throw new InvalidDataException($"收集箱到达最晚可用日不应扣有限期券，实际错误码 {refused.Error}");
+            long late=reload.CollectionBoxes[1].Expiry+2*86400;
+            var resumed=original.ChangeCollectionBox(collector,actual,CommandType.ENUM_CMDPACKET_EXTEND_COLLECTBOX_EXPIRY_DATE,renew,late);
+            var reopened=original.LoadCharacter(owner.Id,collector.Id,job,source).State;
+            long remaining=reopened.CollectionBoxes[1].Expiry-late;
+            if(resumed.Error!=0 || remaining!=86400 || reopened.Items.Single(i=>i.ItemId==extension).Count!=1 ||
+                BitConverter.ToInt32(actual.CollectionBox.Packet(reopened.CollectionBoxes[1],late),2)!=86400)
+                throw new InvalidDataException($"收集箱过期两天后应扣一券恢复 86400 秒，实际 {remaining} 秒，错误码 {resumed.Error}");
             var liveDir=Directory.CreateDirectory(Path.Combine(directory,"original-wire")).FullName;
             string dbPath=Path.Combine(liveDir,"native85.db");
             var clock=new NativeNetworkRecoverySelfTest.ManualTime(now*1000L);
@@ -175,6 +191,11 @@ internal static class NativeCollectionBoxSelfTest
             throw new InvalidDataException("到期延长券未拒绝。");
         var beforeDeadline=store.ChangeCollectionBox(role,expiring,cmd,another,validUntil-1);
         if(beforeDeadline.Error!=0) throw new InvalidDataException($"到期前一秒误拒延长券 {beforeDeadline.Error}");
+        var limited=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        if(limited.CollectionBoxes[1].Expiry!=validUntil || limited.Items.Any(i=>i.ItemId==extension) ||
+            BitConverter.ToInt32(expiring.CollectionBox.Packet(limited.CollectionBoxes[1],validUntil-1),2)!=1)
+            throw new InvalidDataException("收集箱过期后续期未按 PVF 最晚日期截断至剩余一秒");
+        Console.WriteLine("PASS expired box: 86400 seconds restored, bounded at one remaining second");
         Console.WriteLine("PASS collection box select, add, duplicate, PVF extension window, relog and return to inventory");
     }
 }

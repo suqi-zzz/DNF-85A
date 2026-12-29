@@ -3,7 +3,8 @@ using Native85Server.Protocol;
 
 namespace Native85Server.Runtime;
 
-internal enum PartyDungeonPhase { Selector, QuickMatch, FirstRoom, NextRoom, Loaded, Town }
+internal enum PartyDungeonPhase { Selector, QuickMatch, FirstRoom, NextRoom, Loaded, Town, Defeat }
+internal sealed record PartyEscortMenu(Guid Visit,long? Due,byte[][] Replies) : NativeDungeonPublication;
 internal sealed record PartyHuntingAward(Guid Selection, Guid Visit, NativeHuntingExperience Experience,
     IReadOnlyList<WorldItem> Items) : NativeDungeonPublication;
 internal sealed record PartyClearNotice(Guid Selection, Guid Visit, Guid Run, byte[] Score, NativeDungeonClearPrepared Prepared,int HellPercent) : NativeDungeonPublication;
@@ -51,7 +52,12 @@ internal sealed partial class NativeWorldSessions
     {
         if (party.Dungeon is not { } dungeon || !dungeon.Members.Remove(member.SelectionId)) return;
         dungeon.Run?.Merchant?.SetShopping(member.CharacterId, false);
-        dungeon.Run?.Escort?.Leave(member.CharacterId);
+        if(dungeon.Run?.Escort is { } escort)
+        {
+            var previous=escort.ReturnDue;
+            escort.Leave(member.CharacterId,DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());
+            if(previous!=escort.ReturnDue) PublishEscortMenu(party,dungeon,escort,[]);
+        }
         dungeon.Dead.Remove(member.SelectionId);
         if (dungeon.Members.Count>0 && dungeon.Dead.SetEquals(dungeon.Members) && dungeon.DefeatAt==null)
             dungeon.DefeatAt=DungeonTime.GetUtcNow().ToUnixTimeMilliseconds()+10000;
@@ -71,12 +77,19 @@ internal sealed partial class NativeWorldSessions
         }
     }
 
+    private static void PublishEscortMenu(Recruitment party,PartyDungeon dungeon,NativeEscortRun escort,byte[][] replies)
+    {
+        var notice=new PartyEscortMenu(dungeon.Visit,escort.ReturnDue,replies);
+        foreach(var peer in dungeon.Present(party)) peer.Member.Queue.TryWrite(notice);
+    }
+
     internal sealed partial class Selection
     {
         private Recruitment? CurrentParty => _binding == null ? null : owner._partyBySelection.GetValueOrDefault(_binding.SelectionId);
         internal bool HasTownParty { get { lock(owner._worldGate) return CurrentParty!=null; } }
         internal StackableUseResult UseStackable(LocalCharacter role,NativePvfResources resources,NativeStackableUseRequest request,
-            int userState,int usablePlace,IReadOnlyList<WorldCoolTimeItem> sessionCooldowns,Guid? partyVisit,TutorialRun? soloRun)
+            int userState,int usablePlace,IReadOnlyList<WorldCoolTimeItem> sessionCooldowns,Guid? partyVisit,TutorialRun? soloRun,
+            NativeDungeonDefinition? restrictedRoom)
         {
             // Party members may use different inventory connections. Publish the shared cooldown only after the item debit commits.
             lock(owner._worldGate)
@@ -88,7 +101,7 @@ internal sealed partial class NativeWorldSessions
                     ? party.Members.Any(m=>owner._inWorld[m.Member.SelectionId].ApcPotionUntil>second)
                     : view.Member.InDungeon && view.ApcPotionUntil>second;
                 var result=owner.DungeonStore.UseStackable(role.AccountId,role.Id,resources.Templates[role.Job],resources.Archive,
-                    request,userState,usablePlace,userState is 3 or 6,now,sessionCooldowns,active);
+                    request,userState,usablePlace,userState is 3 or 6,now,sessionCooldowns,active,restrictedRoom);
                 if(result.ApcPotionUntil is long end) owner._inWorld[SelectionId]=view with { ApcPotionUntil=end };
                 if(result.SummonsDelilah && (partyVisit is Guid visit ? PartyRun(visit) : soloRun) is { } run)
                     run.Current.HasDelilah=true;
@@ -106,16 +119,16 @@ internal sealed partial class NativeWorldSessions
         internal long? PartyDefeatAt(Guid visit)
         {
             lock(owner._worldGate)
-                return CurrentParty?.Dungeon is { } d && d.Visit==visit && d.Run?.ClearNotificationSent==false ? d.DefeatAt : null;
+                return CurrentParty?.Dungeon is { } d && d.Visit==visit && d.Run?.BattleEnded==false ? d.DefeatAt : null;
         }
         internal void ExpirePartyDefeat(Guid visit,long now)
         {
             lock(owner._worldGate)
             {
-                if(CurrentParty is not {Dungeon:{ } d} party || d.Visit!=visit || d.Run?.ClearNotificationSent!=false ||
+                if(CurrentParty is not {Dungeon:{ } d} party || d.Visit!=visit || d.Run?.BattleEnded!=false ||
                     d.DefeatAt is not long due || now<due || !d.Dead.SetEquals(d.Members)) return;
                 d.DefeatAt=null;
-                foreach(var peer in d.Present(party)) Post(peer.Member,d,PartyDungeonPhase.Town,[]);
+                foreach(var peer in d.Present(party)) Post(peer.Member,d,PartyDungeonPhase.Defeat,[]);
                 party.Dungeon=null;d.Lease.Dispose();
             }
         }
@@ -124,7 +137,7 @@ internal sealed partial class NativeWorldSessions
             lock(owner._worldGate)
             {
                 if(_binding==null || CurrentParty is not {Dungeon:{Run:{ } run} d} party || d.Visit!=visit ||
-                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded || run.ClearNotificationSent) return 19;
+                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded || run.BattleEnded) return 19;
                 if(sequence<=d.LastLifeRequest.GetValueOrDefault(_binding.SelectionId,-1) || !d.Dead.Add(_binding.SelectionId)) return 18;
                 d.LastLifeRequest[_binding.SelectionId]=sequence;
                 ClearApcPotion();
@@ -143,7 +156,7 @@ internal sealed partial class NativeWorldSessions
             lock(owner._worldGate)
             {
                 if(_binding==null || CurrentParty is not {Dungeon:{ Run:{ } run } d} party || d.Visit!=visit ||
-                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded) return (19,null,false);
+                    !d.Members.Contains(_binding.SelectionId) || !run.Current.Loaded || run.Escort?.Complete==true) return (19,null,false);
                 var payer=owner._inWorld[_binding.SelectionId].Character.Character;
                 var targetPeer=d.Present(party).FirstOrDefault(p=>p.Member.WorldUid==target);
                 var settings=d.Lease.Resources;
@@ -195,6 +208,26 @@ internal sealed partial class NativeWorldSessions
             lock(owner._worldGate)
                 return CurrentParty?.Dungeon is { } d && d.Visit==visit ? d.Run?.Escort?.Deadline : null;
         }
+        internal void EscortResultShown(Guid visit)
+        {
+            lock(owner._worldGate)
+            {
+                if(CurrentParty is not { Dungeon:{ } dungeon } party || PartyRun(visit)?.Escort is not { } escort) return;
+                escort.ResultShown(_binding!.CharacterId,owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());
+                if(escort.ReturnDue.HasValue) PublishEscortMenu(party,dungeon,escort,[]);
+            }
+        }
+        internal bool HandleEscortMenu(Guid visit,TutorialEplpRequest request)
+        {
+            lock(owner._worldGate)
+            {
+                if(CurrentParty is not { Dungeon:{ } dungeon } party || PartyRun(visit)?.Escort is not { } escort) return false;
+                var replies=escort.Menu(request,party.Leader.Member.SelectionId==SelectionId,
+                    owner.DungeonTime.GetUtcNow().ToUnixTimeMilliseconds());
+                if(replies.Length!=0) PublishEscortMenu(party,dungeon,escort,replies);
+                return true;
+            }
+        }
         internal long? PartyEscortClaimDue(Guid visit)
         {
             lock(owner._worldGate)
@@ -207,6 +240,10 @@ internal sealed partial class NativeWorldSessions
                 if (CurrentParty?.Dungeon is { Run.Escort:{ } escort } d && d.Visit==visit && _binding!=null)
                     escort.Report(_binding.CharacterId,percent);
         }
+        private bool HasPcRoom(Binding member,LocalCharacter role,long now) =>
+            owner._pcRoomSessions.Contains(member.SelectionId) || owner._pcRoomRealms.Contains(member.ServerGroup) ||
+            role.PcRoomUntil>now;
+
         internal EscortPayout? DeliverEscort(Guid visit,ChannelDefinition channel,long now)
         {
             lock(owner._worldGate)
@@ -216,7 +253,10 @@ internal sealed partial class NativeWorldSessions
                 var role=owner._inWorld[_binding.SelectionId].Character.Character;
                 int seat=Array.FindIndex(party.Seats,s=>s?.Member.SelectionId==_binding.SelectionId);
                 if (seat<0) return null;
-                try { return escort.Deliver(role,owner.DungeonStore,channel,owner.Effects(channel).Value(2),seat); }
+                bool sharedRoom=HasPcRoom(_binding,role,now/1000) && d.Present(party).Any(p=>
+                    p.Member.SelectionId!=_binding.SelectionId &&
+                    HasPcRoom(p.Member,owner._inWorld[p.Member.SelectionId].Character.Character,now/1000));
+                try { return escort.Deliver(role,owner.DungeonStore,channel,owner.Effects(channel).Value(2),seat,sharedRoom); }
                 catch (Microsoft.Data.Sqlite.SqliteException) { escort.Retry(now); throw; }
             }
         }
@@ -452,8 +492,7 @@ internal sealed partial class NativeWorldSessions
                     standardDropRate:owner.Effects(serverGroup,channelId).MonsterDropRate(owner.DungeonStore.MonsterTableRatio),
                     tableRatio:owner.DungeonStore.MonsterTableRatio,
                     growthMembers:peers.Count(p=>p.Character.Character.GrowthContractUntil>run.CurrentUtcSecond),
-                    pcDrops:owner.DungeonStore.PcDropEvents(peers.Any(p=>owner._pcRoomSessions.Contains(p.Member.SelectionId)
-                        || owner._pcRoomRealms.Contains(p.Member.ServerGroup) || p.Character.Character.PcRoomUntil>run.CurrentUtcSecond)));
+                    pcDrops:owner.DungeonStore.PcDropEvents(peers.Any(p=>HasPcRoom(p.Member,p.Character.Character,run.CurrentUtcSecond))));
                 var prepared = run.PrepareGroundItems(drops, checked((ushort)mob.Id), amplifierResolved: true);
                 var dropList = MonsterDropPackets.DropList(prepared, NativeItemCatalog.For(resources.Archive));
                 var awards = owner.DungeonStore.AwardMonsterKill(peers.Select(p => (p.Account.Id, p.Character.Character.Id,
@@ -552,8 +591,7 @@ internal sealed partial class NativeWorldSessions
                 float globalExperience=owner.Effects(channel).Value(2);
                 long now=owner.DungeonTime.GetUtcNow().ToUnixTimeSeconds();
                 // Local GM PC-room membership has a single room per realm.
-                var pcRoom=peers.Select((p,i)=>owner._pcRoomSessions.Contains(p.Member.SelectionId) ||
-                    owner._pcRoomRealms.Contains(p.Member.ServerGroup) || characters[i].Character.PcRoomUntil>now).ToArray();
+                var pcRoom=peers.Select((p,i)=>HasPcRoom(p.Member,characters[i].Character,now)).ToArray();
                 bool sharedRoom=pcRoom.Count(active=>active)>1;
                 for (int i = 0; i < peers.Length; i++)
                 {
@@ -574,11 +612,16 @@ internal sealed partial class NativeWorldSessions
             }
         }
 
-        internal void LeavePartyDungeon(Guid visit)
+        internal int? LeavePartyDungeon(Guid visit)
         {
             lock (owner._worldGate)
-                if (CurrentParty is { Dungeon: { } dungeon } party && dungeon.Visit == visit)
-                    owner.RemoveDungeonMember(party, _binding!);
+            {
+                if (CurrentParty is not { Dungeon: { } dungeon } party || dungeon.Visit != visit) return null;
+                int? abandoned = dungeon.Run is { BattleEnded:false } run
+                    ? run.Scene.DungeonId : null;
+                owner.RemoveDungeonMember(party, _binding!);
+                return abandoned;
+            }
         }
     }
 }

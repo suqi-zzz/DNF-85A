@@ -8,6 +8,21 @@ namespace Native85Server.Verification;
 /// <summary>Creates real CRC/encryption-valid archive variants in an isolated fixture directory.</summary>
 internal static class NativePvfFixture
 {
+    internal static byte[] StackableAliases(NativePvfArchive source,params int[] ids)
+    {
+        const string path="stackable/stackable.lst";
+        var tokens=source.Tokens(path);
+        int example=Enumerable.Range(0,tokens.Count/2).Select(i=>i*2).Single(i=>tokens[i].Integer==8049);
+        using var bytes=new MemoryStream();
+        bytes.Write(source.Read(path));
+        using var writer=new BinaryWriter(bytes);
+        foreach(int id in ids)
+        {
+            if(tokens.Any(t=>t.Type==2 && t.Integer==id)) continue;
+            writer.Write((byte)2);writer.Write(id);writer.Write((byte)7);writer.Write(tokens[example+1].Raw);
+        }
+        return bytes.ToArray();
+    }
     internal static void Write(NativePvfArchive source, string destination, IReadOnlyDictionary<string, byte[]> replacements)
     {
         replacements = replacements.ToDictionary(pair => pair.Key.Replace('\\', '/'), pair => pair.Value, StringComparer.OrdinalIgnoreCase);

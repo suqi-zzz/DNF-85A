@@ -13,6 +13,7 @@ internal sealed partial class LocalStore
             using var tx = db.BeginTransaction(deferred: false);
             var owner = LoadCharacter(db, tx, role.AccountId, role.Id, resources.Templates[role.Job], resources.Archive);
             var state = owner.State;
+            var catalog = NativeItemCatalog.For(resources.Archive);
             long cost = (long)count * (offer.Rule == 0 ? offer.Price : offer.MaterialCount);
             if (count <= 0 || cost is < 0 or > int.MaxValue || stockLeft < 0) return (null, [0,95]);
             WorldItem? material = null;
@@ -22,12 +23,10 @@ internal sealed partial class LocalStore
             }
             else
             {
-                material = state.Items.Where(i => i.Location == "main" && i.ItemId == offer.Material && i.Stackable)
-                    .MinBy(i => i.Slot);
-                if (material == null || material.Count < cost) return (null, [0,10]);
+                material = FindDailyStack(state,catalog.Get(offer.Material));
+                if (material is not {Stackable:true} || material.Count < cost) return (null, [0,10]);
                 if (material.UnlockAtUtc.HasValue) return (null, [0,213]);
             }
-            var catalog = NativeItemCatalog.For(resources.Archive);
             if (!TryInsertNativeItems(state, [(offer.Item,count)], catalog, out var inserted) || inserted.Changed.Count != 1)
                 return (null,[0,4]);
             var updated = inserted.State;

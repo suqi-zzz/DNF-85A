@@ -10,6 +10,7 @@ internal static class NativeAvatarSocketSelfTest
 {
     internal static async Task Run(NativePvfArchive source, string directory)
     {
+        await HiddenOptions(source,Directory.CreateDirectory(Path.Combine(directory,"hidden")).FullName);
         const int avatarId = 101500533, toolId = 10014841;
         const int weaponId=101600001;
         string weapon=NativeItemCatalog.For(source).Get(weaponId).Resource;
@@ -93,6 +94,73 @@ internal static class NativeAvatarSocketSelfTest
         Check((await client.ReadUntil(1,206)).Body.AsSpan().StartsWith(new byte[]{0,19}));
         Check(Reload().Items.Single(i=>i.ItemId==toolId).Count==1);
         Console.WriteLine("PASS avatar socket opening, new PVF socket colors, slot mismatch, rollback/retry and duplicate prevention");
+    }
+
+    private static async Task HiddenOptions(NativePvfArchive source,string directory)
+    {
+        const int material=2675818,style=101500533;
+        const string rule="etc/avatar_roulette/avatarfixedhiddenoptionlist.etc";
+        string file=NativeItemCatalog.For(source).Get(style).Resource;
+        var changes=new Dictionary<string,byte[]> {["stackable/stackable.lst"]=NativePvfFixture.StackableAliases(source,material)};
+        changes[file]=NativePvfFixture.AppendIntegerSection(source.Read(file),NativePvfFixture.EnsureString(source,changes,"[hidden option]"));
+        var rows=source.Tokens(rule);
+        int upper=NativePvfSections.FindUnique(rows,rule,"[upper]");
+        int end=NativePvfSections.FindUnique(rows,rule,"[/upper]");
+        void Pool(int selected,string path)
+        {
+            var bytes=source.Read(rule);
+            int entry=0;
+            for(int i=upper+1;i<end;i++)
+                if(rows[i+1].Type==5)
+                    NativePvfFixture.ChangeToken(source,rule,rows[i],++entry==selected ? 10000u : 0u,bytes);
+            changes[rule]=bytes;
+            NativePvfFixture.Write(source,path,changes);
+        }
+        string live=Path.Combine(directory,"potential.pvf"),next=Path.Combine(directory,"next.pvf");
+        Pool(1,live);
+        string database=Path.Combine(directory,"native85.db");
+        var store=new LocalStore(database);
+        var account=store.Login("potential",20,1);
+        var template=CharacterTemplates.Load(source)[0];
+        Check(store.Create(account,"Potential"u8.ToArray(),template)==0);
+        var role=store.Characters(account.Id).Single();
+        using var settings=new NativePvfResources(live,1);
+        var granted=store.GmGiveAvatar(role,settings,style,0,0);
+        var original=granted.Owner.State.Items.Single(i=>i.ItemId==style);
+        Check(original.Avatar!.Expansion==1);
+        var supply=store.PickupMonsterStackable(account.Id,role.Id,template,settings.Archive,
+            NativeItemFactory.Standalone.CreateDefault(NativeItemCatalog.For(settings.Archive).Get(material),2,0));
+        Check(supply.Error==0);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        using var log=new StringWriter();
+        await using var host=new ServerHost(settings.Archive,directory,log);
+        await using var client=await NativeNetworkRecoverySelfTest.Client.Connect(host,settings.Channels.Single(c=>c.ChannelId==11),timeout.Token);
+        await client.Login(account.Login);await client.Select();
+        byte[] Request(int slot)=>[..BitConverter.GetBytes((ushort)supply.DestinationSlot),..BitConverter.GetBytes((ushort)slot)];
+        await client.Send(659,Request(99));
+        Check((await client.ReadUntil(1,659)).Body.AsSpan().StartsWith(new byte[]{0,22}));
+        Pool(63,next);settings.Dispose();File.Move(next,live,true);
+        using var revised=new NativePvfArchive(live);
+        WorldState Load()=>store.LoadCharacter(account.Id,role.Id,template,revised).State;
+        var frame=client.Encode(659,Request(granted.Slot));
+        using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+        db.Open();using var fault=db.CreateCommand();
+        fault.CommandText="CREATE TRIGGER reject_hidden BEFORE UPDATE ON character_world_state BEGIN SELECT RAISE(ABORT,'hidden fault'); END";
+        fault.ExecuteNonQuery();
+        try
+        {
+            await client.Write(frame);Check((await client.ReadUntil(1,659)).Body.AsSpan().StartsWith(new byte[]{0,19}));
+            Check(Load().Items.Single(i=>i.ItemId==material).Count==2 && Load().Items.Single(i=>i.ItemId==style).Avatar!.Expansion==1);
+        }
+        finally {fault.CommandText="DROP TRIGGER reject_hidden";fault.ExecuteNonQuery();}
+        await client.Write(frame);
+        var reply=new PacketReader((await client.ReadUntil(1,659)).Body);
+        Check(reply.Byte()==1 && reply.U16()==granted.Slot && reply.U16()==63);
+        await client.Write(frame);Check((await client.ReadUntil(1,659)).Body[0]==0);
+        var saved=Load();var updated=saved.Items.Single(i=>i.ItemId==style);
+        Check(updated.Avatar!.Expansion==63 && updated.AdditionalInfo==original.AdditionalInfo &&
+            updated.Avatar.Sockets.SequenceEqual(original.Avatar.Sockets) && saved.Items.Single(i=>i.ItemId==material).Count==1);
+        Console.WriteLine("PASS avatar hidden option: creation 1, CMD659 hot switch 63, identity, sockets, rollback, retry and replay");
     }
 
     private static void Check(bool ok,[System.Runtime.CompilerServices.CallerArgumentExpression(nameof(ok))] string? expr=null)

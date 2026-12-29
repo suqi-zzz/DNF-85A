@@ -167,6 +167,7 @@ internal sealed class TutorialRun : INativeDungeonRun
     private bool _clearTriggered;
     private long? _lastObjectSequence;
     internal bool ClearNotificationSent { get; private set; }
+    internal bool BattleEnded => ClearNotificationSent || Escort?.Complete==true;
     internal long? LoadingDue { get; private set; }
     private long _roomRequestSequence;
     internal long? BossResolutionDue { get; private set; }
@@ -184,9 +185,9 @@ internal sealed class TutorialRun : INativeDungeonRun
     internal NativeRevivalState Life {get;}=new();
     // The failure timer checks the party's victory flag again at dispatch.
     // A pending hit can finish the room while its owner is down.
-    internal long? DefeatDue => ClearNotificationSent || Scene.Practice ? null : Life.Deadline;
+    internal long? DefeatDue => BattleEnded || Scene.Practice ? null : Life.Deadline;
     internal bool RecordDeath(long sequence,long now,bool blessed=false)=>
-        Current.Loaded && !ClearNotificationSent && Life.Die(sequence,now,blessed,Scene.VillageFight ? 3000 : 10000);
+        Current.Loaded && !BattleEnded && Life.Die(sequence,now,blessed,Scene.VillageFight ? 3000 : 10000);
     internal bool CanRevive(long sequence)=>Life.CanRevive(sequence);
     internal bool CanReportResult => !Scene.Practice && (Scene.TowerFloor == 0 || Scene.Aincrad && TowerRewardSent) && ClearNotificationSent
         && (_conditionCounts.Length == 0 || _conditionProgress >= _conditionTarget);

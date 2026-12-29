@@ -12,7 +12,8 @@ internal sealed record NativeCeraGoods(uint GoodsNo, int Group, int ItemId, int 
 }
 internal sealed record NativePremiumProduct(int Type, int TargetItem, byte Days, bool Restricted, int FixedExpiry, bool LocalRealm)
 {
-    internal bool SupportsCheckout => Days != 0 && Type is 8 or 12 or 22 or 27 or 29 or 33 or 79 or 92;
+    internal bool SupportsCheckout => Days != 0 && (Type is 8 or 12 or 22 or 27 or 29 or 33 or 79 or 92 || DiscountPercent>0);
+    internal int DiscountPercent {get;init;}
     internal int ExperiencePercent { get; init; }
     internal int FatiguePercent { get; init; }
     internal int AdvantageExperience { get; init; }
@@ -76,7 +77,7 @@ internal sealed class NativeCeraCatalog
     {
         var parsed = Parse(new[] { "etc/newcashshop.etc", "cashshop/sudden_shop_1.shp", "cashshop/sudden_shop_2.shp", "cashshop/sudden_shop_3.shp" }
             .Select(path => (path, value.Tokens(path))));
-        var contracts = ParsePremiumItems(value.Tokens("etc/premiumlist_new.etc"),out var byType);
+        var contracts = ParsePremiumItems(value,out var byType);
         return new(parsed.Goods, parsed.BonusRanges)
         { BuyLimits = ParseLimits(value.Tokens("etc/newcashshop_restrict.etc")),
           RestrictCodes = parsed.RestrictCodes, RestrictedItems = parsed.RestrictedItems, AvatarCoinItem = ReadAvatarCoinItem(value.Tokens(AvatarRoulettePath)),
@@ -128,7 +129,7 @@ internal sealed class NativeCeraCatalog
 
     private sealed class PremiumSection
     {
-        internal int Target, Days, Expiry, OverSkill, ExperiencePercent, QuestDropPercent;
+        internal int Target, Days, Expiry, OverSkill, ExperiencePercent, QuestDropPercent, Discount;
         internal int FatiguePercent,AdvantageExperience,InventoryPercent;
         internal List<int> IndependentDropPercent = [];
         internal Dictionary<string,int> OverEquip = [];
@@ -140,14 +141,26 @@ internal sealed class NativeCeraCatalog
         internal readonly List<(int Item, byte Days, bool Restricted)> Items = [];
     }
 
-    private static Dictionary<int, NativePremiumProduct> ParsePremiumItems(IReadOnlyList<ScriptToken> tokens,
+    private static Dictionary<int, NativePremiumProduct> ParsePremiumItems(NativePvfArchive archive,
         out Dictionary<int,NativePremiumProduct> byType)
     {
         const string path = "etc/premiumlist_new.etc";
+        var tokens=archive.Tokens(path);
         var sections = new Dictionary<int, PremiumSection>();
         var equipmentGroups = new List<string[]> { Array.Empty<string>() };
         int at = 0;
         var section = sections[0] = new();
+        // This client keeps the type-28 discount in the older table, without a target-item field.
+        if(!Enumerable.Range(0,tokens.Count-1).Any(i=>tokens[i].Text=="[type]" && tokens[i+1].Integer==28))
+        {
+            const string legacy="etc/premiumlist.etc";
+            var old=archive.Tokens(legacy);
+            int start=Enumerable.Range(0,old.Count-1).FirstOrDefault(i=>old[i].Text=="[type]" && old[i+1].Integer==28,-1);
+            if(start>=0)
+            {
+                tokens=[..tokens,old[start],..old.Skip(start+1).TakeWhile(t=>t.Text!="[type]")];
+            }
+        }
         int Number() => at < tokens.Count ? tokens[at++].ScanInt(path) : throw new InvalidDataException(path);
         while (at < tokens.Count)
         {
@@ -167,6 +180,10 @@ internal sealed class NativeCeraCatalog
                     }
                     break;
                 case "[over skill]": section.OverSkill = checked((ushort)Number()); break;
+                case "[cerashop discount rate]":
+                    section.Discount=Number();
+                    if(section.Discount is <0 or >100) throw new InvalidDataException($"{tag.SourcePath} 商城折扣比例超出 0–100：{section.Discount}");
+                    break;
                 case "[bonus exp]": section.ExperiencePercent = Number(); break;
                 case "[exp]": section.AdvantageExperience=checked((ushort)Number());break;
                 case "[fatigue]": section.FatiguePercent=checked((ushort)Number());break;
@@ -245,6 +262,7 @@ internal sealed class NativeCeraCatalog
         byType=[];
         foreach (var (type, row) in sections)
         {
+            if(type==28 && row.Target==0) row.Target=48;
             if (type==79 && row.IndependentDropPercent.Count!=4)
                 throw new InvalidDataException($"{path} 会员 79 的独立掉落应有四个人数档，实际 {row.IndependentDropPercent.Count}。");
             if (row.Items.Count == 0) row.Items.Add((row.Target, unchecked((byte)row.Days), false));
@@ -252,6 +270,7 @@ internal sealed class NativeCeraCatalog
             {
                 var product=new NativePremiumProduct(type,row.Target,days,restrict,row.Expiry,row.Local)
                     { OverSkill=row.OverSkill, OverEquip=row.OverEquip, ExperiencePercent=row.ExperiencePercent,
+                        DiscountPercent=row.Advantage ? row.Discount : 0,
                         FatiguePercent=row.Advantage ? row.FatiguePercent : 0,
                         AdvantageExperience=row.Advantage ? row.AdvantageExperience : 0,
                         InventoryPercent=row.Advantage ? row.InventoryPercent : 0,

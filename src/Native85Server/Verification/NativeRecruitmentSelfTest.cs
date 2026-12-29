@@ -95,6 +95,17 @@ internal static class NativeRecruitmentSelfTest
             NativePvfFixture.Write(archive, chatPvf, new Dictionary<string, byte[]> {
                 [parameters] = NativePvfFixture.ChangeAfter(archive, parameters, "[max clean chatting count]", 1, 10)
             });
+        const string pcWorld="etc/worlddroppcroom.etc";
+        byte[] CouponWorld()
+        {
+            Check(store.GmSetEvent(22,true,0,0));
+            var table=archive.Tokens(pcWorld);
+            var weights=archive.Read(pcWorld);
+            for(int i=0;i<table.Count-1;i++)
+                if(table[i].Type==2 && table[i].Integer==7455)
+                    NativePvfFixture.ChangeToken(archive,pcWorld,table[i+1],100001,weights);
+            return weights;
+        }
         if (dungeonTest || routingTest)
         {
             string dgn = NativeDungeonCatalog.For(archive).Get(1).Resource;
@@ -108,6 +119,8 @@ internal static class NativeRecruitmentSelfTest
                 using var benefits=new NativePvfResources(archive.Path,1);
                 foreach(var member in new[]{leader,observer})
                     store.GmPcRoomDay(store.Characters(member.Id).Single(),benefits);
+                Check(store.GmSetEvent(8,true,150,0));
+                files[pcWorld]=CouponWorld();
                 files[gaugeFile]=NativePvfFixture.ChangeAfter(archive,gaugeFile,"[base rising value]",1,20);
             }
             if (routingTest)
@@ -119,6 +132,8 @@ internal static class NativeRecruitmentSelfTest
         }
         if (quickPartyTest)
         {
+            using var benefits=new NativePvfResources(archive.Path,1);
+            store.GmPcRoomDay(store.Characters(leader.Id).Single(),benefits);
             const string quick = "etc/quickparty.etc", hell = "etc/hellparty.etc";
             var baseRules = new NativeQuickPartyRules(archive);
             Check(baseRules.RandomHellWeights(quickDungeon, 2, 60) == (20, 80));
@@ -130,7 +145,7 @@ internal static class NativeRecruitmentSelfTest
             NativePvfFixture.ChangeAfter(archive, quick, "[increase gold card]", 2, 125, quickData);
             byte[] hellData = NativePvfFixture.SetIntegerTags(archive, hell,
                 new Dictionary<string, int> { ["[base value]"] = 100, ["[guide line value]"] = 0 });
-            NativePvfFixture.Write(archive, chatPvf, new Dictionary<string, byte[]> { [quick] = quickData, [hell] = hellData });
+            NativePvfFixture.Write(archive, chatPvf, new Dictionary<string, byte[]> { [quick] = quickData, [hell] = hellData, [pcWorld]=CouponWorld() });
         }
         using var chatArchive = chatTest || dungeonTest || routingTest || quickPartyTest ? new NativePvfArchive(chatPvf) : null;
         if (quickPartyTest)
@@ -139,13 +154,22 @@ internal static class NativeRecruitmentSelfTest
             Check(changed.RandomHellWeights(quickDungeon, 2, 60) == (100, 0) && changed.ResultCardGold(100, 2) == 225);
         }
         var routeClock = new RoutingClock();
-        await using var host = new ServerHost(chatArchive ?? archive, directory, log, routingTest || revivalTest ? routeClock : null);
+        int generatedRuns=0;
+        NativeTutorialMonsterDropGenerator TestDrops(NativePvfArchive a)
+        {
+            Interlocked.Increment(ref generatedRuns);
+            return NativeTutorialMonsterDropGenerator.CreateForTest(a,22);
+        }
+        await using var host = new ServerHost(chatArchive ?? archive, directory, log, routingTest || revivalTest || quickPartyTest ? routeClock : null,
+            tutorialDropGenerator:quickPartyTest ? TestDrops : null);
         // ServerHost owns its snapshots after construction. Release the fixture's source handle before replacement.
         chatArchive?.Dispose();
         if (quickPartyTest)
         {
-            await CheckQuickParty(host, channel, leader, observer, quickDungeon, quickGate, timeout.Token);
+            await CheckQuickParty(host, channel, store, archive, leader, observer, quickDungeon, quickGate, routeClock,timeout.Token);
+            routeClock.Elapsed.Start(); // Four-player card settlement uses real elapsed time after the exact defeat deadline test.
             await CheckFullPartySettlement(host, channel, store, chatPvf, directory, timeout.Token);
+            if(generatedRuns!=3) throw new InvalidDataException($"双人匹配、重入和四人匹配应创建 3 次掉落生成器，实际 {generatedRuns}");
             return;
         }
         await using var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, timeout.Token);
@@ -554,6 +578,7 @@ internal static class NativeRecruitmentSelfTest
                             .Where(item => item.ItemId == 3055).Sum(item => item.Count);
                     }
                     Check(acquired == 1);
+                    Check(room.Body[29]==1 && !Enumerable.Range(0,report[2]).Any(n=>BitConverter.ToInt32(report,5+29*n)==7455));
                     await first.Send(39, death);
                     Check((await first.ReadUntil(1,39)).Body[0] == 0);
                 }
@@ -604,6 +629,8 @@ internal static class NativeRecruitmentSelfTest
                 var exp=peer.Seen.Last(p=>p.Class==0 && p.Id==35).Body;
                 uint basis=BitConverter.ToUInt32(exp),bonus=BitConverter.ToUInt32(exp,29);
                 if(basis==0 || bonus!=basis) throw new InvalidDataException($"PC room party EXP expected {basis}, got {bonus}");
+                if(exp[16]!=2 || BitConverter.ToUInt32(exp,17)!=basis*3/2)
+                    throw new InvalidDataException($"活动 8 的队员经验应为 {basis*3/2}，实际 {BitConverter.ToUInt32(exp,17)} 类型 {exp[16]}");
             }
             foreach (ushort command in new ushort[] {69,70})
             {
@@ -659,7 +686,8 @@ internal static class NativeRecruitmentSelfTest
     private sealed class RoutingClock : TimeProvider
     {
         internal DateTimeOffset Now = DateTimeOffset.UtcNow;
-        public override DateTimeOffset GetUtcNow() => Now;
+        internal readonly System.Diagnostics.Stopwatch Elapsed=new();
+        public override DateTimeOffset GetUtcNow() => Now+Elapsed.Elapsed;
     }
 
     private static async Task CheckPlayerDrop(NativeNetworkRecoverySelfTest.Client first, NativeNetworkRecoverySelfTest.Client second,
@@ -744,8 +772,9 @@ internal static class NativeRecruitmentSelfTest
         Console.WriteLine("PASS CMD47/NOTI40/CMD43 shared room, stack conservation, fault retry, replay, gold division, locked and enchanted equipment identity");
     }
 
-    private static async Task CheckQuickParty(ServerHost host, ChannelDefinition channel, LocalAccount leader,
-        LocalAccount observer, ushort dungeon, (int Town, int Area) gate, CancellationToken token)
+    private static async Task CheckQuickParty(ServerHost host, ChannelDefinition channel, LocalStore store,
+        NativePvfArchive archive, LocalAccount leader,
+        LocalAccount observer, ushort dungeon, (int Town, int Area) gate, RoutingClock clock,CancellationToken token)
     {
         await using var first = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
         await using var second = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, token);
@@ -783,6 +812,65 @@ internal static class NativeRecruitmentSelfTest
         byte[] firstLoaded = (await first.ReadUntil(0,30)).Body;
         byte[] secondLoaded = (await second.ReadUntil(0,30)).Body;
         Check(firstLoaded.SequenceEqual(secondLoaded));
+        var templates=CharacterTemplates.Load(archive);
+        Check(room[16]>0 && room[29]>1);
+        ushort uid=BitConverter.ToUInt16(room,23);
+        await second.Send(39,NativeNetworkGlobalTutorialSelfTest.DieMonster(uid,suppressDrops:false));
+        var report=(await second.ReadUntil(0,38)).Body;
+        Check(Enumerable.SequenceEqual(report,(await first.ReadUntil(0,38)).Body));
+        int coupon=Enumerable.Range(0,report[2]).Select(n=>3+29*n).Single(n=>BitConverter.ToInt32(report,n+2)==7455);
+        ushort couponUid=BitConverter.ToUInt16(report,coupon);
+        var claim=new byte[16];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(claim,couponUid);
+        await first.Send(43,claim);
+        Check((await first.ReadUntil(1,43)).Body[0]==1);
+        await second.Send(43,claim);
+        Check((await second.ReadUntil(1,43)).Body[1]==21);
+        int coupons=new[]{leader,observer}.Sum(member=>{
+            var recipient=store.Characters(member.Id).Single();
+            return store.LoadCharacter(member.Id,recipient.Id,templates[recipient.Job],archive).State.Items
+                .Where(item=>item.ItemId==7455).Sum(item=>item.Count);
+        });
+        Check(coupons==1);
+        Console.WriteLine("PASS event 22: shared 7455 drop, one pickup and other member duplicate refused");
+        byte Stamina(LocalAccount account)
+        {
+            var role=store.Characters(account.Id).Single();
+            return store.LoadCharacter(account.Id,role.Id,templates[role.Job],archive).State.Stamina;
+        }
+        Check(Stamina(leader)==100 && Stamina(observer)==100);
+        var members=new[]{first,second};
+        foreach(var member in members)
+        {
+            await member.Send(40,new byte[4]);
+            foreach(var peer in members) Check((await peer.ReadUntil(0,32)).Body[2]==0);
+        }
+        clock.Now=clock.Now.AddMilliseconds(9999);
+        foreach(var peer in members)
+        {
+            await peer.Send(439,[]); await peer.ReadUntil(1,439);
+            Check(!peer.Seen.Any(p=>p.Class==0 && p.Id==33));
+        }
+        clock.Now=clock.Now.AddMilliseconds(1);
+        foreach(var peer in members) await peer.Send(439,[]);
+        foreach(var peer in members) await peer.ReadUntil(0,24);
+        if(Stamina(leader)!=100 || Stamina(observer)!=10)
+            throw new InvalidDataException($"全灭体力应为网吧 100、普通 10，实际 {Stamina(leader)}、{Stamina(observer)}");
+        foreach(var peer in members) { await peer.Send(439,[]); await peer.ReadUntil(1,439); }
+        Check(!first.Seen.Any(p=>p.Class==0 && p.Id==33));
+        Check(second.Seen.Single(p=>p.Class==0 && p.Id==33).Body[0]==10);
+        Console.WriteLine("PASS party defeat at 10000 ms: type 12 exempt, normal stamina 10 persisted and one NOTI33");
+        await first.Send(15,[]);
+        foreach(var peer in members) await peer.ReadUntil(0,27);
+        await first.Send(16,[(byte)dungeon,(byte)(dungeon>>8),0,0,0]);
+        foreach(var peer in members) { await peer.ReadUntil(0,29); await peer.Send(37,new byte[8]); }
+        foreach(var peer in members) await peer.ReadUntil(0,30);
+        await second.Send(42,[]);
+        Check((await second.ReadUntil(0,33)).Body[0]==10);
+        await first.Send(42,[]); await first.ReadUntil(0,24);
+        await first.Send(439,[]); await first.ReadUntil(1,439);
+        Check(!first.Seen.Any(p=>p.Class==0 && p.Id==33) && Stamina(leader)==100);
+        Console.WriteLine("PASS party CMD42 follows the same individual exemptions");
         Console.WriteLine("PASS quick party register, cancel, requeue and two level-60 members entering a shared random Hell Party with difficulty A from the changed PVF");
     }
 
@@ -880,9 +968,9 @@ internal static class NativeRecruitmentSelfTest
         finally { foreach (var peer in clients) await peer.DisposeAsync(); }
     }
 
-    private static void Check(bool ok)
+    private static void Check(bool ok,[System.Runtime.CompilerServices.CallerLineNumber] int line=0)
     {
-        if (!ok) throw new InvalidDataException("Party recruitment self-test failed.");
+        if (!ok) throw new InvalidDataException($"Party recruitment self-test failed at line {line}.");
     }
 
     private static async Task Barrier(NativeNetworkRecoverySelfTest.Client peer)

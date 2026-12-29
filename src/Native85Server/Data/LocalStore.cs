@@ -76,7 +76,7 @@ internal sealed partial class LocalStore
     {
         int? Param(int id) => LoadEventParameter(db, tx, id, now);
         var cera = Param(17);
-        return new(new(Param(16).HasValue,Param(19).HasValue,Param(3) ?? 0,Param(15).HasValue,Param(29).HasValue),
+        return new(new(Param(16).HasValue,Param(19).HasValue,Param(3) ?? 0,Param(15).HasValue,Param(29).HasValue,Param(8) ?? 0,Param(24) ?? 0),
             Param(87).HasValue,Param(1).HasValue,Param(36).HasValue,Param(7) ?? 1,Param(58).HasValue,
             Param(2) ?? 100,Param(9),cera is > 1000 ? 0 : cera,LoadEventWords(db,tx,22,now),Param(48).HasValue);
     }

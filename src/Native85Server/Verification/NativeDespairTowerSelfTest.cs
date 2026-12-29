@@ -349,6 +349,36 @@ internal static class NativeDespairTowerSelfTest
             Console.WriteLine("PASS dynamic tower roster hole, selected profile packet, pinned admission, nine drops and period reward");
             return;
         }
+        await using(var retry=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+        {
+            await ToGate(retry);await retry.Send(16,selectFloor);await retry.ReadUntil(0,29);
+            var initial=Reload();
+            int mark=retry.Seen.Count;
+            using var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=database}.ToString());
+            db.Open();using var fault=db.CreateCommand();
+            fault.CommandText="""
+                CREATE TRIGGER reject_tower_debit BEFORE UPDATE OF document ON character_world_state
+                WHEN json_extract(NEW.document,'$.Despair.Entries')>json_extract(OLD.document,'$.Despair.Entries')
+                BEGIN SELECT RAISE(ABORT,'isolated tower debit'); END
+                """;
+            fault.ExecuteNonQuery();
+            try
+            {
+                await retry.Send(37,new byte[8]);await retry.Send(439,[]);await retry.ReadUntil(1,439);
+            }
+            finally { fault.CommandText="DROP TRIGGER reject_tower_debit";fault.ExecuteNonQuery(); }
+            var rejected=retry.Seen.Skip(mark).ToArray();
+            var after=Reload();
+            if(!rejected.Any(p=>p.Class==0 && p.Id==24) || rejected.Any(p=>p.Class==0 && p.Id is 30 or 33 ||
+                p.Class==1 && p.Id==37 && p.Body[0]==1) || after.Despair!=initial.Despair ||
+                after.Items.Single(i=>i.ItemId==4473)!=initial.Items.Single(i=>i.ItemId==4473))
+                throw new InvalidDataException("绝望塔首房扣票异常后应完整回滚并回城");
+            await retry.Send(15,[]);await retry.ReadUntil(0,27);
+            await retry.Send(16,selectFloor);await retry.ReadUntil(0,29);
+            await retry.Send(42,[]);await retry.ReadUntil(0,24);
+            if(Reload().Despair!=initial.Despair) throw new InvalidDataException("重新选层未完成加载却计入次数");
+            Console.WriteLine("PASS TOD: failed first-room debit rolls back, returns to town and permits re-entry on the same connection");
+        }
         await using(var first=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
         {
             await ToGate(first);await first.Send(16,selectFloor);
@@ -406,6 +436,8 @@ internal static class NativeDespairTowerSelfTest
             grant.Parameters.AddWithValue("$id",role.Id);grant.ExecuteNonQuery();
         }
         int towerCoins=Reload().Coins;
+        await NativeRevivalPotionSelfTest.GrantAndUse(tomorrow,store,role,template,resources.Archive,2600020,19);
+        Console.WriteLine("PASS TOD: restricted blessing remains in inventory, normal revival window follows");
         ushort selectedUid=SelectedUid(tomorrow);
         var floorRule=resources.Dungeons.Get(resources.Tower.Dungeon(2));
         if(floorRule.CoinLimit!=3) throw new InvalidDataException("TOD floor 2 coin limit");

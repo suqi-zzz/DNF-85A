@@ -22,12 +22,10 @@ internal sealed partial class LocalStore
         {
             if (entitlement.Type==79) growthEnd=now+entitlement.Seconds;
             if (!types.TryGetValue(entitlement.Type,out var product)) continue;
-            if(product.ApplyWeekdays.Length==0 || product.ApplyWeekdays.Contains(weekday))
-            {
-                fatigue=checked(fatigue+product.FatiguePercent);
-                experience=checked(experience+product.AdvantageExperience);
-                inventory=checked(inventory+product.InventoryPercent);
-            }
+            if(product.ApplyWeekdays.Length!=0 && !product.ApplyWeekdays.Contains(weekday)) continue;
+            fatigue=checked(fatigue+product.FatiguePercent);
+            experience=checked(experience+product.AdvantageExperience);
+            inventory=checked(inventory+product.InventoryPercent);
             skillLevels = Math.Max(skillLevels,product.OverSkill);
             foreach (var (kind,levels) in product.OverEquip)
                 equipment[kind] = Math.Max(equipment.GetValueOrDefault(kind),levels);

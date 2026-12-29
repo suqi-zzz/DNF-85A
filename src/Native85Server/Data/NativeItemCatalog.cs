@@ -633,7 +633,7 @@ internal sealed class NativeItemCatalog
                 HatchItem = hatchItem,
                 EquipmentType = equipment ? type : "",
                 MonsterCard = cardId,
-                Avatar = equipment && slot is >=0 and <=10 ? new(tokens,path) : null,
+                Avatar = equipment && slot is >=0 and <=10 ? new(tokens,path,_archive) : null,
                 CardBindRateIndex = bindIndex, BindableMonsterCard = isCard && !cannotBind,
                 IsEnchantCard = type == "[material expert job]" && cardSubtype == 1,
                 ExtractionTools = extractionTools,

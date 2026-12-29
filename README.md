@@ -46,7 +46,9 @@
 
 双击仓库根目录的 `build.bat`。它会还原依赖、编译原生加密库和预编译的单文件服务端，检查 SQLite、加密库与频道配置，并把两部分输出到 `artifacts\package\Server` 和 `artifacts\package\Run`。按上面的目录结构合并即可使用。也可在 GitHub Actions 手动运行 Windows 构建并下载产物。[Windows 构建工作流](https://github.com/suqi-zzz/DNF-85A/actions/workflows/build-windows.yml)
 
-首次构建需要网络。脚本从 v1.0.1 发布包提取五个服务端会话 SDK 文件，从 v1.0.2 发布包提取四个客户端组件，并逐个校验 SHA-256。已有 NuGet 缓存和相应工具链时，也可将对应文件分别放进 `artifacts\dproto85`、`artifacts\client85` 离线构建，或用 `DprotoDirectory`、`ClientComponentsDirectory` 指向现有组件目录。
+首次构建需要网络。脚本从 v1.0.1 发布包提取五个服务端会话 SDK 文件，从 v1.0.12 发布包提取四个客户端组件，并逐个校验 SHA-256。已有 NuGet 缓存和相应工具链时，也可将对应文件分别放进 `artifacts\dproto85`、`artifacts\client85-v1.0.12` 离线构建，或用 `DprotoDirectory`、`ClientComponentsDirectory` 指向现有组件目录。
+
+v1.0.12 更新了 `Run\DNFServer.dll`。从旧版升级时请同时更新 `Run`。自行设置过 `ClientComponentsDirectory` 的开发者，请改用新版四件套或取消该变量，让脚本自动下载。原有 `artifacts\client85` 缓存可以保留。
 
 ## 常见问题
 

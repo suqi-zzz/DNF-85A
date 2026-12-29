@@ -121,19 +121,20 @@ internal sealed class NativeSecretShop
 internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeonDefinition dungeon)
 {
     private readonly NativeMt19937 _random = new(unchecked((uint)Random.Shared.NextInt64()));
-    private readonly Dictionary<int, List<(SecretShopOffer Offer, bool Event)>> _stock = [];
+    private readonly Dictionary<(int Character,int Npc), List<(SecretShopOffer Offer, bool Event)>> _stock = [];
     private readonly Dictionary<(int Character, int Item), int> _purchases = [];
     private readonly HashSet<int> _shopping = [];
     private readonly object _gate = new();
     private int _npc = -1;
+    private bool _cleared;
     internal (byte[] Message,NativePacket? Menu) GmStock(int character,bool evt)
     {
         lock(_gate)
         {
-            var menu=OpenStock(character,evt);
+            var menu=StockPacket(character,evt);
             string text=menu==null ? "已关闭秘密商人，恢复默认通关商人。" :
-                _stock[character].Count==0 ? $"通关商人已切换为 {_npc}，当前副本没有可售商品。" :
-                $"通关商人已切换为 {_npc}，通关后出现。";
+                _stock[(character,_npc)].Count==0 ? $"通关商人已切换为 {_npc}，当前副本没有可售商品。" :
+                _cleared ? $"通关商人已切换为 {_npc}，可购买商品。" : $"通关商人已切换为 {_npc}，通关后出现。";
             using var w=new PacketWriter();w.U32(0);
             w.Dstr(System.Text.Encoding.UTF8.GetBytes(text));
             return (w.ToArray(),menu);
@@ -147,7 +148,6 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
             if (_npc != npc)
             {
                 _npc = npc;
-                _stock.Clear();
                 _shopping.Clear();
             }
             return Spawn();
@@ -166,23 +166,29 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
     {
         lock (_gate)
         {
-            if (_npc is -1 or 0 or 1000) return null;
-            if (!_stock.TryGetValue(character, out var stock))
-                _stock.Add(character, stock = resources.SecretShop.Stock(_npc, dungeon, _random, evt));
-            using var w = new PacketWriter(); w.I32(stock.Count);
-            foreach (var (offer, special) in stock)
-            {
-                w.I32(offer.Item); w.Byte(offer.Rule); w.I32(offer.Price); w.I32(offer.Limit);
-                w.I32(offer.Material); w.I32(offer.MaterialCount); w.Byte((byte)(special ? 1 : 0));
-            }
-            return new(0, (ushort)NotificationType.ENUM_NOTIPACKET_SECRET_SHOP_ITEM_LIST, w.ToArray());
+            _cleared = true;
+            return StockPacket(character,evt);
         }
+    }
+    private NativePacket? StockPacket(int character, bool evt)
+    {
+        if (_npc is -1 or 0 or 1000) return null;
+        if (!_stock.TryGetValue((character,_npc), out var stock))
+            _stock.Add((character,_npc), stock = resources.SecretShop.Stock(_npc, dungeon, _random, evt));
+        using var w = new PacketWriter(); w.I32(stock.Count);
+        foreach (var (offer, special) in stock)
+        {
+            w.I32(offer.Item); w.Byte(offer.Rule); w.I32(offer.Price);
+            w.I32(Math.Max(0,offer.Limit-_purchases.GetValueOrDefault((character,offer.Item))));
+            w.I32(offer.Material); w.I32(offer.MaterialCount); w.Byte((byte)(special ? 1 : 0));
+        }
+        return new(0, (ushort)NotificationType.ENUM_NOTIPACKET_SECRET_SHOP_ITEM_LIST, w.ToArray());
     }
     internal void SetShopping(int character, bool open)
     {
         lock (_gate)
         {
-            if (open && _stock.ContainsKey(character)) _shopping.Add(character);
+            if (_cleared && open && _stock.ContainsKey((character,_npc))) _shopping.Add(character);
             else _shopping.Remove(character);
         }
     }
@@ -192,7 +198,7 @@ internal sealed class DungeonMerchant(NativePvfResources resources, NativeDungeo
     {
         lock (_gate)
         {
-            if (!_stock.TryGetValue(role.Id, out var stock) || stock.Find(s => s.Offer.Item == item).Offer is not { } offer)
+            if (!_cleared || !_stock.TryGetValue((role.Id,_npc), out var stock) || stock.Find(s => s.Offer.Item == item).Offer is not { } offer)
                 return (null, [0,17]);
             if (!NativeItemCatalog.For(resources.Archive).Get(item).Stackable) count = 1;
             var key = (role.Id, item);

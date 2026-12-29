@@ -345,6 +345,15 @@ internal static class NativeDailyScheduleSelfTest
         db.Open();using var seed=db.CreateCommand();
         seed.CommandText="UPDATE character_world_state SET document=json_set(document,'$.Fatigue',61,'$.UsedFatigue',61) WHERE character_id=$id";
         seed.Parameters.AddWithValue("$id",role.Id);seed.ExecuteNonQuery();
+        var beforeUse=Load();
+        using var stale=new PacketWriter();stale.U16(65);stale.Byte(0);stale.I32(1);stale.I32(10000540);stale.I32(0);
+        await client.Send(44,stale.ToArray());
+        var refused=(await client.ReadUntil(1,44)).Body;
+        var afterStale=Load();
+        if(!refused.AsSpan().StartsWith(new byte[]{0,23}) || afterStale.Fatigue!=beforeUse.Fatigue ||
+            !afterStale.Items.SequenceEqual(beforeUse.Items) || !afterStale.CoolTimeItems.SequenceEqual(beforeUse.CoolTimeItems))
+            throw new InvalidDataException($"跨日后格号 65 中的 7456 被其他物品的 CMD44 误用，结果 {refused[0]} 疲劳 {afterStale.Fatigue}");
+        Console.WriteLine("PASS 7456: stale item request after daily reset preserves slot, fatigue and cooldown");
         await Use(7456,0);
         if(Load().Fatigue!=21) throw new InvalidDataException("原包 40 点疲劳药恢复错误");
         const string potion="stackable/event/vendingmachine/nostrum_recovery_10000540.stk";
@@ -473,7 +482,10 @@ internal static class NativeDailyScheduleSelfTest
         const int bossTower=3505;
         string towerScript=NativeDungeonCatalog.For(source).Get(bossTower).Resource;
         byte[] towerWindow=NativePvfFixture.ChangeStringAfter(source,towerScript,"[schedule]",6,"13:59:59");
-        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[script]=altarWindow,[towerScript]=towerWindow});
+        const int linked=3500;
+        var linkedScript=NativeDungeonCatalog.For(source).Get(linked).Resource;
+        NativePvfFixture.Write(source,pvf,new Dictionary<string,byte[]>{[script]=altarWindow,[towerScript]=towerWindow,
+            [linkedScript]=NativePvfFixture.ChangeAfter(source,linkedScript,"[schedule]",1,22)});
         using var archive = new NativePvfArchive(pvf);
         var clock = new Clock();
         var store = new LocalStore(Path.Combine(directory,"native85.db"));
@@ -534,6 +546,37 @@ internal static class NativeDailyScheduleSelfTest
         }
         CheckWindow(client.Seen,4,10,2,0);
         CheckWindow(client.Seen,0,bossTower,2,0);
+        var admin=store.Login("schedule-admin",20,1);
+        if(store.Create(admin,"AdminDay"u8.ToArray(),template)!=0) throw new InvalidDataException("活动管理员建角失败");
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=Path.Combine(directory,"native85.db")}.ToString()))
+        {
+            db.Open();using var cmd=db.CreateCommand();
+            cmd.CommandText="INSERT INTO gm_manifest(m_id,level) VALUES($account,1)";
+            cmd.Parameters.AddWithValue("$account",admin.Id);cmd.ExecuteNonQuery();
+        }
+        await using(var gm=await NativeNetworkRecoverySelfTest.Client.Connect(host,channel,timeout.Token))
+        {
+            await gm.Login(admin.Login);await gm.Select();
+            async Task Command(string name)
+            {
+                using var text=new PacketWriter();text.Ascii("//"+name);
+                await gm.Send(176,text.ToArray());await gm.Send(439,[]);await gm.ReadUntil(1,439);
+                await client.Send(439,[]);await client.ReadUntil(1,439);
+            }
+            await Command(NativeGameMasterCommands.Load(source).StartMode ?? throw new InvalidDataException("缺少 GM 模式指令"));
+            foreach(bool open in new[]{true,false})
+            {
+                int gmAt=gm.Seen.Count,playerAt=client.Seen.Count;
+                var command=open ? "startevent 22" : "endevent 22";
+                await Command(command);await Command(command);
+                foreach(var packets in new[]{gm.Seen.Skip(gmAt),client.Seen.Skip(playerAt)})
+                {
+                    CheckWindow(packets,0,linked,open ? 1 : 0,open ? 36059 : 0);
+                    if(packets.Count(p=>p.Class==0 && p.Id==554)!=1) throw new InvalidDataException("重复开关不应重发无关日程");
+                }
+            }
+            Console.WriteLine("PASS schedule event: both GM and observer receive one open and one close without unrelated notices");
+        }
         var move=NativeTownDirectionWireSelfTest.Area((byte)gate.Area.Id,5);
         move[0]=checked((byte)gate.Town.Id);
         async Task OpenSelector(NativeNetworkRecoverySelfTest.Client player)
@@ -747,6 +790,29 @@ internal static class NativeDailyScheduleSelfTest
         await OpenSelector(qualified);
         await qualified.Send(16,enter.ToArray());await qualified.ReadUntil(0,543);
         await qualified.Send(37,new byte[8]);await qualified.ReadUntil(1,37);await qualified.ReadUntil(0,30);
+        Task TowerItem(int item,byte error) =>
+            NativeRevivalPotionSelfTest.GrantAndUse(qualified,store,role,template,source,item,error);
+        await TowerItem(2600020,0);
+        await TowerItem(2600029,0);
+        await TowerItem(2600030,7);
+        int blessedMark=qualified.Seen.Count;
+        int previousCoins=store.LoadCharacter(account.Id,role.Id,template,source).State.Coins;
+        var blessedDeath=qualified.Encode(40,[1,0,2,0]);
+        await qualified.Write(blessedDeath);await qualified.Send(439,[]);await qualified.ReadUntil(1,439);
+        var changes=qualified.Seen.Skip(blessedMark).Where(p=>p.Class==0 && p.Id==32).Select(p=>p.Body).ToArray();
+        var recovered=store.LoadCharacter(account.Id,role.Id,template,source).State;
+        if(changes.Length!=2 || changes[0][2]!=0 || changes[1][2]!=2 || BitConverter.ToUInt16(changes[0])!=BitConverter.ToUInt16(changes[1]) ||
+            recovered.PendingDeathTower!=null || recovered.Coins!=previousCoins)
+            throw new InvalidDataException($"领主塔祝福应先阵亡再原地复活，实际 {string.Join(',',changes.Select(p=>p[2]))}，结算={recovered.PendingDeathTower!=null}");
+        await qualified.Write(blessedDeath);
+        if(!(await qualified.ReadUntil(1,40)).Body.AsSpan().StartsWith(new byte[]{0,18}) ||
+            store.LoadCharacter(account.Id,role.Id,template,source).State.PendingDeathTower!=null)
+            throw new InvalidDataException("领主塔重复阵亡包不应进入失败结算");
+        var blockedDoll=store.LoadCharacter(account.Id,role.Id,template,source).State.Items.Single(i=>i.ItemId==2600030);
+        using var summon=new PacketWriter();summon.U16((ushort)blockedDoll.Slot);summon.Byte(0);summon.I32(1);summon.I32(2600030);summon.I32(0);
+        await qualified.Send(44,summon.ToArray());
+        if((await qualified.ReadUntil(1,44)).Body[0]!=1) throw new InvalidDataException("领主塔祝福复活后人偶占用未释放");
+        Console.WriteLine("PASS boss tower blessing: 0/2, no coin or defeat, replay refused and APC released");
         await qualified.Send(40,[1,0,2,0]);await qualified.ReadUntil(0,32);
         var loss=store.LoadCharacter(account.Id,role.Id,template,source);
         var pendingLoss=loss.State.PendingDeathTower ?? throw new InvalidDataException("首领塔首层死亡没有保存结算");

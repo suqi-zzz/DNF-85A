@@ -1,7 +1,10 @@
 namespace Native85Server.Data;
 
 internal sealed record NativeClearRewardEvents(bool FreeGoldCard, bool BlankGoldCardItem, int ExtraExperiencePercent,
-    bool BurningFatigue = false,bool PcRoomBlank=false);
+    bool BurningFatigue = false,bool PcRoomBlank=false,int PcRoomBurningPercent=0,int PartyBonusPercent=0)
+{
+    internal double PartyBonus(int members) => members>1 ? PartyBonusPercent/100.0 : 0;
+}
 
 // These rates are required inputs from their real ownership/party/event
 // owners. The calculator does not grant premium, guild or event eligibility.

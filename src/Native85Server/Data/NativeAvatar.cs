@@ -31,7 +31,9 @@ internal sealed class NativeAvatarDefinition
     internal bool FullOverlay { get; }
     internal bool Clone { get; }
     internal bool SkinSockets { get; }
-    internal NativeAvatarDefinition(IReadOnlyList<ScriptToken> tokens, string path)
+    private readonly NativeAvatarHiddenOptions? _hidden;
+    internal bool HasHiddenOption=>_hidden!=null;
+    internal NativeAvatarDefinition(IReadOnlyList<ScriptToken> tokens, string path,NativePvfArchive archive)
     {
         int at = 0;
         int Number() => at < tokens.Count ? tokens[at++].ScanInt(path) : throw new InvalidDataException(path);
@@ -62,6 +64,7 @@ internal sealed class NativeAvatarDefinition
                         if (AbilityKeys.Count < 100) AbilityKeys.Add(key);
                     }
                     break;
+                case "[hidden option]": _hidden=NativeAvatarHiddenOptions.For(archive);break;
                 case "[full avatar]": FullOverlay = true; break;
                 case "[clear avatar]": Clone = Number() == 1; break;
                 case "[skin emblem socket]": SkinSockets = true; break;
@@ -83,9 +86,9 @@ internal sealed class NativeAvatarDefinition
             }
         }
     }
-    internal AvatarInstance Create(AvatarPurchaseOption option, long utc)
+    internal AvatarInstance Create(AvatarPurchaseOption option, long utc,int grade)
     {
-        return new(option.Days is 0 or 365 ? 0 : checked(utc+86400L*option.Days), BuildSockets(option), 0, FullOverlay);
+        return new(option.Days is 0 or 365 ? 0 : checked(utc+86400L*option.Days), BuildSockets(option), _hidden?.Draw(grade) ?? 0, FullOverlay);
     }
     internal byte[]? MachineSockets()
     {
@@ -112,7 +115,7 @@ internal sealed partial class LocalStore
         cmd.CommandText="INSERT INTO avatar_item_ids(character_id) VALUES($role) RETURNING ui_id";
         cmd.Parameters.AddWithValue("$role",character);
         return new WorldItem("avatar",slot,definition.Id,1,ability) { AdditionalInfo=checked((int)(long)cmd.ExecuteScalar()!),
-            Avatar=definition.Avatar!.Create(option,utc) };
+            Avatar=definition.Avatar!.Create(option,utc,definition.Grade) };
     }
     private static InventoryMoveResult MoveAvatar(LoadedCharacter loaded, NativeItemCatalog catalog,
         InventoryMoveRequest move, bool revisedLevel)

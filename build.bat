@@ -1,5 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
+rem Let Windows PowerShell load its own modules when launched from PowerShell 7.
+set "PSModulePath="
 pushd "%~dp0"
 if errorlevel 1 exit /b 1
 where dotnet.exe >nul 2>&1
@@ -7,7 +9,7 @@ if errorlevel 1 goto no_dotnet
 if not defined DprotoDirectory set "DprotoDirectory=%CD%\artifacts\dproto85"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\restore-dproto85.ps1" "%DprotoDirectory%"
 if errorlevel 1 goto failed
-if not defined ClientComponentsDirectory set "ClientComponentsDirectory=%CD%\artifacts\client85"
+if not defined ClientComponentsDirectory set "ClientComponentsDirectory=%CD%\artifacts\client85-v1.0.12"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\restore-dproto85.ps1" "%ClientComponentsDirectory%" -Client
 if errorlevel 1 goto failed
 dotnet publish "src\Native85Server\Native85Server.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o "artifacts\package\Server"

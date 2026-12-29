@@ -68,13 +68,15 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
     {
         var dungeon=resources.Dungeons.Get(run.Scene.DungeonId);
         int level=run.Scene.BasisLevel;
-        var expContext = run.Kills.ExperienceContext(level, owner.Character.Level, members, run.Scene.Difficulty, 0, dungeon.RiskDungeon);
+        double partyBonus=events.PartyBonus(members);
+        var expContext = run.Kills.ExperienceContext(level, owner.Character.Level, members, run.Scene.Difficulty, partyBonus, dungeon.RiskDungeon);
         uint basis = resources.Economy.BaseClearExperience(dungeon, monsterRewards, expContext);
         // The standard solo run has no party members, premium card or special dungeon mode.
         var rates = new NativeClearBonusRates(DeathPenalty: 0, Rank: resources.Economy.RankBonus(rank),
             Avatar: members == 1 && owner.State.HasEquippedAvatar ? 0.02f : 0, Creature: owner.State.EquippedCreature == null ? 0 : 0.05f,
             PeriodItem: NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State, run.CurrentUtcSecond),
-            SamePcRoom: samePcRoom ? resources.Economy.PcRoomPartyRate : 0, ReturnParty: 0, NewParty: 0, PcRoomBurning: 0,
+            SamePcRoom: samePcRoom ? resources.Economy.PcRoomPartyRate : 0, ReturnParty: 0, NewParty: 0,
+            PcRoomBurning:owner.Character.PcRoomUntil>run.CurrentUtcSecond ? events.PcRoomBurningPercent/100f : 0,
             DoubleEvent: events.ExtraExperiencePercent / 100.0f, GlobalEffect: globalExperience, Reserved: 0, Channel: channel.ClearExperienceRate(dungeon.Id),
             ServerEvent: 0, PremiumAdvantage: owner.Character.AdvantageExperience/100f, CharacterManage: resources.CharacterManage.ClearExperienceRate(manage, owner.Character.Level),
             GrowthPower: 0, PremiumExperience: (owner.Character.GrowthContract(resources.Archive,run.CurrentUtcSecond)?.ExperiencePercent ?? 0)/100f,
@@ -82,6 +84,6 @@ internal sealed class NativeSoloClearPlan(PlayResultReport report, long retryAtM
             UpperMemberExperience: 0, GuildSkillExperience: checked((uint)((long)basis *
                 NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character) / 100)), PowerWarExperience: 0,
             ChampionPercent: run.Scene.ChampionRate(owner.Character.Id,"dungeon_clear_exp_rate"));
-        return NativeClearExperience.Calculate(basis, resources.Economy.PartyWeight(members), rates);
+        return NativeClearExperience.Calculate(basis, resources.Economy.PartyWeight(members)+partyBonus, rates);
     }
 }

@@ -34,6 +34,6 @@ internal sealed class NativeDungeonKillStatistics
         new(level, members, difficulty, rankBonusIndex, unchecked((ushort)AcceptedOrdinaryKills),
             unchecked((ushort)RoleOneKills), unchecked((ushort)BossKills));
     internal NativeClearExpContext ExperienceContext(int standardLevel, int characterLevel, int members,
-        byte difficulty, float partyEventWeight, bool riskDungeon) =>
+        byte difficulty, double partyEventWeight, bool riskDungeon) =>
         new(TotalKills, standardLevel, characterLevel, members, difficulty, partyEventWeight, riskDungeon);
 }

@@ -1,7 +1,7 @@
 namespace Native85Server.Data;
 
 internal sealed record NativeClearExpContext(int KilledMonsters, int StandardLevel, int CharacterLevel,
-    int Members, byte Difficulty, float PartyEventWeight, bool RiskDungeon);
+    int Members, byte Difficulty, double PartyEventWeight, bool RiskDungeon);
 internal sealed record NativeClearGoldContext(int StandardLevel, int Members, byte Difficulty,
     int RankBonusIndex, ushort OrdinaryWeight, ushort EliteWeight, ushort BossWeight);
 internal readonly record struct NativeHuntingExperience(int Total, int PartyBonus, int WeekendBonus, int AccelerationBonus = 0, int PremiumBonus = 0);
@@ -66,14 +66,15 @@ internal sealed class NativeDungeonEconomyRules
 
     internal NativeHuntingExperience SoloMonsterExperience(NativeDungeonDefinition dungeon, byte difficulty,
         TutorialMonster monster, int characterLevel, NativeMonsterRewardTable table, bool weekendEvent, int members = 1,
-        bool accelerated = false, int guildRate = 0, int premiumRate = 0, int advantageRate=0,int championRate=0)
+        bool accelerated = false, int guildRate = 0, int premiumRate = 0, int advantageRate=0,int championRate=0,
+        float partyEventWeight=0)
     {
         // CParty::kill_monster uses the character-level reference in dungeon 100.
         bool characterBased = dungeon.Id == 100;
         uint basis = table.AtLevel(characterBased ? characterLevel : monster.Level);
         float kindRate = monster.Kind < _monsterKind.Length ? _monsterKind[monster.Kind] : 1;
         if (!characterBased && monster.IsNamed) kindRate *= 3;
-        float partyWeight = PartyWeight(members);
+        float partyWeight = PartyWeight(members)+partyEventWeight;
         int monsterTotal = Truncate(basis / 2.0 * partyWeight * DifficultyExperience[difficulty] * dungeon.ExperienceWeight * kindRate);
         int earned = characterBased || dungeon.RiskDungeon ? monsterTotal / members :
             Truncate(monsterTotal * (double)BaseLevelPenalty(characterLevel, dungeon.BasisLevel) / members);
@@ -90,10 +91,10 @@ internal sealed class NativeDungeonEconomyRules
     internal uint BaseClearExperience(NativeDungeonDefinition dungeon, NativeMonsterRewardTable table, NativeClearExpContext context)
     {
         if (context.KilledMonsters < 0 || context.Members is < 1 or > 4 || context.Difficulty > 4
-            || !float.IsFinite(context.PartyEventWeight) || PartyWeight(context.Members) + context.PartyEventWeight < 0)
+            || !double.IsFinite(context.PartyEventWeight) || PartyWeight(context.Members) + context.PartyEventWeight < 0)
             throw new InvalidDataException("原生副本经验上下文无效。");
         double total = context.KilledMonsters * (double)table.AtLevel(context.StandardLevel) / 2.0
-            * (PartyWeight(context.Members) + (double)context.PartyEventWeight)
+            * (PartyWeight(context.Members) + context.PartyEventWeight)
             * DifficultyExperience[context.Difficulty] * dungeon.ExperienceWeight;
         double penalty = context.RiskDungeon ? 1.0 : BaseLevelPenalty(context.CharacterLevel, context.StandardLevel);
         double perMember = total * penalty / context.Members;

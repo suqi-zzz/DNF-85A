@@ -5,6 +5,7 @@ namespace Native85Server.Runtime;
 
 internal sealed partial class NativeWorldSessions
 {
+    internal Func<NativePvfArchive,NativeTutorialMonsterDropGenerator> QuickPartyDrops { get; init; } = NativeTutorialMonsterDropGenerator.For;
     private sealed record QuickPartyGroup(WorldView[] Members, Recruitment? Original);
     private sealed class QuickPartyPool(ushort dungeon, byte difficulty, NativePvfRuntime.Lease lease)
     {
@@ -121,7 +122,7 @@ internal sealed partial class NativeWorldSessions
             {
                 var result=PreparePartyEntry(joined,dungeon,pool.Dungeon,pool.Difficulty,
                     scene=>new TutorialRun(scene,(ushort)Random.Shared.Next(1000,50000),owner.DungeonTime,
-                        monsterDrops:NativeTutorialMonsterDropGenerator.For(pool.Lease.Resources.Archive)),()=>
+                        monsterDrops:owner.QuickPartyDrops(pool.Lease.Resources.Archive)),()=>
                     {
                         foreach(var group in pool.Groups)
                         {

@@ -8,6 +8,7 @@ namespace Native85Server.Runtime;
 /// leaving that run. Neither message grants anything on receipt.</summary>
 internal abstract record NativeDungeonPublication;
 internal sealed record NativeTradeInventoryReload(Guid Selection) : NativeDungeonPublication;
+internal sealed record NativeScheduleRefresh(Guid Selection) : NativeDungeonPublication;
 internal sealed record NativeExpertProgressNotice(Guid Selection,LoadedCharacter Owner,byte[]? Skills,byte[]? Quests) : NativeDungeonPublication
 {
     internal static NativeExpertProgressNotice? Create(Guid selection,LoadedCharacter owner,ExpertProgress progress,NativePvfResources resources) =>

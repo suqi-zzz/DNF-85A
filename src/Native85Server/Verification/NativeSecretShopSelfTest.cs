@@ -18,6 +18,17 @@ internal static class NativeSecretShopSelfTest
         // Force the merchant for the first level section, including the inclusive RNG endpoint.
         NativePvfFixture.ChangeToken(source, path, tokens[levelNpcs + 2], 1003, variant);
         NativePvfFixture.ChangeToken(source, path, tokens[levelNpcs + 3], 10001, variant);
+        // Expose the real 1002 exchange for 22163 in Lorien alongside the 1003 gold fixture.
+        int exchange=tokens.ToList().FindIndex(t=>t.Text=="[npc]")+2;
+        int recipe=tokens.ToList().FindIndex(t=>t.Integer==22163);
+        if(tokens[exchange-1].Integer!=1002 || tokens[exchange+1].Integer!=0 ||
+            recipe<0 || tokens[recipe+1].Integer!=1 || tokens[recipe+2].Integer!=3300 || tokens[recipe+3].Integer!=600)
+            throw new InvalidDataException("秘密商店夹具缺少 1002 的 22163 兑换行");
+        NativePvfFixture.ChangeToken(source,path,tokens[exchange+2],1,variant);
+        for(int i=0;i<6;i++)
+            NativePvfFixture.ChangeToken(source,path,tokens[exchange+3+i],checked((uint)tokens[recipe+i].Integer),variant);
+        for(int i=exchange+9;tokens[i].Type!=5;i+=6)
+            NativePvfFixture.ChangeToken(source,path,tokens[i+5],0,variant);
         int firstSale = tokens.ToList().FindIndex(t => t.Text == "[npc]" && t.SourceOffset > tokens[levelNpcs].SourceOffset);
         while (tokens[firstSale+1].Integer != 1003) firstSale = tokens.ToList().FindIndex(firstSale+2,t => t.Text == "[npc]");
         // Use one offer in the fixture to make the expected price and limit deterministic.
@@ -96,6 +107,12 @@ internal static class NativeSecretShopSelfTest
                 if (notices.Length!=2 || notices[0].Id!=276 || BitConverter.ToInt32(notices[0].Body)!=1003 ||
                     notices[1].Id!=277 || BitConverter.ToInt32(notices[1].Body)!=1)
                     throw new InvalidDataException("GM merchant must publish both NPC and stock before boss death");
+                using var early=new PacketWriter(); early.I32(BitConverter.ToInt32(notices[1].Body,4)); early.I32(1);
+                await client.Send(294,[1]);
+                await client.Send(293,early.ToArray());
+                if (!(await client.ReadUntil(1,293)).Body.AsSpan().StartsWith(new byte[]{0,17}) ||
+                    store.LoadCharacter(account.Id,role.Id,template,archive).State.Money!=100)
+                    throw new InvalidDataException("通关前商人预览不应允许购买或扣款。");
             }
             for (int i=0; i<room[16]; i++)
             {
@@ -123,10 +140,56 @@ internal static class NativeSecretShopSelfTest
         await client.Send(293,buy.ToArray());
         if (!(await client.ReadUntil(1,293)).Body.AsSpan().StartsWith(new byte[] {0,95})) throw new InvalidDataException("超出本局限购。");
         await client.Send(294,[0]);
+        foreach(int npc in new[]{1000,1003})
+        {
+            using var change=new PacketWriter();change.Ascii($"//shopnpc {npc}");
+            await client.Send(176,change.ToArray());
+            if(BitConverter.ToInt32((await client.ReadUntil(0,276)).Body)!=npc)
+                throw new InvalidDataException($"通关后商人切换 {npc} 失败。");
+            if(npc==1000)
+            {
+                await client.Send(293,buy.ToArray());
+                if(!(await client.ReadUntil(1,293)).Body.AsSpan().StartsWith(new byte[]{0,17}))
+                    throw new InvalidDataException("关店后仍接受旧商品。");
+            }
+        }
+        var remaining=new PacketReader((await client.ReadUntil(0,277)).Body);
+        if(remaining.I32()!=1 || remaining.I32()!=item || remaining.Byte()!=0 || remaining.I32()!=15 || remaining.I32()!=1)
+            throw new InvalidDataException("重新打开通关商人后应只显示剩余 1 件。");
         var saved=store.LoadCharacter(account.Id,role.Id,template,archive).State;
         if (saved.Money!=oldBalance-30 || saved.Items.Single(i=>i.Location=="main" && i.Slot==slot).Count<2)
             throw new InvalidDataException("加百利商品到账错误。");
         Console.WriteLine("PASS secret shop entry lottery, clear inventory, price, per-run limit, replay and purchase");
+        var catalog=NativeItemCatalog.For(archive);
+        var withMaterial=LocalStore.InsertNativeItems(saved,[(3300,601)],catalog).State;
+        var pile=withMaterial.Items.Single(i=>i.Location=="main" && i.ItemId==3300);
+        int quick=Enumerable.Range(3,6).First(s=>!withMaterial.Items.Any(i=>i.Location=="main" && i.Slot==s));
+        var split=withMaterial with {Items=[..withMaterial.Items,pile with {Slot=quick,Count=1}]};
+        using(var db=new SqliteConnection(new SqliteConnectionStringBuilder {DataSource=database}.ToString()))
+        {
+            db.Open();using var seed=db.CreateCommand();
+            seed.CommandText="UPDATE character_world_state SET document=$doc WHERE character_id=$id";
+            seed.Parameters.AddWithValue("$doc",JsonSerializer.Serialize(split));seed.Parameters.AddWithValue("$id",role.Id);
+            if(seed.ExecuteNonQuery()!=1) throw new InvalidDataException("秘密商店材料分堆失败");
+        }
+        using var exchangeNpc=new PacketWriter();exchangeNpc.Ascii("//shopnpc 1002");
+        await client.Send(176,exchangeNpc.ToArray());await client.ReadUntil(0,276);
+        var listing=new PacketReader((await client.ReadUntil(0,277)).Body);
+        if(listing.I32()!=1 || listing.I32()!=22163 || listing.Byte()!=1 || listing.I32()!=0 ||
+            listing.I32()!=1 || listing.I32()!=3300 || listing.I32()!=600) throw new InvalidDataException("秘密商人材料报价错误");
+        using var order=new PacketWriter();order.I32(22163);order.I32(1);
+        await client.Send(294,[1]);await client.Send(293,order.ToArray());
+        var result=(await client.ReadUntil(1,293)).Body;
+        if(result[0]!=1 || BitConverter.ToInt32(result,18)!=3300 || BitConverter.ToInt32(result,22)!=1)
+            throw new InvalidDataException($"秘密商人应从材料栏扣 600 并回报剩余 1，实际 {Convert.ToHexString(result)}");
+        await client.Send(293,order.ToArray());
+        if(!(await client.ReadUntil(1,293)).Body.AsSpan().StartsWith(new byte[]{0,95})) throw new InvalidDataException("重复兑换超限");
+        var redeemed=store.LoadCharacter(account.Id,role.Id,template,archive).State;
+        if(redeemed.Money!=saved.Money || redeemed.Items.Count(i=>i.ItemId==22163)!=1 ||
+            redeemed.Items.Single(i=>i.Location=="main" && i.Slot==quick).Count!=1 ||
+            redeemed.Items.Single(i=>i.Location=="main" && i.Slot==pile.Slot).Count!=1)
+            throw new InvalidDataException("商人兑换材料、金币或到账装备不符");
+        Console.WriteLine("PASS 1002 exchange: material page before shortcut, exact receipt, limit and reload");
     }
 
     private static async Task VerifyDelilah(NativePvfResources settings,LocalStore store,ServerHost host,

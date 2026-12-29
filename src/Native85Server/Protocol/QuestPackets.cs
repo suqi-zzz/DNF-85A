@@ -130,6 +130,10 @@ internal static class QuestPackets
         }
         return w.ToArray();
     }
+    internal static byte[] Completions(WorldState state)
+    {
+        using var w=new PacketWriter();w.I32(state.ClearedQuests.Length);w.Bytes(state.ClearedQuests);return w.ToArray();
+    }
     internal static byte[] QuestPoints(WorldState state)
     {
         using var w = new PacketWriter(); w.I32(state.QuestPoints); w.U16(state.QuestShopResets); w.Byte(0); return w.ToArray();

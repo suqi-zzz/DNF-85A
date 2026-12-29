@@ -34,8 +34,7 @@ internal sealed class NativeQuestDialogCatalog
             for (int i = 0; i < tokens.Count; i++)
             {
                 if (tokens[i].Type != 5 || tokens[i].Text != "[dialog]") continue;
-                if (i + 9 >= tokens.Count || Enumerable.Range(i + 1, 7).Any(at => tokens[at].Type != 2)
-                    || tokens[i + 8].Type != 9 || tokens[i + 9].Type != 10)
+                if (i + 8 >= tokens.Count || Enumerable.Range(i + 1, 7).Any(at => tokens[at].Type != 2))
                     throw new InvalidDataException($"原生 quest 对话记录截断：{resource}");
 
                 uint raw00 = tokens[i + 1].Raw;
@@ -45,18 +44,25 @@ internal sealed class NativeQuestDialogCatalog
                 byte raw10 = checked((byte)tokens[i + 5].Integer);
                 uint raw14 = tokens[i + 6].Raw;
                 uint raw18 = tokens[i + 7].Raw;
-                // ScanStr consumes the native pair-string token as
-                // DNF_TOK_PAIR_INT(file index) + DNF_TOK_PAIR_STR(key).
-                string text = tokens[i + 9].Text!;
+                // ScanStr consumes either a literal or an n_string.lst index/key pair.
+                int value=i+8;
+                if(tokens[value].Type==9)
+                {
+                    if(++value>=tokens.Count || tokens[value].Type!=10)
+                        throw new InvalidDataException($"任务对话缺少文本键：{resource} @{value}");
+                }
+                else if(tokens[value].Type is not (6 or 7 or 8))
+                    throw new InvalidDataException($"任务对话预期文本，实际类型 {tokens[value].Type}：{resource} @{value}");
+                string text = tokens[value].Text!;
                 result.Add(new NativeQuestDialog(questId, resource, raw00, raw04, raw08,
                     raw0c, raw10, raw14, raw18, text));
 
                 // ParseQuestDialog consumes one trailing ScanTypeOrStr token
-                // after the dialogue pair. The compiled catalog must retain
+                // after the dialogue text. The compiled catalog must retain
                 // the closing type/string token at this location.
-                if (i + 10 >= tokens.Count || tokens[i + 10].Type is not (2 or 3 or 4 or 5 or 6 or 7 or 8 or 10))
+                if (value+1 >= tokens.Count || tokens[value+1].Type is not (2 or 3 or 4 or 5 or 6 or 7 or 8 or 10))
                     throw new InvalidDataException($"原生 quest 对话尾部类型无效：{resource}");
-                i += 9;
+                i = value;
             }
         }
         return new NativeQuestDialogCatalog(result);

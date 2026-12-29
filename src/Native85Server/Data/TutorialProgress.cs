@@ -19,6 +19,7 @@ internal sealed partial class LocalStore
             using var db = Open();
             using var tx = db.BeginTransaction();
             var awards = new (LoadedCharacter, NativeHuntingExperience, List<WorldItem>)[members.Count];
+            float partyBonus=(float)ClearRewardEvents.PartyBonus(members.Count);
             var mail = new List<LocalCharacter>();
             long now = _clock.GetUtcNow().ToUnixTimeSeconds();
             for (int i = 0; i < members.Count; i++)
@@ -36,7 +37,7 @@ internal sealed partial class LocalStore
                     scene.OrdinaryDungeon && (owner.State.GrowthBuff>0 ||
                         !scene.NoFatigue && owner.State.AcceleratedFatigue && resources.Acceleration.Supports(scene.DungeonId)),
                     NativeSkillCatalog.For(resources.Archive).GuildExperienceRate(owner.Character),premiumRate,owner.Character.AdvantageExperience,
-                    scene.ChampionRate(role,"hunter_exp_rate"));
+                    scene.ChampionRate(role,"hunter_exp_rate"),partyBonus);
                 var items = NativeQuestMonsterRewards.Apply(owner, resources, scene, monster, NativeItemFactory.Standalone,now);
                 if (escortStarted && scene.EscortCart!=null)
                     award=award with { Total=checked((int)((long)award.Total*resources.GoldenCommerce.ExperiencePermyriad/10000)) };

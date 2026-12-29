@@ -131,6 +131,27 @@ internal static class NativeVendingSelfTest
         Check(expired.Character.PcRoomUntil==0 && expired.Character.AdvantageExperience==0 &&
             expired.State.MaximumFatigue==owner.State.MaximumFatigue && expired.State.Fatigue==owner.State.Fatigue);
         Console.WriteLine("PASS PC room expiration restores base fatigue and removes EXP bonus");
+        NativeClearExperienceResult EventAward(LoadedCharacter character)=>plan.GenerateMember(
+            run,result,character,channel,settings,store.MonsterRewards,store.ClearRewardEvents,
+            store.CharacterManage(account.Id,settings.CharacterManage),1,pcRoom:character.Character.PcRoomUntil>now).Experience;
+        Check(EventAward(currentPc).Total==currentReward.Experience.Total && EventAward(owner).Total==ordinary.Total);
+        int TowerExp(int id)=>DeathTowerReward.GeneratePrizes(settings,currentPc,settings.Dungeons.Get(id),
+            0,0,0,0,1000,1000000,store.ClearRewardEvents,channel,store.CharacterManage(account.Id,settings.CharacterManage),now).Experience;
+        int towerBase=TowerExp(11000),altarBase=TowerExp(11006);
+        Check(store.GmSetEvent(8,true,150,0));
+        var pcBonus=EventAward(currentPc);
+        Check(pcBonus.EventType==2 && pcBonus.Components[4]==pcBonus.BaseAfterDeathPenalty*3/2 &&
+            pcBonus.Total==currentReward.Experience.Total+pcBonus.Components[4]);
+        Check(EventAward(owner).Total==ordinary.Total && EventAward(expired).EventType==0);
+        Check(TowerExp(11000)==towerBase+1000 && TowerExp(11006)==altarBase+1000);
+        Check(store.GmSetEvent(3,true,50,0));
+        Check(EventAward(owner).EventType==1 && EventAward(currentPc).Total==pcBonus.Total);
+        Check(store.GmSetEvent(8,false,0,0) && EventAward(currentPc).EventType==1);
+        Check(store.GmSetEvent(3,false,0,0) && EventAward(currentPc).Total==currentReward.Experience.Total);
+        Check(settings.GameMasterCommands.TryParse("startevent 8",out var op,out int ev,out int pcRate,out _) &&
+            op==NativeGmOperation.StartEvent && ev==8 && pcRate==100);
+        Check(settings.GameMasterCommands.TryParse("startevent 8 0 0",out _,out _,out int zero,out _) && zero==0);
+        Console.WriteLine("PASS event 8: PC only, normal 150%, tower/altar whole multiplier, precedence, expiry and stop");
         var enhanced=Award(effects.Value(2));
         Check(enhanced.BaseAfterDeathPenalty>0 && enhanced.EventType==4 &&
             enhanced.Total==ordinary.Total+(uint)(enhanced.BaseAfterDeathPenalty*experience.Value));
@@ -155,6 +176,26 @@ internal static class NativeVendingSelfTest
         var changed=store.UpgradeEquipment(account.Id,role.Id,template,archive,request,_=>draw,effects.Value(3));
         Check(changed.Error==0 && (changed.Loaded.State.Items.Single(i=>i.Location=="main" && i.Slot==9).Attributes & 31)==step.lv+1);
         Console.WriteLine($"PASS channel effect business: Lorien clear EXP {ordinary.Total}->{enhanced.Total}, drop rate 100->300 and PVF upgrade failure threshold {step.s.FailureProbability}->{draw}");
+        var mob=run.Scene.Monsters.Values.SelectMany(m=>m).First(m=>m.Team==100 && m.Kind==0);
+        var seats=new[]{(account.Id,role.Id,role.Job),(buyer.Id,vip.Id,vip.Job)};
+        NativeHuntingExperience Hunt()=>store.AwardMonsterKill(seats,settings,run.Scene,mob,false)[0].Award;
+        NativeClearExperienceResult Party()=>NativeSoloClearPlan.ClearExperience(run,currentPc,channel,settings,
+            store.MonsterRewards,store.ClearRewardEvents,store.CharacterManage(account.Id,settings.CharacterManage),2,0,0,true);
+        var baseHunt=Hunt();
+        var baseParty=Party();
+        Check(settings.GameMasterCommands.TryParse("startevent 24 50",out _,out var eventId,out var points,out _) &&
+            eventId==24 && points==50 && store.GmSetEvent(eventId,true,points,0));
+        var bonusHunt=Hunt();
+        var bonusParty=Party();
+        var expContext=run.Kills.ExperienceContext(run.Scene.BasisLevel,currentPc.Character.Level,2,run.Scene.Difficulty,0.5f,false);
+        uint expected=settings.Economy.BaseClearExperience(settings.Dungeons.Get(run.Scene.DungeonId),store.MonsterRewards,expContext);
+        if(bonusParty.BaseAfterDeathPenalty!=expected || bonusHunt.Total<=baseHunt.Total)
+            throw new InvalidDataException($"活动 24 双人基础通关应为 {expected}，实际 {bonusParty.BaseAfterDeathPenalty}，击杀 {baseHunt.Total}→{bonusHunt.Total}");
+        Check(bonusParty.Components[2]==expected-(uint)(expected/(settings.Economy.PartyWeight(2)+0.5)) &&
+            EventAward(currentPc).Total==currentReward.Experience.Total);
+        Check(store.GmSetEvent(24,false,0,0) && Hunt()==baseHunt && Party().Total==baseParty.Total);
+        Check(!settings.GameMasterCommands.TryParse("startevent 24 65536",out _,out _,out _,out _));
+        Console.WriteLine($"PASS event 24: hunt {baseHunt.Total}->{bonusHunt.Total}, clear {baseParty.BaseAfterDeathPenalty}->{expected}, solo unchanged and stop");
     }
 
     internal static async Task GlobalEffects(NativePvfArchive source,string directory)

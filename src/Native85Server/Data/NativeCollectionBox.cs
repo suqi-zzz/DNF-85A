@@ -120,9 +120,9 @@ internal sealed partial class LocalStore
                     else
                     {
                         int days=rules.ExtensionDays[request.Item];
-                        if(box.Unlimited || days!=0 && box.Expiry>=rules.MaximumExpiry) return (18,null,-1);
+                        if(box.Unlimited || days!=0 && (box.Expiry>=rules.MaximumExpiry || now>=rules.MaximumExpiry)) return (18,null,-1);
                         box=days==0 ? box with { Unlimited=true } :
-                            box with { Expiry=Math.Min(rules.MaximumExpiry,box.Expiry+86400L*days) };
+                            box with { Expiry=Math.Min(rules.MaximumExpiry,Math.Max(now,box.Expiry)+86400L*days) };
                     }
                     if(source.Count==1) items.Remove(source);
                     else items[items.IndexOf(source)]=source with { Count=source.Count-1 };

@@ -2,6 +2,18 @@ using Native85Server.Data;
 
 namespace Native85Server.Protocol;
 
+internal readonly record struct JumpingTicketRequest(byte Kind,byte Growth,ushort Slot)
+{
+    internal static JumpingTicketRequest Read(byte[] body)
+    {
+        var reader=new PacketReader(body);
+        var request=new JumpingTicketRequest(reader.Byte(),reader.Byte(),reader.U16());
+        reader.I32(); // 0x7B34EF sends an opaque client value after the material slot.
+        reader.EndWithCipherTail();
+        return request;
+    }
+}
+
 internal readonly record struct NativeStackableUseRequest(ushort Slot, byte ItemSpace,
     int Argument1, int Argument2, int InventoryChecksum)
 {

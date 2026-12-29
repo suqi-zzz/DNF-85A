@@ -74,7 +74,9 @@ internal sealed record DeathTowerReward(int Experience, DeathTowerPrize[] Prizes
         }
         var rates = new NativeClearBonusRates(DeathPenalty:0, Rank:0, Avatar:owner.State.HasEquippedAvatar ? 0.02f : 0, Creature:owner.State.EquippedCreature == null ? 0 : 0.05f,
             PeriodItem:NativeStackableUseCatalog.For(resources.Archive).PeriodExperienceRate(owner.State,now),
-            SamePcRoom:0, ReturnParty:0, NewParty:0, PcRoomBurning:0, DoubleEvent:events.ExtraExperiencePercent/100f,
+            // Unlike ordinary dungeons the tower and altar owners divide before casting to float.
+            SamePcRoom:0, ReturnParty:0, NewParty:0, PcRoomBurning:owner.Character.PcRoomUntil>now ? events.PcRoomBurningPercent/100 : 0,
+            DoubleEvent:events.ExtraExperiencePercent/100f,
             GlobalEffect:0, Reserved:0, Channel:channel.ClearExperienceRate(dungeon.Id), ServerEvent:0, PremiumAdvantage:owner.Character.AdvantageExperience/100f,
             CharacterManage:resources.CharacterManage.ClearExperienceRate(manage,level), GrowthPower:0,
             PremiumExperience:(owner.Character.GrowthContract(resources.Archive,now)?.ExperiencePercent ?? 0)/100f,

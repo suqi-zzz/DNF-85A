@@ -190,6 +190,60 @@ internal sealed class NativeQuestCatalog
     internal IReadOnlyList<NativeQuestDefinition> Available(LoadedCharacter loaded) =>
         _offers.Where(quest => quest.CanAppearInNpcList(loaded, selectorRepeatsCleared: quest.Grade == 4)).ToArray();
 
+    internal LoadedCharacter CompleteJumpingQuests(LoadedCharacter owner)
+    {
+        // Arad jumping uses the character job and strict lower level, not the enhanced voucher's NPC list.
+        var state=owner.State;
+        var flags=(byte[])state.ClearedQuests.Clone();
+        int points=state.QuestPoints,pieces=state.QuestPieces;
+        foreach(var quest in _offers)
+        {
+            if(quest.Grade!=0 || quest.MinimumLevel>=owner.Character.Level || quest.Id is >=3588 and <=3592 ||
+                flags[quest.Id]!=0 || !quest.Targets.Any(t=>t.Job==NativeJobIds.AllTag || t.Job==owner.Character.Job)) continue;
+            flags[quest.Id]=1;
+            points=checked(points+Math.Max(0,quest.QuestPoint));
+            pieces=checked(pieces+Math.Max(0,quest.QuestPiece));
+        }
+        return ResetUrgentQuestWaitingList(owner with {State=state with {ClearedQuests=flags,
+            ActiveQuests=state.ActiveQuests.Where(q=>flags[q.QuestId]==0).ToArray(),QuestPoints=points,QuestPieces=pieces}});
+    }
+
+    internal LoadedCharacter CompleteTicketQuests(LoadedCharacter before,LoadedCharacter upgraded,
+        LevelTicketQuests mode,NativeQuestRewardRules rewards)
+    {
+        bool jump=mode==LevelTicketQuests.EpicThroughTarget;
+        int level=jump ? upgraded.Character.Level : before.Character.Level;
+        var state=upgraded.State;
+        var flags=(byte[])state.ClearedQuests.Clone();
+        var eligible=before with {Character=before.Character with {Level=(byte)level},State=before.State with {ClearedQuests=flags}};
+        int money=state.Money,points=state.QuestPoints;
+        int capacity=rewards.MoneyLimit(upgraded.Character.Level);
+        // Re-evaluate after each pass: PVF order need not put prerequisites first.
+        var candidates=_offers.Where(q=>(q.Grade==0 || !jump && q.Grade==5) && !q.Event && !q.IsClassAdvance &&
+            q.RewardType=="[item]" && q.MinimumLevel<=level && flags[q.Id]==0).ToArray();
+        bool changed;
+        do
+        {
+            changed=false;
+            foreach(var quest in candidates)
+            {
+                if(flags[quest.Id]!=0 || !quest.CanAppearInNpcList(eligible,false)) continue;
+                if(quest.RewardsFor(eligible).Any(r=>r.ItemId==0))
+                {
+                    int gold=rewards.Calculate(quest,level,state.HelpControlRatio).Gold;
+                    money+=Math.Min(gold,Math.Max(0,capacity-money));
+                }
+                points=checked(points+Math.Max(0,quest.QuestPoint));
+                flags[quest.Id]=1;
+                changed=true;
+            }
+        } while(changed);
+        return ResetUrgentQuestWaitingList(upgraded with {State=state with {
+            Money=money,QuestPoints=points,ClearedQuests=flags,
+            ActiveQuests=state.ActiveQuests.Where(q=>flags[q.QuestId]==0).ToArray()
+        }});
+    }
+
     internal IReadOnlyList<NativeQuestDefinition> UrgentCandidates(LoadedCharacter loaded) =>
         _urgent.Where(quest => quest.CanAppearAsUrgent(loaded)).ToArray();
 

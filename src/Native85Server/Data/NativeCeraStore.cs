@@ -343,6 +343,13 @@ internal sealed partial class LocalStore
             var results = new List<NativeCeraLineResult>(); var featured = new HashSet<int>();
             var checkoutLines = new List<NativeCeraCheckoutLine>();
             var checkoutBefore = CeraAuditBalances(state, wallet);
+            int weekday=(int)DateTimeOffset.FromUnixTimeSeconds(checkoutUtc).ToOffset(TimeSpan.FromHours(8)).DayOfWeek;
+            int discount=0;
+            foreach(var active in ActiveContracts(db,transaction,accountId,checkoutUtc))
+                if(catalog.ContractsByType.TryGetValue(active.Type,out var entitlement) &&
+                    (entitlement.ApplyWeekdays.Length==0 || entitlement.ApplyWeekdays.Contains(weekday)))
+                    discount=Math.Max(discount,entitlement.DiscountPercent);
+            int Price(int amount)=>amount-(int)((long)amount*discount/100);
             command.CommandText = "SELECT featured FROM native_cera_featured WHERE account_id=$account";
             command.Parameters.RemoveAt("$ref");
             using (var row = command.ExecuteReader()) while (row.Read()) featured.Add(row.GetInt32(0));
@@ -524,6 +531,8 @@ internal sealed partial class LocalStore
                 }
                 else error = 17;
                 if (error == 0 && request.BuyType == 1 && goods!.PointDisallowed) error = 5003;
+                if(error==0 && discount>0)
+                    goods=goods! with {Gold=Price(goods.Gold),WinPoint=Price(goods.WinPoint),Cera=Price(goods.Cera),Mileage=Price(goods.Mileage)};
                 return new(goods, error, deliveryGroup, expansion, extendCharacterSlots, currentSlotLimit,
                     feed, limit, limitPeriod, hasLimitSchedule, bindLegacyLimit) {Package=packageParts,DirectPremium=directPremium};
             }

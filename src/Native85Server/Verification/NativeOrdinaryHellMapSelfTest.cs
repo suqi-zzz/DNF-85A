@@ -288,6 +288,32 @@ internal static class NativeOrdinaryHellMapSelfTest
             !Enumerable.Range(3500,3).All(id=>after.HasDungeon(id) && before.HasDungeon(id)==NativeWorldMapCatalog.For(archive).Maps[before.Id].HasDungeon(id)))
             throw new InvalidDataException("restored event entrances did not respect PVF generations");
         Console.WriteLine("PASS event PVF reload: invalid buff rejected, restored 3500-3502 published, previous map retained");
+        var past=new DateTimeOffset(2031,1,1,12,0,0,TimeSpan.FromHours(8));
+        var future=new DateTimeOffset(2010,12,31,12,0,0,TimeSpan.FromHours(8));
+        var store=new LocalStore(Path.Combine(directory,"event-timing.db"));
+        var restoredWindows=current.Resources.Schedules.Active(past,_=>false);
+        foreach(int id in Enumerable.Range(3500,3))
+        {
+            var dungeon=current.Resources.Dungeons.Get(id);
+            if(!restoredWindows.ContainsKey(new(0,id)) || !store.EventDungeonOpen(dungeon,current.Resources,past))
+                throw new InvalidDataException($"恢复入口的活动 {id} 已过期，选角公告和实际入场应同时开放");
+            if(store.EventDungeonOpen(dungeon,current.Resources,future) ||
+                original.Resources.Schedules.Active(past,_=>false).ContainsKey(new(0,id)))
+                throw new InvalidDataException($"活动 {id} 未开始或未恢复入口却被开放");
+        }
+        Console.WriteLine("PASS restored event schedule: expired entrance open, future and unmapped closed");
+        const string first="dungeon/towers/chn_event_01.dgn";
+        var restricted=NativePvfFixture.ChangeAfter(archive,first,"[schedule]",1,22);
+        NativePvfFixture.ChangeStringAfter(archive,first,"[schedule]",6,"13:59:59",restricted);
+        NativePvfFixture.Write(archive,next,new Dictionary<string,byte[]>{[world]=current.Resources.Archive.Read(world),[first]=restricted});
+        File.Move(next,live,true);
+        using var timed=runtime.Acquire();
+        var schedules=timed.Resources.Schedules;
+        var key=new NativeScheduleKey(0,3500);
+        if(schedules.Active(past,_=>false).ContainsKey(key) || !schedules.Active(past,id=>id==22).ContainsKey(key) ||
+            schedules.Active(past.AddHours(2),_=>true).ContainsKey(key) || !current.Resources.Schedules.Active(past,_=>false).ContainsKey(key))
+            throw new InvalidDataException("恢复过期活动时不应绕过活动开关、每日时段或覆盖旧资源");
+        Console.WriteLine("PASS restored event: repeat flag and hour still enforced, old generation retained");
     }
 
     internal static async Task Run(NativePvfArchive archive, string directory, bool blood=false, bool fight=false,bool hell=false,bool ranking=false)
@@ -304,7 +330,15 @@ internal static class NativeOrdinaryHellMapSelfTest
             { writer.Write((byte)2);writer.Write(id);writer.Write((byte)2);writer.Write(-1); }
             var raw=archive.Read(path);
             string testPath=Path.Combine(directory,"swamp.pvf");
-            NativePvfFixture.Write(archive,testPath,new Dictionary<string,byte[]> { [path]=[..raw[..end],..extra.ToArray(),..raw[end..]] });
+            var restored=new Dictionary<string,byte[]> { [path]=[..raw[..end],..extra.ToArray(),..raw[end..]] };
+            var index=NativeDungeonCatalog.For(archive);
+            uint expired=NativePvfFixture.EnsureString(archive,restored,"2020-01-01 00:00:00");
+            foreach(int id in Enumerable.Range(3500,3))
+            {
+                string dungeonPath="dungeon/"+index.Index[id];
+                restored[dungeonPath]=NativePvfFixture.ChangeAfter(archive,dungeonPath,"[schedule]",3,expired);
+            }
+            NativePvfFixture.Write(archive,testPath,restored);
             VerifyEventReload(archive,directory,testPath,path);
             using var mapped=new NativePvfArchive(testPath);
             string swampDir=Path.Combine(directory,"swamp");Directory.CreateDirectory(swampDir);
@@ -569,6 +603,13 @@ internal static class NativeOrdinaryHellMapSelfTest
             await using var client = await NativeNetworkRecoverySelfTest.Client.Connect(host, channel, deadline.Token);
             await client.Login(account.Login);
             await client.Select();
+            if(swamp)
+            {
+                await client.Send(439,[]);await client.ReadUntil(1,439);
+                var open=new NativeScheduleKey(0,id).Packet(2,0);
+                if(client.Seen.Count(p=>p.Class==0 && p.Id==554 && p.Body.AsSpan().StartsWith(open))!=1)
+                    throw new InvalidDataException($"抉择之沼 {id} 选角时缺少唯一开放通知");
+            }
             async Task<PacketReader> Rank(byte action,byte partition)
             {
                 int first=client.Seen.Count;
@@ -839,10 +880,16 @@ internal static class NativeOrdinaryHellMapSelfTest
                     throw new InvalidDataException("祭坛载入扣次、费用或疲劳错误。");
                 if(fight)
                 {
+                    Task UseAltarItem(int item,byte error) =>
+                        NativeRevivalPotionSelfTest.GrantAndUse(client,store,role,resources.Templates[job],archive,item,error);
+                    await UseAltarItem(2600020,0);
+                    await UseAltarItem(2600029,0);
                     int beforeDeath=client.Seen.Count;
                     await client.Send(40,[1,0,2,0]);await client.Send(439,[]);await client.ReadUntil(1,439);
                     var death=client.Seen.Skip(beforeDeath).SingleOrDefault(p=>p.Class==0 && p.Id==32 && p.Body[2]==0);
                     if(death==null) throw new InvalidDataException($"altar {id} no player death notification");
+                    if(client.Seen.Skip(beforeDeath).Count(p=>p.Class==0 && p.Id==32)!=1)
+                        throw new InvalidDataException($"祭坛 {id} 错误触发普通副本祝福复活");
                     var revive=client.Encode(41,death.Body[..2]);
                     await client.Write(revive);
                     if((await client.ReadUntil(1,41)).Body[0]!=1 || Reload().Coins!=loaded.Coins-1)
@@ -850,6 +897,8 @@ internal static class NativeOrdinaryHellMapSelfTest
                     await client.Write(revive);
                     if((await client.ReadUntil(1,41)).Body[0]!=0 || Reload().Coins!=loaded.Coins-1)
                         throw new InvalidDataException($"altar {id} stale revival");
+                    await UseAltarItem(2600030,7);
+                    Console.WriteLine($"PASS altar {id}: blessing does not auto-revive, paid revival keeps APC occupied");
                     var waves=resources.Maps.BloodWaves(mapId);
                     await client.Send(258,[]); await client.Send(258,[]);
                     var countdown=new PacketReader((await client.ReadUntil(0,215)).Body);
@@ -1020,8 +1069,8 @@ internal static class NativeOrdinaryHellMapSelfTest
             }
             if(swamp)
             {
-                if(store.EventDungeonOpen(dungeon,resources,new DateTimeOffset(2031,1,1,0,0,0,TimeSpan.Zero)))
-                    throw new InvalidDataException($"swamp {id} was open after its PVF window");
+                if(!store.EventDungeonOpen(dungeon,resources,new DateTimeOffset(2031,1,1,0,0,0,TimeSpan.Zero)))
+                    throw new InvalidDataException($"restored event dungeon {id} must remain enterable after its stored activity window");
                 var choice=dungeon.Mazes[0].Bosses[id-3500];
                 int mark=client.Seen.Count;
                 await client.Send(45,NativeNetworkGlobalTutorialSelfTest.Move(choice.X,choice.Y));

@@ -20,10 +20,36 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
     internal bool Started { get; private set; }
     internal long? Deadline { get; private set; }
     private EscortMovement? _position;
+    private EscortMovement? _terminalOrigin;
     internal bool AtTerminalStep { get; private set; }
     internal bool TerminalRoomLoaded { get; private set; }
     private readonly Dictionary<int,byte> _reports=[];
     private readonly HashSet<int> _delivered=[];
+    private readonly HashSet<int> _shown=[];
+    internal long? ReturnDue { get; private set; }
+    private bool _returning;
+    internal void ResultShown(int character,long now)
+    {
+        _shown.Add(character);
+        OpenMenu(now);
+    }
+    private void OpenMenu(long now)
+    {
+        // GoldenCommerce0828Result waits for all current recipients, without a card round.
+        if(ReturnDue==null && _members.Count>0 && _members.Keys.All(_shown.Contains))
+            ReturnDue=checked(now+60000);
+    }
+    internal byte[][] Menu(TutorialEplpRequest request,bool leader,long now)
+    {
+        if(!leader) return [[0,8,request.Command]];
+        if(!ReturnDue.HasValue || _returning) return [];
+        byte[] response=[1,request.Request,request.Command];
+        if(request.Request!=1 || request.Command==3) return [response];
+        if(run.Merchant?.Shopping==true) return [response,[0,0x85,request.Command]];
+        _returning=true;
+        ReturnDue=checked(now+(request.Command==2 ? 1000 : 3000));
+        return request.Command>3 ? [response,[0,1,request.Command]] : [response];
+    }
     private byte? _percent;
     private long _retryAfter;
     internal bool Complete => _percent.HasValue;
@@ -40,13 +66,13 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
         return true;
     }
     internal EscortPayout? Deliver(LocalCharacter role,LocalStore store,ChannelDefinition channel,
-        float globalExperience,int seat)
+        float globalExperience,int seat,bool samePcRoom)
     {
         if (!Ready(role.Id)) return null;
         byte percent=_percent ?? _members.Keys.Where(_reports.ContainsKey).Select(id=>_reports[id]).First();
         var member=_members[role.Id];
         var cargo=settings.GoldenCommerce.Cargo(Dungeon,member.Item)!;
-        var payout=store.SettleEscort(role,settings,run,channel,globalExperience,member.Uid,seat,_members.Count,cargo,percent);
+        var payout=store.SettleEscort(role,settings,run,channel,globalExperience,member.Uid,seat,_members.Count,cargo,percent,samePcRoom);
         _percent=percent;
         _delivered.Add(role.Id);
         run.Clock.Freeze();
@@ -56,22 +82,32 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
     private int Dungeon => run.Scene.DungeonId;
 
     internal void AddMember(int character,ushort uid) => _members.Add(character,(uid,0));
-    internal void Leave(int character)
+    internal void Leave(int character,long now)
     {
-        _members.Remove(character); _reports.Remove(character);
+        _members.Remove(character);
+        // After the first payout, every later claim is checked against the same captured reports.
+        if(!Complete) _reports.Remove(character);
+        OpenMenu(now);
     }
     internal void Open(long now)
     {
         var cart=run.Scene.EscortCart!;
+        bool terminal=Started && run.Current.X==run.Scene.BossX && run.Current.Y==run.Scene.BossY;
+        // The final CMD541 can arrive after the room bootstrap and the CMD548 report.
+        _terminalOrigin=terminal && !AtTerminalStep ? _position : null;
         _position=new(run.EscortUid,(byte)run.Current.X,(byte)run.Current.Y,cart.X,cart.Y,cart.Z,5);
-        if (Started && run.Current.X==run.Scene.BossX && run.Current.Y==run.Scene.BossY) TerminalRoomLoaded=true;
+        if (terminal) TerminalRoomLoaded=true;
         if (!Started && Deadline == null)
             Deadline = checked(now+settings.GoldenCommerce.SelectMilliseconds+5000L);
     }
     internal NativePacket? Move(EscortMovement move,bool leader)
     {
-        if (!leader || !Started || Complete || !run.Current.Loaded || move.Uid!=run.EscortUid || _position is not { } prev ||
+        if (!leader || !Started || Complete || move.Uid!=run.EscortUid || _position is not { } prev ||
             move==prev) return null;
+        bool terminal=move.X==run.Scene.BossX && move.Y==run.Scene.BossY;
+        if(!run.Current.Loaded && (!terminal || AtTerminalStep || move.Action>3 ||
+            run.Current.X!=move.X || run.Current.Y!=move.Y)) return null;
+        if(terminal && move.Action!=5 && _terminalOrigin is { } origin) prev=origin;
         int dx=move.X-prev.X,dy=move.Y-prev.Y;
         if (move.Action==5)
         {
@@ -81,9 +117,12 @@ internal sealed class NativeEscortRun(NativePvfResources settings,TutorialRun ru
         {
             if (move.ValueX!=0 || move.ValueY!=0 || move.ValueZ!=0 || (dx,dy,move.Action) is not
                 ((1,0,0) or (-1,0,1) or (0,1,2) or (0,-1,3))) return null;
-            if (move.X==run.Scene.BossX && move.Y==run.Scene.BossY) AtTerminalStep=true;
+            _terminalOrigin=null;
+            if (terminal) AtTerminalStep=true;
         }
         _position=move;
+        // During loading, keep the step for CMD548. The new room sends its own NOTI476 before NOTI30.
+        if(!run.Current.Loaded) return null;
         return run.Scene.EscortCart!.Movement(move.Uid,move.ValueX,move.ValueY,move.ValueZ,move.Action);
     }
 

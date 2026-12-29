@@ -166,8 +166,9 @@ internal sealed partial class LocalStore
         if(selection.Type==2 && owner.Character.Level<=64) return new(14);
         if(selection.Type==2 && owner.Character.FirstGrowType==0) return new(254);
         // PC room sections in pcbangrentalservice.etc are character-level brackets.
-        int grade=selection.Type==1 ? owner.Character.Level : owner.Character.PvpRecord.Grade;
-        if(selection.Type==1 && ActiveContracts(db,tx,role.AccountId,now).Any(c=>c.Type==22)) grade+=5;
+        int grade=selection.Type==1
+            ? owner.Character.Level+(owner.Character.ContractEquipmentLevels?.GetValueOrDefault("[weapon]") ?? 0)
+            : owner.Character.PvpRecord.Grade;
         var table=selection.Type==1 ? settings.PcRoomRental : settings.DimensionRental;
         var pieces=table.Resolve(owner.Character,selection,grade);
         if(pieces==null || pieces.Length>11) return new(1);
